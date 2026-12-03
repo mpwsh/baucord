@@ -23,8 +23,11 @@ on:
 permissions:
   contents: read
 
+# Not `docker-<ref>`: the called check (pr-check.yaml) takes the group
+# `<caller's name>-<ref>`, which for a branch run is `docker-refs/heads/…`;
+# the same name here made the check wait on this run, a deadlock.
 concurrency:
-  group: docker-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  group: docker-image-${{ github.event.release.tag_name || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:

@@ -20,11 +20,42 @@ name: PR check
 # commit whose check never finished released untested (review
 # 2026-10-27, P1-4). Called, it checks out the caller's commit, or the
 # tag the caller was given (`ref`).
+#
+# Pull requests and pushes run it only when they touch something the
+# checks compile or read (the lists below; keep the two the same).
+# Docs, specs and the other workflows skip it. A release
+# (`workflow_call`) and a manual run are always checked in full.
 on:
   pull_request:
+    paths:
+      - "crates/**"
+      - "android/**"
+      - "ios/**"
+      - "tools/chat-scroll-sim/**"
+      - "third_party/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".rustfmt.toml"
+      - "clippy.toml"
+      - ".github/workflows/pr-check.yaml"
   push:
     branches:
       - "main"
+    paths:
+      - "crates/**"
+      - "android/**"
+      - "ios/**"
+      - "tools/chat-scroll-sim/**"
+      - "third_party/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".rustfmt.toml"
+      - "clippy.toml"
+      - ".github/workflows/pr-check.yaml"
   workflow_dispatch:
   workflow_call:
     inputs:
