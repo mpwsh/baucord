@@ -345,7 +345,7 @@ export component MainWindow inherits Window {
                 // Above the chat pane, so a tooltip at the edge is not
                 // painted over by it.
                 z: 1;
-                Sidebar { narrow: root.narrow; }
+                Sidebar { }
             }
             stage-box := Rectangle {
                 x: main-screen.rail-w;
@@ -360,10 +360,13 @@ export component MainWindow inherits Window {
                 x: main-screen.rail-w + main-screen.side-w;
                 width: main-screen.strip;
                 height: main-screen.height;
+                // From the width shown, which a narrow window holds
+                // below the stored one: the drag jumped to the stored
+                // width at its first move (P3-43).
                 pure function target(dx: length) -> length {
-                    return Math.clamp(State.sidebar-width + dx, 220px, Math.min(480px, root.width - 360px));
+                    return Math.clamp(main-screen.side-w + dx, 220px, Math.min(480px, root.width - 360px));
                 }
-                begin => { root.sidebar-preview = main-screen.rail-w + State.sidebar-width; }
+                begin => { root.sidebar-preview = main-screen.rail-w + main-screen.side-w; }
                 moving(dx) => { root.sidebar-preview = main-screen.rail-w + self.target(dx); }
                 done(dx) => {
                     State.sidebar-width = self.target(dx);
@@ -413,7 +416,10 @@ export component MainWindow inherits Window {
             }
             chat-pane := ChatPane {
                 narrow: root.narrow;
-                drawn: root.main-shown && State.app-shown;
+                // Hidden by the rail (the panel closed, Messages with no
+                // conversation) is not drawn either: its follow timer
+                // ran for a chat nobody saw (P2-62).
+                drawn: root.main-shown && State.app-shown && self.visible;
                 // A step lighter beside another column; the window's
                 // own ground when it has the room to itself.
                 ground: main-screen.msgs || !main-screen.pair ? Theme.bg-primary : Theme.bg-panel;
@@ -657,6 +663,7 @@ export component MainWindow inherits Window {
             volume-changed(v) => { Logic.watch-volume-changed(v); }
             mute-toggled(m) => { Logic.watch-mute-toggled(m); }
             stop-watching => { Logic.watch-stop(); }
+            camera-shown-changed(shown) => { Logic.watch-camera-shown(shown); }
             self-mute-toggled => { Logic.toggle-mute(); }
             self-deafen-toggled => { Logic.toggle-deafen(); }
         }
@@ -778,6 +785,9 @@ export component MainWindow inherits Window {
             init => { self.focus(); }
             key-pressed(ev) => {
                 if (ev.text == Key.Escape || ev.text == Key.Back) { Logic.menu-closed(); return accept; }
+                // Nothing in the menu takes the keyboard: Tab would
+                // walk out into the page behind it (P2-37).
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) { return accept; }
                 reject
             }
         }
@@ -971,6 +981,9 @@ export component MainWindow inherits Window {
                     if (State.viewer-has-next) { Logic.viewer-step(1); }
                     return accept;
                 }
+                // Nothing in the viewer takes the keyboard: Tab would
+                // walk out into the chat behind it (P2-37).
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) { return accept; }
                 reject
             }
             VerticalLayout {
@@ -992,6 +1005,10 @@ export component MainWindow inherits Window {
                         font-size: Theme.font-md;
                         font-weight: 600;
                         vertical-alignment: center;
+                        // A long name is cut, not Close pushed off a
+                        // 360 px screen: a Text without this is at least
+                        // as wide as its words.
+                        overflow: elide;
                         horizontal-stretch: 1;
                     }
                     // A phone has no image clipboard: the message menu
@@ -1160,7 +1177,8 @@ export component MainWindow inherits Window {
         }
         if State.channel-prompt-error != "" : Text {
             text: State.channel-prompt-error;
-            color: Theme.danger;
+            // The text token: raspberry itself is a fill (3.3:1 here).
+            color: Theme.danger-text;
             font-size: Theme.font-xs;
         }
         HorizontalLayout {
@@ -1372,7 +1390,7 @@ export component MainWindow inherits Window {
         }
         if State.channel-dialog-error != "" : Text {
             text: State.channel-dialog-error;
-            color: Theme.danger;
+            color: Theme.danger-text;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
@@ -1421,6 +1439,15 @@ export component MainWindow inherits Window {
     // ── Quitting with unsaved Settings changes ─────────────────────
     // Above the Settings page it is about. Escape, Back and a click
     // outside stay; Enter saves, as the accent button.
+    // The quit question's three buttons, measured: at a large text
+    // size or in a long translation they outgrow the card, and stack
+    // as on a phone (P3-44).
+    quit-cancel-w := Text { visible: false; text: Tr.cancel; font-size: Theme.font-body; font-weight: 500; }
+    quit-discard-w := Text { visible: false; text: Tr.quit-unsaved-discard; font-size: Theme.font-body; font-weight: 500; }
+    quit-save-w := Text { visible: false; text: Tr.quit-unsaved-save; font-size: Theme.font-body; font-weight: 500; }
+    property <bool> quit-row-fits: quit-cancel-w.preferred-width + quit-discard-w.preferred-width
+        + quit-save-w.preferred-width + 6 * Theme.gap-lg + 3 * Theme.gap-sm
+        <= Math.min(460px, root.page-rect.width - 48px) - 2 * Theme.gap-lg;
     if State.quit-ask-open : Modal {
         page: root.page-rect;
         card-width: 460px;
@@ -1437,7 +1464,7 @@ export component MainWindow inherits Window {
             wrap: word-wrap;
         }
         Hint { text: Tr.quit-unsaved-body; }
-        if !root.narrow : HorizontalLayout {
+        if !root.narrow && root.quit-row-fits : HorizontalLayout {
             spacing: Theme.gap-sm;
             Btn { text: Tr.cancel; clicked => { Logic.quit-ask-cancel(); } }
             Rectangle { }
@@ -1450,7 +1477,7 @@ export component MainWindow inherits Window {
         }
         // Three buttons side by side do not fit a phone's card: one
         // under the other, the answer Enter gives first.
-        if root.narrow : VerticalLayout {
+        if root.narrow || !root.quit-row-fits : VerticalLayout {
             spacing: Theme.gap-sm;
             Btn {
                 text: Tr.quit-unsaved-save;

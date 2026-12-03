@@ -311,7 +311,6 @@ pub enum RosterItem {
 /// Users pointing at a channel id with no metadata (a server bug, but
 /// hiding people would make it worse) are appended at the end without
 /// a header.
-#[allow(clippy::cast_possible_truncation)]
 // implicit_hasher: the shell hands us its std maps; genericizing the
 // hasher buys nothing here.
 #[allow(clippy::implicit_hasher)]
@@ -397,7 +396,6 @@ pub fn grouped_rows(
 /// has no 64-bit integer type) and back, losslessly.
 #[must_use]
 pub fn split_id(id: ClientId) -> (i32, i32) {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     {
         ((id & 0xFFFF_FFFF) as u32 as i32, (id >> 32) as u32 as i32)
     }
@@ -405,7 +403,6 @@ pub fn split_id(id: ClientId) -> (i32, i32) {
 
 #[must_use]
 pub fn join_id(lo: i32, hi: i32) -> ClientId {
-    #[allow(clippy::cast_sign_loss)]
     {
         (u64::from(hi as u32) << 32) | u64::from(lo as u32)
     }

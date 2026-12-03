@@ -139,17 +139,26 @@ def dms(active=-1):
     return rows
 
 
+# Each camera tile's picture, by tile: `stage-frames` beside the tiles
+# (P2-54: a frame rewrites its own row, not the tile's).
+CAMS = {'maru': ASSETS + '/cam-maru.png', 'empe': ASSETS + '/cam-empe.png'}
+
+
+def frames():
+    return [CAMS.get(t['name'], '') for t in tiles()]
+
+
 def tiles():
     return [
         row('StageTile', name='maru', index=2, initial='M', tile_tint=TINT['maru'], client_id_lo=2, speaking=True,
-            camera=True, frame=ASSETS + '/cam-maru.png', level_short='Lvl 12', xp_pct=60,
+            camera=True, level_short='Lvl 12', xp_pct=60,
             name_color=NAMECOL['maru'], has_name_color=True),
         row('StageTile', name='tomi', index=3, initial='T', tile_tint=TINT['tomi'], client_id_lo=3, role=1,
             level_short='Lvl 3', xp_pct=20),
         row('StageTile', name='vicky', index=4, initial='V', tile_tint=TINT['vicky'], client_id_lo=5,
             self_muted=True, level_short='Lvl 7', xp_pct=45, name_color=NAMECOL['vicky'], has_name_color=True),
         row('StageTile', name='empe', index=1, initial='E', tile_tint=TINT['empe'], client_id_lo=1, is_us=True,
-            role=4, camera=True, frame=ASSETS + '/cam-empe.png', level_short='Lvl 21', xp_pct=85),
+            role=4, camera=True, level_short='Lvl 21', xp_pct=85),
     ]
 
 
@@ -157,14 +166,14 @@ def base_state():
     return {
         'phase': 'main', 'connected': True, 'in-lobby': False, 'in-call': True, 'server-name': 'Los Conos',
         'greeting': 'Movie night every Friday', 'users-count-label': 'Users: 6',
-        'users': roster(), 'chat': GENERAL, 'dms': dms(), 'stage-tiles': tiles(),
+        'users': roster(), 'chat': GENERAL, 'dms': dms(), 'stage-tiles': tiles(), 'stage-frames': frames(),
         'stage-name': 'Lobby', 'stage-timer': '01:12:40', 'stage-channel': 1,
         'view-main': 1, 'view-chat': True, 'view-messages': False,
         'general-unread': 0, 'dm-unread-total': 2, 'perm-panel': True, 'perm-create-channels': True,
         'perm-create-invites': True, 'camera-available': True, 'active-dm': -1,
         'status-text': 'Connected', 'latency-line': 'Audio: 12ms | Net: 35ms',
         'latency-up': '0.1', 'latency-down': '0.4', 'resource-line': 'CPU 3.1% · Mem 44 MB',
-        'show-timestamps': True, 'max-chars': 400, 'perm-dm': True,
+        'show-timestamps': True, 'max-chars': 400,
     }
 
 
@@ -245,9 +254,8 @@ def shots():
         'sensitivity-line': 'Speak normally — the bar should turn green while you talk.'}}, '760x660')
 
     # The admin panel's Users tab.
-    A = lambda name, roles, online, seen, idx, keys=1: row('AdminUserRow', user_id=name, name=name, roles=roles,
-                                                            online=online, last_seen=seen, keys=keys,
-                                                            role_index=idx)
+    A = lambda name, roles, online, seen, idx: row('AdminUserRow', user_id=name, name=name, roles=roles,
+                                                    online=online, last_seen=seen, role_index=idx)
     s = base_state(); s.update({'admin-open': True, 'admin-tab': 0})
     out['admin'] = ({'State': s, 'AdminState': {
         'users': [A('empe', 'admin', True, 'now', 3), A('lucas', 'organizer, streamer', True, 'now', 4),

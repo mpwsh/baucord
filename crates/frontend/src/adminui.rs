@@ -111,6 +111,7 @@ pub(crate) fn close(app: &mut AppState) {
     s.set_audit(ModelRc::default());
     s.set_reports(ModelRc::default());
     app.admin_audit_oldest = None;
+    app.admin_audit_ids.clear();
     state.set_admin_open(false);
     // The page held the keyboard (see `settingsui::SettingsSurface::hide`).
     app.main.invoke_focus_composer();
@@ -188,16 +189,15 @@ fn wire(main: &MainWindow) {
             app.main.global::<AdminState>().set_role_edit_open(false);
         });
     });
+    // At once: a lifted mute or ban can be set again, and the notice
+    // line and the audit say who lifted it. The question guarded
+    // nothing (the copy review's dialogs to remove).
     logic.on_restriction_lift(|id| {
         app::with_current(move |app| {
             if let Ok(restriction_id) = u64::try_from(id) {
-                ask(
-                    app,
-                    PanelAction::Admin(AdminCommand::Lift { restriction_id }, TAB_RESTRICTIONS),
-                    t!("admin-confirm-lift"),
-                    t!("admin-confirm-lift-text"),
-                    t!("admin-lift"),
-                    false,
+                app.send_admin(
+                    AdminCommand::Lift { restriction_id },
+                    PendingAdmin::Panel(TAB_RESTRICTIONS),
                 );
             }
         });
@@ -370,6 +370,7 @@ pub fn refresh(app: &mut AppState, tab: i32) {
         TAB_AUDIT => {
             s.set_busy(true);
             app.admin_audit_oldest = None;
+            app.admin_audit_ids.clear();
             app.send_admin(
                 AdminCommand::AuditLog {
                     before: None,
@@ -423,7 +424,6 @@ pub fn take_outcome(app: &mut AppState, tab: i32, outcome: AdminOutcome) {
                     } else {
                         app::describe_ago(u.last_seen).into()
                     },
-                    keys: i32::try_from(u.keys.len()).unwrap_or(0),
                     role_index: top_role_index(app, &u.roles),
                 })
                 .collect();
@@ -494,7 +494,6 @@ pub fn take_outcome(app: &mut AppState, tab: i32, outcome: AdminOutcome) {
             s.set_storage_line(
                 t!("admin-storage", "used" => used.as_str(), "cap" => cap_text.as_str()).into(),
             );
-            #[allow(clippy::cast_precision_loss)]
             s.set_storage_frac((total as f64 / cap as f64) as f32);
         }
         AdminOutcome::Audit(entries) => {
@@ -515,8 +514,10 @@ pub fn take_outcome(app: &mut AppState, tab: i32, outcome: AdminOutcome) {
                 })
                 .collect();
             if tab == TAB_AUDIT {
+                app.admin_audit_ids = entries.iter().map(|e| e.id).collect();
                 s.set_audit(ModelRc::new(VecModel::from(fresh)));
             } else {
+                app.admin_audit_ids.extend(entries.iter().map(|e| e.id));
                 let shown = s.get_audit();
                 if let Some(model) = shown.as_any().downcast_ref::<VecModel<AdminAuditRow>>() {
                     for row in fresh {
@@ -614,6 +615,13 @@ pub fn take_error(app: &mut AppState, why: &str) {
     let s = app.main.global::<AdminState>();
     s.set_busy(false);
     s.set_notice(t!("chat-admin-refused", "why" => why).into());
+    // The Users tab's pickers show the pick at once: a refused role
+    // change stayed shown as if done. The tab is asked again (P3-45).
+    let state = app.main.global::<State>();
+    let users_shown = state.get_admin_open() && state.get_admin_tab() == TAB_USERS;
+    if users_shown {
+        refresh(app, TAB_USERS);
+    }
 }
 
 /// The roles tab is the client's own table.
@@ -838,12 +846,6 @@ fn ask(
     s.set_confirm_label(label.into());
     s.set_confirm_asks_reason(asks_reason);
     s.set_confirm_reason("".into());
-    // Lifting a restriction is the one confirmed action that takes
-    // nothing away.
-    s.set_confirm_danger(!matches!(
-        action,
-        PanelAction::Admin(AdminCommand::Lift { .. }, _)
-    ));
     s.set_confirm_open(true);
     app.admin_pending = Some(action);
 }
@@ -914,10 +916,31 @@ pub(crate) fn audit_action_text(action: &str) -> String {
     t!(key)
 }
 
+/// The server's channel list changed (`ChannelListUpdated`). Channel
+/// ids are places in that list, so the Channels tab's rows and a
+/// delete waiting for its confirmation may now name other channels:
+/// the question closes, and the tab is filled again. The rows stayed
+/// as they were, a deleted channel's too, and a second Delete or Edit
+/// acted on whichever channel had taken the id (the roster's menu
+/// closes for the same reason, review 2026-10 P1-8).
+pub(crate) fn channels_changed(app: &mut AppState) {
+    let s = app.main.global::<State>();
+    if !s.get_admin_open() {
+        return;
+    }
+    if matches!(app.admin_pending, Some(PanelAction::DeleteChannel(_))) {
+        app.admin_pending = None;
+        app.main.global::<AdminState>().set_confirm_open(false);
+    }
+    if s.get_admin_tab() == TAB_CHANNELS {
+        fill_channels(app);
+    }
+}
+
 /// One audit line as it happens (`AuditLine`, 1.5): at the top of the
 /// Audit tab when it is open. The "Admin logs" conversation it went
 /// to is gone; the tab is the one place for the log.
-pub(crate) fn audit_line(app: &AppState, entry: &client::protocol::AuditEntry) {
+pub(crate) fn audit_line(app: &mut AppState, entry: &client::protocol::AuditEntry) {
     let s = app.main.global::<State>();
     if !s.get_admin_open() {
         return;
@@ -940,8 +963,21 @@ pub(crate) fn audit_line(app: &AppState, entry: &client::protocol::AuditEntry) {
     let shown = a.get_audit();
     if let Some(model) = shown.as_any().downcast_ref::<VecModel<AdminAuditRow>>() {
         model.insert(0, row);
+        app.admin_audit_ids.push_front(entry.id);
+        // A tab left open on a busy server grew a row per line for as
+        // long as it stayed open (P3-33): the oldest go, and "load
+        // more" brings them back from the new oldest.
+        while model.row_count() > AUDIT_LIVE_CAP {
+            model.remove(model.row_count() - 1);
+            app.admin_audit_ids.pop_back();
+            app.admin_audit_oldest = app.admin_audit_ids.back().copied();
+            a.set_audit_more(true);
+        }
     }
 }
+
+/// Rows the Audit tab keeps while lines arrive live.
+const AUDIT_LIVE_CAP: usize = 1000;
 
 /// The index, in the rank-ordered table, of the highest role a user
 /// holds; -1 with none (the dropdown's placeholder).

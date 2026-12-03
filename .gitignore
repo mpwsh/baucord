@@ -16,3 +16,11 @@ baucord.db-wal
 *.key
 *.pem
 *.pin
+# Signing material and local secrets (P3-51): never committed.
+*.p12
+*.p8
+*.jks
+*.keystore
+*.mobileprovision
+.env
+.env.*

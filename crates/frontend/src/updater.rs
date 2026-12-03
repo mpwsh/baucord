@@ -191,8 +191,12 @@ fn download_zip(
 
     info!("Downloading {url} → {}", dest.display());
 
+    // A stalled link fails in 30 s; a slow one may take as long as it
+    // needs. A total of 30 s failed every download of the tens-of-MB
+    // zips on a slow line (UPD-2).
     let agent: ureq::Agent = ureq::config::Config::builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .build()
         .into();
 
@@ -234,7 +238,6 @@ fn download_zip(
         }
         downloaded += n as u64;
         if let Some(total) = content_length {
-            #[allow(clippy::cast_precision_loss)]
             let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
             progress.store(frac.to_bits(), Ordering::Relaxed);
         }
@@ -251,6 +254,39 @@ fn download_zip(
     info!("Download complete: {}", dest.display());
 
     Ok(dest)
+}
+
+/// What an update cut short leaves beside the app: the bare binary's
+/// staging folder and a `.zip.part`, the bundle's work folder. Removed
+/// at startup — an update that finished relaunched this copy, and one
+/// that did not starts again from the download (P3-32).
+pub fn clean_leftovers() {
+    let mut dirs = Vec::new();
+    if let Some(app) = installed_bundle() {
+        dirs.push(update_dir(&app));
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    if let Some(exe_dir) = &exe_dir {
+        dirs.push(exe_dir.join(".baucord-update-staging"));
+    }
+    for dir in dirs.iter().filter(|d| d.is_dir()) {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => info!("removed what an update left in {}", dir.display()),
+            Err(e) => warn!("could not remove {}: {e}", dir.display()),
+        }
+    }
+    let Some(entries) = exe_dir.and_then(|d| std::fs::read_dir(d).ok()) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("baucord") && name.ends_with(".zip.part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 // ── Install ─────────────────────────────────────────────────────────────
@@ -381,15 +417,28 @@ pub fn extract_and_install(zip_path: &str) -> Result<(), String> {
 
     info!("Replaced {main_exe} via self_replace");
 
-    // Copy the companion executable (not locked — plain overwrite)
+    // The companion server: a plain overwrite. It is past the point of
+    // no return (the app above is already replaced), so a failure here
+    // is said and the update goes on: a running server holds its file
+    // on Windows, and an error left the new app unlaunched and the
+    // staging folder behind (P1-21). That server keeps its version
+    // until the next update; its database migrates when a new one
+    // starts, after copying itself (`<db>.schema-<n>`).
     let companion_exe = exe_name(COMPANION_EXE_STEM);
     let new_companion = extract_dir.join(&companion_exe);
     if new_companion.exists() {
-        ensure_executable(&new_companion)?;
         let dest_companion = exe_dir.join(&companion_exe);
-        std::fs::copy(&new_companion, &dest_companion)
-            .map_err(|e| format!("Failed to copy {companion_exe}: {e}"))?;
-        info!("Copied {companion_exe}");
+        let copied = ensure_executable(&new_companion).and_then(|()| {
+            std::fs::copy(&new_companion, &dest_companion)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        match copied {
+            Ok(()) => info!("Copied {companion_exe}"),
+            Err(e) => log::warn!(
+                "{companion_exe} not updated ({e}); is it running? It keeps its old version"
+            ),
+        }
     }
 
     cleanup_staging(&zip_path, &extract_dir);

@@ -75,20 +75,6 @@ impl WavWriter {
         Ok(())
     }
 
-    /// `n` samples of silence.
-    ///
-    /// # Errors
-    /// As [`Self::write`].
-    pub fn silence(&mut self, mut n: u64) -> io::Result<()> {
-        const ZEROS: [i16; 4096] = [0; 4096];
-        while n > 0 {
-            let take = n.min(ZEROS.len() as u64);
-            self.write(&ZEROS[..usize::try_from(take).unwrap_or(0)])?;
-            n -= take;
-        }
-        Ok(())
-    }
-
     /// Samples written so far.
     #[must_use]
     pub fn samples(&self) -> u64 {
@@ -196,7 +182,7 @@ mod tests {
         let path = dir.join("1.wav.part");
         let mut w = WavWriter::create(&path, 16_000).unwrap();
         w.write(&[1, -1, 2]).unwrap();
-        w.silence(5).unwrap();
+        w.write(&[0; 5]).unwrap();
         assert_eq!(w.samples(), 8);
         let size = w.finish().unwrap();
         assert_eq!(size, 44 + 16);

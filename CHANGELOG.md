@@ -34,6 +34,182 @@ back it up before you update the server (`server backup FILE.tar`).
 - **The server image is Debian 13** (builder and distroless runtime),
   for ONNX Runtime's glibc 2.38. Nothing to do on the host.
 
+### Fixed
+
+- **The REC label stays up while a recording runs.** Whenever the
+  channel list changed during a recording — a channel made, edited or
+  deleted, a temporary one expiring — the label went from every
+  screen, the recording went on, and people who joined after saw and
+  heard nothing of it. The server names running recordings again with
+  every list. **The server fix alone is enough** for 1.5.x apps.
+- **What you say after unmuting is in the recording.** After a mute, a
+  released push-to-talk key or a phone's closed microphone, the
+  recorder put your next words where you had stopped, in the past, and
+  dropped them: after ten seconds muted, about the first nine seconds
+  of what you said, until your next pause. Transcripts lacked the same
+  words. Server fix; every app version is covered.
+- **A long silence in a recording no longer eats the server's
+  memory.** With every microphone in the room muted or on
+  push-to-talk, nothing reaches the recorder, and the first word after
+  such a silence made it build the whole silence in memory first: half
+  a gigabyte for half an hour, four for four hours. (An open, quiet
+  microphone still sends a little, so a room of those was never
+  affected.)
+- **Speech a bad link delivers in one burst is recorded whole.** When
+  a link held a third of a second of speech or more and delivered it
+  at once, most of it was laid on one spot of the recording: a click,
+  and the words gone. It is laid end to end now, late by what the link
+  held, until the speaker's next pause.
+- **The `recorder` role exists on servers first installed with
+  1.5.x.** There it was never made, and every guest wore its mic
+  glyph. Updating the server adds the role and clears the glyph;
+  servers upgraded from before 1.5 already had it and keep theirs.
+- **A custom role keeps its rank when you edit it.** A role made
+  before 1.5 as "member plus something" fell below the members at its
+  next edit, a rename included, because 1.5 gave members the camera.
+- **A camera goes off when its channel is deleted or renamed under
+  you**, as it does when you move. It stayed on, uploading from the
+  lobby.
+- **A sharing restriction covers the camera too.**
+- **An admin's move cannot put an old app into a channel that is
+  being recorded**, as joining it could not.
+- **Deleting your account takes you out of the server's list of who
+  may fetch a recording at once**, not at its next restart. The
+  recordings you were in stay for the others (`web/privacy.html` and
+  `web/delete-account.html` now say what a recording is and how long
+  it is kept: read them over before the site deploys).
+- **A recording can only be downloaded in parts.** Asked for whole —
+  no released app does — the server read up to gigabytes into memory.
+- **A deleted message in a conversation reads "Message deleted"**, not
+  "Mess".
+- **On a phone, a tap on a conversation's time in the inbox no longer
+  closes the conversation.**
+- **On a narrow phone, the picture viewer's Close stays on screen**
+  under a long sender name; the name is cut instead.
+- **Admin → Channels follows the channel list.** After a delete the
+  row stayed, and the rows under it then named other channels: a
+  second Delete or Edit acted on the wrong one. A channel's Edit
+  dialog left open while the list changes follows its channel, and
+  closes if that channel is gone.
+- **macOS: a microphone or speaker whose sample rate changes comes
+  back by itself** (Audio MIDI Setup, an app that switches the
+  device's rate). It stayed silent until picked again.
+- **Settings → Camera's preview closes the camera when the window is
+  hidden or minimized.**
+- **Wording.** About fifty messages say what happened and what to do
+  next, in all three languages: connect failures ("Can't reach the
+  server" no longer blames packet loss), the kick dialog (it forgets
+  every device and role, not "this device"), camera and download
+  failures, the admin confirmations. In Spanish the Keyboard tab is
+  "Teclado", as the hint that sends you there says.
+- **Your own camera is as smooth as everyone else's.** Your tile in
+  Channel view, and Settings → Camera's preview, showed every second
+  picture of your camera — 15 a second from a 30 fps camera — while
+  the others saw all of them. It shows every one now. While nothing
+  shows it (the window in the tray, Settings or the channel list in
+  front; minimized too on macOS and X11), the app no longer makes
+  those pictures or wakes up for them, which it did 15 times a second.
+
+- **A minimized window is hidden on Windows and Wayland too.** The
+  system never said so there, so a minimized app went on receiving,
+  decoding and drawing every camera in the channel, and kept the chat's
+  and the timers' work going. It stops now, as it did on macOS and X11.
+- **A camera nobody watches is not sent.** With nobody's Channel view
+  open, the camera's pictures were encoded and uploaded for nothing.
+  After three seconds unwatched it rests, and starts again with a sharp
+  picture as soon as someone looks.
+- **Cameras cost less to watch.** A tile decodes its camera at 640×360,
+  the most a tile shows, instead of the camera's full size.
+- **A phone in the background stops receiving the camera of the stream
+  it was watching** (1.5.2): 1.7 Mbit/s for nothing.
+- **A camera that stops sending pictures turns off** with a notice
+  (a virtual camera whose source closed), instead of hanging until the
+  app restarts. On Windows, a camera's every format is listed, each
+  once, and raising the quality while it is on takes effect.
+- **Blocking someone takes their camera off your screen**, and a quick
+  camera off and on no longer comes back off.
+- **A sharing restriction stops a share or camera already running.**
+- **Cancel on a recording's download cancels it**, and Save works again
+  at once. A download the server refuses ends with an error instead of
+  waiting for ever. Phones save a recording without reading it into
+  memory whole (346 MB per hour recorded).
+- **Many files at once no longer hold up the cameras.** A new device
+  fetching dozens of pictures could leave no room for a camera's next
+  pictures.
+- **Linux (X11): push-to-talk works while another program holds the
+  keyboard** (a game, a VM window).
+- **Phones: scrolling the emoji palette or a list no longer closes it.**
+  Buttons are 44 points tall on touch screens.
+- **Messages that need reading stay on the connect card** until you
+  close them: the server's identity changed, a version mismatch, the
+  reconnect gave up. They vanished after five seconds.
+- **Microphone, device, screen-share, camera, decoder and update
+  failures are in your language**, and say what to do.
+- **Settings → Profile's identity buttons fit a phone.** Regenerate
+  acts at once and offers Undo, instead of asking first; Import keeps
+  the old key so Undo can bring it back.
+- **Tab stays inside an open dialog or menu**; a new stream window takes
+  its keys (F, M, C, +, −, 0) without a click first; the camera box's
+  handles no longer catch taps while hidden on a touch screen.
+- **Spanish and Portuguese fit**: buttons and checkbox titles that were
+  cut or overflowed grow or wrap. A file's name shows two lines before
+  it is cut. Reports and Audit show the whole evidence, the reporter's
+  note included, on every width; Admin → Files shows a long name whole.
+- **Android: a message notification tapped after the app was closed
+  opens the conversation.**
+- **Less waking up.** The sound output sleeps while nothing plays (it
+  woke 100 times a second to mix silence whenever a device was open);
+  the microphone's worker wakes once per frame, not twice; the device
+  poll no longer runs where it cannot find anything (Linux, a phone in
+  the lobby); the link statistics, the resource line and Settings' log
+  view work only while something shows them; the chat's follow timer
+  stops while the chat is hidden; the admin panel's long tabs build
+  only the rows on screen. A stream window that is wholly covered
+  (macOS, X11) stops decoding. Pasting a picture no longer stalls the
+  window. Old cached avatars are pruned after 60 days.
+- **Windows: a server that goes away is one log line**, not one per
+  packet, and the batch of packets around it is no longer dropped.
+- **Updates download on a slow line.** A download that took longer
+  than 30 seconds always failed; now only a link that stalls for 30
+  seconds does. A 1.5.2 desktop updating while its dedicated server
+  runs finishes the update and leaves that server for the next one.
+
+### For server hosts
+
+- **The database is copied before a migration**, whole and consistent,
+  to `baucord.db.schema-<n>` beside it. Delete it once the new version
+  runs well.
+- **Recordings no longer count against `files.total_cap_gb`**; they have
+  `recording.total_cap_gb`. A recording that finishes while the server
+  shuts down keeps its row; `server backup` includes running
+  recordings' spool; pruning a recording no longer logs a false
+  warning. `recording.transcribe` downloads the model into `models/`
+  in the identity folder unless `RAMBLE_MODELS_DIR` is set.
+- **Renaming an occupied channel keeps its people and its recording.**
+  They were all sent to the lobby.
+- **A restarted server resets the old sessions at once**: clients
+  reconnect in a second, not after 30.
+- **Cameras are no longer capped by the screen shares' viewer limit**:
+  on the official server the ninth person of a room of ten saw no one's
+  camera. A camera's viewers are its channel. Auto-AFK leaves people
+  with their camera on alone.
+- **`logging.stats_interval_secs: 0` turns the stats line off.** The
+  relay line counts cameras apart from screens.
+- **ONNX Runtime is in the third-party notices.**
+
+### Bot gateway
+
+- A bot dropped for not reading its frames is told why (a close
+  frame). One bot's `STOP` no longer drops another bot's queued audio.
+- Without `--token`, requests a web browser sends are refused, so a web
+  page cannot drive a bot on the same machine; the token is compared
+  in constant time.
+- `--server` is resolved again at every reconnect, and IPv6 servers
+  work. The gateway announces only what it reads (no camera,
+  transcripts or admin feeds). A graceful server restart no longer
+  ends every bot; a playing bot reconnects with a backoff; the voice
+  queue is bounded; each bot costs no wakeups while idle.
+
 ## 1.5.2
 
 Fixes to 1.5.1, and a streamer's camera in their stream.

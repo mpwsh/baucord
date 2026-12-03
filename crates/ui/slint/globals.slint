@@ -75,8 +75,6 @@ export struct UserRow {
     // menu opens (review P1-9).
 }
 
-/// A channel as the "Move to" submenu lists it (visible ones only).
-
 /// One direct-message conversation in the sidebar's Messages section.
 export struct DmRow {
     name: string,
@@ -115,8 +113,7 @@ export struct StageTile {
     // "Watching", their camera is in the stream's window.
     watching: bool,
     is-us: bool,
-    camera: bool,        // a camera is on and its picture is here
-    frame: image,
+    camera: bool,        // a camera is on and its picture is in `stage-frames`
     // The roster row's role glyph (a custom role's own, or the built-in
     // marks), the level as a short label ("Lv 3", "" = unknown) and
     // the progress to the next one (0…100, -1 = unknown).
@@ -447,7 +444,6 @@ export global State {
     /// Which DM is open in the chat pane; -1 = General.
     in property <int> active-dm: -1;
     in property <string> conv-name;         // the partner's name when a DM is open
-    in property <bool> perm-dm: false;      // we may send DMs (members and up)
     /// Sum of unread DMs, for the Messages header.
     in property <int> dm-unread-total: 0;
     /// Messages that landed in General while a DM was open.
@@ -477,6 +473,10 @@ export global State {
     in-out property <string> dm-filter;
     /// Channel view: the people in our channel.
     in property <[StageTile]> stage-tiles;
+    /// Each tile's camera picture, by the same index: a frame rewrites
+    /// its own row here, not the tile's, so the tile's other bindings
+    /// do not run again 30 times a second (P2-54).
+    in property <[image]> stage-frames;
     in property <string> stage-name;
     in property <string> stage-timer;
     in property <bool> stage-recording;
@@ -562,7 +562,6 @@ export global Logic {
     callback toggle-mute();
     callback toggle-deafen();
     callback toggle-share();
-    callback disconnect();
     /// The hang-up button: leave the call for the lobby while
     /// `State.in-call`, disconnect otherwise.
     callback hang-up();
@@ -648,7 +647,9 @@ export global Logic {
     /// A printable key landed on a chat row (focus went there with a
     /// text selection): the host appends it to the draft and refocuses
     /// the composer, so typing anywhere in the chat writes a message.
-    callback type-through(string);
+    /// `true` when it took the key; a special one (Tab, Escape, an
+    /// arrow) is left to the row (P3-46).
+    callback type-through(string) -> bool;
     /// The paperclip: any file — an image previews as before, the
     /// rest uploads and posts as a card (spec §7).
     callback attach-image();
@@ -683,6 +684,8 @@ export global Logic {
     callback watch-volume-changed(float);
     callback watch-mute-toggled(bool);
     callback watch-stop();
+    /// The page's camera box hidden or shown (P2-52).
+    callback watch-camera-shown(bool);
     callback gif-hover(int, bool);        // row-id, entering
 
     // Image preview overlay

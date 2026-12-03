@@ -224,8 +224,20 @@ pub fn valid_role_icon(icon: &str) -> bool {
 /// last-admin guard).
 pub const CUSTOM_ROLE_PERMISSIONS: u64 = ADMIN_PERMISSIONS & !ADMIN;
 
+/// What places a custom role in the member tier, and in the organizer
+/// tier ([`derived_rank`]): what those built-ins held when ranks were
+/// first derived. Frozen: a permission a built-in gains later is not
+/// asked of a custom role. It was the built-ins' current sets, and 1.5
+/// gave members [`CAMERA`]: a "moderator" made before it as member
+/// plus kick no longer held all a member has, and fell from rank 15 to
+/// 5 — below the members it moderates — at its next edit, a rename
+/// included.
+const MEMBER_TIER: u64 = GUEST_PERMISSIONS | DM | SHARE | UPLOAD | CREATE_INVITES;
+const ORGANIZER_TIER: u64 = MEMBER_TIER | CREATE_CHANNELS | MANAGE_OWN_CHANNELS;
+
 /// A custom role's rank follows from its permissions: the tier of the
-/// highest built-in whose whole set it contains, placed just above
+/// highest built-in whose set it contains ([`MEMBER_TIER`],
+/// [`ORGANIZER_TIER`]), placed just above
 /// that tier — everything a member has sits above members and below
 /// organizers; everything an organizer has (an administrator without
 /// the `admin` bit) sits above organizers and below admins. Nothing
@@ -234,12 +246,16 @@ pub const CUSTOM_ROLE_PERMISSIONS: u64 = ADMIN_PERMISSIONS & !ADMIN;
 /// moderation rank rule and the channel gates.
 #[must_use]
 pub fn derived_rank(permissions: u64) -> Rank {
-    BUILTIN_ROLES
-        .iter()
-        .filter(|r| r.rank < RANK_ADMIN && permissions & r.permissions == r.permissions)
-        .map(|r| r.rank + 5)
-        .max()
-        .unwrap_or(RANK_GUEST + 5)
+    // Every bit of the tier, where `has` asks for any.
+    let holds = |tier: u64| permissions & tier == tier;
+    let tier = if holds(ORGANIZER_TIER) {
+        RANK_ORGANIZER
+    } else if holds(MEMBER_TIER) {
+        RANK_MEMBER
+    } else {
+        RANK_GUEST
+    };
+    tier + 5
 }
 
 /// The bit for a permission name (`"share"`), or `None`.
@@ -352,6 +368,22 @@ mod tests {
         assert_eq!(derived_rank(GUEST_PERMISSIONS | KICK), RANK_GUEST + 5);
         assert_eq!(derived_rank(MEMBER_PERMISSIONS | SHARE), RANK_MEMBER + 5);
         assert_eq!(derived_rank(ORGANIZER_PERMISSIONS), RANK_ORGANIZER + 5);
+        // A role made before a built-in gained a permission keeps its
+        // tier: member plus kick, from before members had `CAMERA`.
+        assert_eq!(
+            derived_rank((MEMBER_PERMISSIONS & !CAMERA) | KICK),
+            RANK_MEMBER + 5,
+            "a role from before 1.5 fell to the guests' tier at its next edit"
+        );
+        assert_eq!(
+            derived_rank((ORGANIZER_PERMISSIONS & !CAMERA) | KICK),
+            RANK_ORGANIZER + 5
+        );
+        // The frozen tiers are within what the built-ins hold today.
+        assert_eq!(MEMBER_PERMISSIONS & MEMBER_TIER, MEMBER_TIER);
+        assert_eq!(ORGANIZER_PERMISSIONS & ORGANIZER_TIER, ORGANIZER_TIER);
+        // One of a tier's permissions is not the tier.
+        assert_eq!(derived_rank(GUEST_PERMISSIONS | DM), RANK_GUEST + 5);
         // Everything but gold: above organizers, below admins.
         let steward = CUSTOM_ROLE_PERMISSIONS & !GOLD_NAME;
         assert!(derived_rank(steward) > RANK_ORGANIZER);

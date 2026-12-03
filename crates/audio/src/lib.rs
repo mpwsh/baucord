@@ -198,7 +198,10 @@ pub(crate) struct Traits {
     /// cancellation is Off ([`communications_default`]).
     pub(crate) reference: bool,
     /// The desktop: with no device picked, the OS default is followed.
-    /// A phone's routing is the system's.
+    /// A phone's routing is the system's, and on Linux cpal's ALSA
+    /// default is the `default` PCM whatever the sound server routes it
+    /// to: its name never changes, so polling it found nothing, every
+    /// 2 s (P2-46). The sound server moves that PCM itself.
     pub(crate) follows_default: bool,
 }
 
@@ -210,7 +213,14 @@ impl Traits {
         shared_unit: SHARED_VOICE_UNIT,
         routes: cfg!(target_os = "android"),
         reference: cfg!(windows),
-        follows_default: cfg!(not(any(target_os = "android", target_os = "ios"))),
+        follows_default: cfg!(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd"
+        ))),
     };
 }
 
@@ -404,6 +414,34 @@ fn comm_plan(
 pub struct IncomingSender {
     tx: Sender<Incoming>,
     stats: Arc<AudioStats>,
+    /// Wakes a playback worker resting with nothing to play.
+    doorbell: Doorbell,
+}
+
+/// The open output worker's ring for the packets and the chimes, where
+/// the network thread finds it: a new output, a new ring. Rings only a
+/// worker that rests (P2-44), so a busy one is not woken twice.
+#[derive(Clone, Default)]
+struct Doorbell(Arc<Mutex<Option<latch::Ring>>>);
+
+impl Doorbell {
+    fn ring(&self) {
+        if let Some(ring) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            ring.ring_if_resting();
+        }
+    }
+
+    fn hang(&self, ring: Option<latch::Ring>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ring;
+    }
 }
 
 impl IncomingSender {
@@ -415,7 +453,10 @@ impl IncomingSender {
         // also correct while deafened or before an output device exists.
         self.stats.record_packet_received(packet.opus_data.len());
         match self.tx.try_send((packet, Instant::now())) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.doorbell.ring();
+                true
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
         }
     }
@@ -443,6 +484,8 @@ pub struct VoiceChat {
     loopback_tx: Sender<PcmFrame>,
     loopback_rx: Receiver<PcmFrame>,
     sound_tx: Sender<sounds::SoundType>,
+    /// The playback worker's ring for packets and chimes (P2-44).
+    doorbell: Doorbell,
     sound_rx: Option<Receiver<sounds::SoundType>>,
     /// The chimes, decoded once here for every output this engine
     /// opens (review 2026-10, P3-25).
@@ -709,6 +752,7 @@ impl VoiceChat {
             loopback_tx,
             loopback_rx,
             sound_tx,
+            doorbell: Doorbell::default(),
             input_config,
             sound_rx: Some(sound_rx),
             sounds: Arc::new(sounds::SoundBank::new()),
@@ -1200,6 +1244,7 @@ impl VoiceChat {
         self.output_gain.store(gain, Ordering::Relaxed);
         self.deafened.store(deafened, Ordering::Relaxed);
         output.start()?;
+        self.doorbell.hang(output.doorbell());
         Ok(Playback::Real(output))
     }
 
@@ -1680,7 +1725,9 @@ impl VoiceChat {
     // ── Public API ───────────────────────────────────────────────────────
 
     pub fn play_sound(&self, sound: SoundType) {
-        let _ = self.sound_tx.try_send(sound);
+        if self.sound_tx.try_send(sound).is_ok() {
+            self.doorbell.ring();
+        }
     }
 
     /// The encoder's packets, for the thread that sends them: the
@@ -1699,6 +1746,7 @@ impl VoiceChat {
         IncomingSender {
             tx: self.network_to_output_tx.clone(),
             stats: self.stats.clone(),
+            doorbell: self.doorbell.clone(),
         }
     }
 
@@ -1848,8 +1896,7 @@ impl VoiceChat {
         let seen = self.findings();
         let retry =
             (seen.any() || self.aec_replan).then(|| self.last_restart_attempt + self.retry_after);
-        let open = self.input.is_some() || self.output.is_some();
-        let poll = (open && !self.has_device_events())
+        let poll = (self.poll_watches() && !self.has_device_events())
             .then(|| self.last_device_poll + DEFAULT_DEVICE_POLL);
         match (retry, poll) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1996,14 +2043,30 @@ impl VoiceChat {
         restarted
     }
 
+    /// Whether the slow poll can find anything: a voice-call plan that
+    /// can go stale, or a default device followed. Neither (an
+    /// iPhone's lobby; Linux, whose default never changes name) and the
+    /// voice thread is not woken for it every 2 s (P2-46).
+    fn poll_watches(&self) -> bool {
+        if self.input.is_none() && self.output.is_none() {
+            return false;
+        }
+        let plan = self.traits.voice_path && (self.call_path_wanted() || self.aec_wanted);
+        let defaults = self.traits.follows_default
+            && ((self.input.is_some() && self.config.input_device.is_none())
+                || (self.output.is_some() && self.config.output_device.is_none()));
+        plan || defaults
+    }
+
     /// The slow poll where the OS sends no events (everything but
     /// Windows): the voice-call plan against the output, and on desktop
     /// the default devices.
     fn poll_devices(&mut self, now: Instant) {
         // Slow poll for default-device changes where there are no events.
         let watching = self.has_device_events();
-        let poll_due =
-            !watching && now.duration_since(self.last_device_poll) >= DEFAULT_DEVICE_POLL;
+        let poll_due = !watching
+            && self.poll_watches()
+            && now.duration_since(self.last_device_poll) >= DEFAULT_DEVICE_POLL;
         if poll_due {
             self.last_device_poll = now;
             // The voice-call plan follows the output (headphones plugged

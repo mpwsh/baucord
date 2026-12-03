@@ -133,7 +133,6 @@ impl FileMeta {
 /// `1.2 MB`, `640 KB`, `12 B` — the client's twin of the server's.
 #[must_use]
 pub fn human_size(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
     let b = bytes as f64;
     if bytes >= 1 << 30 {
         format!("{:.1} GB", b / f64::from(1u32 << 30))

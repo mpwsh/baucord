@@ -225,9 +225,13 @@ component MessageRow inherits RowFrame {
         width: 0px;
         height: 0px;
         visible: false;
+        // What the cell shows: a deleted message has no body, and its
+        // bubble was as wide as its time ("Mess" of "Message deleted").
         measure := Text {
-            text: root.data.edited ? "\{root.data.body} \{Tr.chat-edited-mark}" : root.data.body;
-            font-size: Theme.font-message;
+            text: root.data.deleted ? Tr.chat-deleted-placeholder
+                : root.data.edited ? "\{root.data.body} \{Tr.chat-edited-mark}" : root.data.body;
+            font-size: root.data.deleted ? Theme.font-body : Theme.font-message;
+            font-italic: root.data.deleted;
         }
     }
     if root.bubble : Rectangle {
@@ -318,8 +322,7 @@ component MessageRow inherits RowFrame {
             key-pressed(ev) => {
                 if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
                     && ev.text != "") {
-                    Logic.type-through(ev.text);
-                    return accept;
+                    if (Logic.type-through(ev.text)) { return accept; }
                 }
                 reject
             }
@@ -332,7 +335,9 @@ component MessageRow inherits RowFrame {
             text: root.data.body-styled;
             default-color: Theme.text-primary;
             default-font-size: Theme.font-message;
-            link-color: Theme.accent-text;
+            // On our own bubble's blue the accent read at 2.90–3.92:1;
+            // the bubble's own light tone reads.
+            link-color: root.bubble && root.mine ? Theme.bubble-own-meta : Theme.accent-text;
             link-clicked(url) => { if (!root.held) { Logic.link-clicked(url); } }
         }
         gone := Text {
@@ -383,8 +388,7 @@ component SystemRow inherits Rectangle {
             key-pressed(ev) => {
                 if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
                     && ev.text != "") {
-                    Logic.type-through(ev.text);
-                    return accept;
+                    if (Logic.type-through(ev.text)) { return accept; }
                 }
                 reject
             }
@@ -399,8 +403,10 @@ component SystemRow inherits Rectangle {
 // bytes into the Downloads folder.
 component FileRow inherits RowFrame {
     top: root.cozy && root.head ? Theme.gap-xs : 2px;
-    height: root.top + (root.cozy && root.head ? 20px : 0px) + 60px + Theme.gap-xs;
+    height: root.top + (root.cozy && root.head ? 20px : 0px) + root.card-h + Theme.gap-xs;
     header-margin: Theme.gap-md;
+    // Taller when the name takes a second line (P2-41).
+    property <length> card-h: Math.max(60px, name.height + 2px + meta.preferred-height + 2 * Theme.gap-sm);
 
     property <length> card-w: Math.min(360px, root.width
         - (root.bubble ? 24px : (root.cozy ? Theme.chat-gutter : Theme.gap-sm) + Theme.gap-md));
@@ -409,7 +415,7 @@ component FileRow inherits RowFrame {
             : root.bubble ? 12px : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
         y: root.top + (root.cozy && root.head ? 20px : 0px);
         width: root.card-w;
-        height: 60px;
+        height: root.card-h;
         border-radius: Theme.radius-md;
         background: Theme.bg-secondary;
         border-width: 1px;
@@ -435,16 +441,21 @@ component FileRow inherits RowFrame {
                 alignment: center;
                 spacing: 2px;
                 horizontal-stretch: 1;
-                Text {
+                // Two lines before the cut: on a phone one line held
+                // "Scr…" (P2-41). A name has few spaces: break anywhere.
+                name := Text {
                     text: root.data.body;
                     color: Theme.text-primary;
                     font-size: Theme.font-body;
                     font-weight: 500;
+                    wrap: char-wrap;
                     overflow: elide;
+                    height: Math.min(self.preferred-height,
+                        2.5 * (self.font-metrics.ascent - self.font-metrics.descent));
                 }
                 // The size — or, while bytes move, what is
                 // happening and how far along.
-                Text {
+                meta := Text {
                     text: root.data.transfer-kind == 1
                         ? Tr.file-uploading-pct + " " + root.data.transfer-pct + "%"
                         : root.data.transfer-kind == 2
@@ -648,8 +659,7 @@ component CodeRow inherits RowFrame {
                 key-pressed(ev) => {
                     if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
                         && ev.text != "") {
-                        Logic.type-through(ev.text);
-                        return accept;
+                        if (Logic.type-through(ev.text)) { return accept; }
                     }
                     reject
                 }
@@ -802,7 +812,9 @@ component ComposerField inherits Rectangle {
     border-radius: Theme.radius-md;
     background: Theme.surface;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.accent : Theme.border;
+    // The focus cue must reach 3:1: the accent itself is 2.35–2.89:1
+    // on the field's ground, its text tone 4.86–5.98:1.
+    border-color: input.has-focus ? Theme.accent-text : Theme.border;
     animate border-color { duration: 150ms; }
 
     in property <string> placeholder;
@@ -1670,6 +1682,10 @@ export component ChatPane inherits Rectangle {
 
     // ── Emoji palette (in-window popover) ──────────────────────────
     emoji-pop := PopupWindow {
+        // A release inside closed a popup that closes on any click,
+        // after a pan too: on touch the palette shut as a finger
+        // scrolled it (P1-26). A pick closes it below.
+        close-policy: close-on-click-outside;
         x: Theme.gap-md;
         y: root.height - 400px;
         width: Math.min(392px, root.width - 2 * Theme.gap-md);
@@ -1737,6 +1753,7 @@ export component ChatPane inherits Rectangle {
                                 clicked => {
                                     if (idx < State.emoji.length) {
                                         Logic.emoji-picked(State.emoji[idx].glyph);
+                                        emoji-pop.close();
                                     }
                                 }
                             }

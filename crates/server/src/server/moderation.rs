@@ -32,7 +32,10 @@ fn permission_removed_by(kind: RestrictionKind) -> u64 {
         RestrictionKind::GeneralText => permissions::TEXT_GENERAL,
         RestrictionKind::Dm => permissions::DM,
         RestrictionKind::Upload => permissions::UPLOAD,
-        RestrictionKind::Share => permissions::SHARE,
+        // Sharing is a screen or a camera: the camera names this
+        // restriction as its own (`handle_camera_start`), and it took
+        // nothing from it.
+        RestrictionKind::Share => permissions::SHARE | permissions::CAMERA,
         RestrictionKind::Profile => 0,
     }
 }
@@ -667,6 +670,19 @@ impl ChatServer {
                 let sessions = self.sessions_of(&user_id);
                 if sessions.is_empty() {
                     return Err(AdminError::NoSuchUser);
+                }
+                // Nobody is recorded without the REC label in front of
+                // them: an app too old to show it is refused the room
+                // when it joins (`JoinChannel`), and an admin's move
+                // put it there all the same.
+                if sessions
+                    .iter()
+                    .any(|session| !self.may_join_recording(*session, channel_id))
+                {
+                    return Err(AdminError::Invalid(
+                        "their app is too old to show that this channel is being recorded"
+                            .to_string(),
+                    ));
                 }
                 for session in sessions {
                     self.place_in_channel(session, channel_id);

@@ -91,60 +91,59 @@ pub const TRANSCRIPTS: u64 = 1 << 25;
 
 /// What a 1.0 client can do.
 pub const CLIENT_1_0: u64 = TELEMETRY | IDENTITY;
+/// Every bit, named, in the order they were added: the sets below and
+/// the tests walk it. It was three hand-kept lists, and the test that
+/// the bits are distinct had missed `TRANSCRIPTS` (P3-12). A new bit
+/// goes here, and joins both sets unless it is left out by name.
+pub const ALL: &[(&str, u64)] = &[
+    ("TELEMETRY", TELEMETRY),
+    ("IDENTITY", IDENTITY),
+    ("PROFILES", PROFILES),
+    ("HISTORY", HISTORY),
+    ("ROLES", ROLES),
+    ("PROGRESS", PROGRESS),
+    ("BLOBS", BLOBS),
+    ("INVITES", INVITES),
+    ("DM", DM),
+    ("CHANNELS_UI", CHANNELS_UI),
+    ("ADMIN", ADMIN),
+    ("PROGRESS_ALL", PROGRESS_ALL),
+    ("ROLE_LIST", ROLE_LIST),
+    ("FILES", FILES),
+    ("ADMIN_PANEL", ADMIN_PANEL),
+    ("ADMIN_FEED", ADMIN_FEED),
+    ("LOBBY", LOBBY),
+    ("SAFETY", SAFETY),
+    ("QUIET_REPORTS", QUIET_REPORTS),
+    ("ADMIN_PAGES", ADMIN_PAGES),
+    ("CHANNEL_CLOCK", CHANNEL_CLOCK),
+    ("RECORDING", RECORDING),
+    ("LARGE_BLOBS", LARGE_BLOBS),
+    ("CAMERA", CAMERA),
+    ("DM_PREVIEW", DM_PREVIEW),
+    ("TRANSCRIPTS", TRANSCRIPTS),
+];
+
+/// Every bit in [`ALL`] but those in `except`.
+const fn all_but(except: u64) -> u64 {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < ALL.len() {
+        bits |= ALL[i].1;
+        i += 1;
+    }
+    bits & !except
+}
+
 /// What a 1.1 client can do: it logs in by key, presents invites,
 /// renders roles and restrictions, replays history, shows progress,
-/// and makes channels.
-pub const CLIENT_1_1: u64 = CLIENT_1_0
-    | INVITES
-    | ROLES
-    | HISTORY
-    | PROGRESS
-    | CHANNELS_UI
-    | PROFILES
-    | BLOBS
-    | DM
-    | PROGRESS_ALL
-    | ROLE_LIST
-    | FILES
-    | ADMIN_PANEL
-    | ADMIN_FEED
-    | LOBBY
-    | SAFETY
-    | QUIET_REPORTS
-    | ADMIN_PAGES
-    | CHANNEL_CLOCK
-    | RECORDING
-    | LARGE_BLOBS
-    | CAMERA
-    | DM_PREVIEW
-    | TRANSCRIPTS;
+/// makes channels — and every bit since. Not [`ADMIN`], which no
+/// shipped build announced.
+pub const CLIENT_1_1: u64 = all_but(ADMIN);
 /// What a 1.1 server offers: keys are the login, invites the door,
-/// roles decide what a session may do, and it keeps history.
-pub const SERVER_1_1: u64 = TELEMETRY
-    | IDENTITY
-    | INVITES
-    | ROLES
-    | HISTORY
-    | PROGRESS
-    | CHANNELS_UI
-    | PROFILES
-    | BLOBS
-    | DM
-    | PROGRESS_ALL
-    | ROLE_LIST
-    | FILES
-    | ADMIN_PANEL
-    | ADMIN_FEED
-    | LOBBY
-    | SAFETY
-    | QUIET_REPORTS
-    | ADMIN_PAGES
-    | CHANNEL_CLOCK
-    | RECORDING
-    | LARGE_BLOBS
-    | CAMERA
-    | DM_PREVIEW
-    | TRANSCRIPTS;
+/// roles decide what a session may do, it keeps history — and every
+/// bit since, as the client.
+pub const SERVER_1_1: u64 = all_but(ADMIN);
 
 /// Bits both sides announced.
 #[must_use]
@@ -172,37 +171,10 @@ mod tests {
 
     #[test]
     fn bits_are_distinct() {
-        let all = [
-            TELEMETRY,
-            IDENTITY,
-            PROFILES,
-            HISTORY,
-            ROLES,
-            PROGRESS,
-            BLOBS,
-            INVITES,
-            DM,
-            CHANNELS_UI,
-            ADMIN,
-            PROGRESS_ALL,
-            ROLE_LIST,
-            FILES,
-            ADMIN_PANEL,
-            ADMIN_FEED,
-            LOBBY,
-            SAFETY,
-            QUIET_REPORTS,
-            ADMIN_PAGES,
-            CHANNEL_CLOCK,
-            RECORDING,
-            LARGE_BLOBS,
-            CAMERA,
-            DM_PREVIEW,
-        ];
-        for (i, a) in all.iter().enumerate() {
-            assert_eq!(a.count_ones(), 1);
-            for b in &all[i + 1..] {
-                assert_eq!(a & b, 0);
+        for (i, (name, a)) in ALL.iter().enumerate() {
+            assert_eq!(a.count_ones(), 1, "{name} is not one bit");
+            for (other, b) in &ALL[i + 1..] {
+                assert_eq!(a & b, 0, "{name} and {other} share a bit");
             }
         }
     }

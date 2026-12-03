@@ -1,6 +1,6 @@
-1.4.0
-• Un teléfono en el lobby con la pantalla apagada conserva su sesión.
-• La transmisión que mirás se pausa en segundo plano y sigue cuando volvés.
-• Las fotos que enviás pierden los datos de cámara y ubicación y llegan derechas.
-• Ajustes entra en pantallas chicas; Atrás cancela una edición; Borrar chat pregunta antes.
-• Una mención suena distinto; una ráfaga de mensajes directos hace un solo sonido.
+1.6.0
+• Una grabación puede venir con su transcripción: quién dijo qué y cuándo, en texto, JSON y subtítulos.
+• La etiqueta REC sigue en pantalla cuando cambian los canales durante una grabación.
+• Lo que decís apenas activás el micrófono queda en la grabación.
+• Un mensaje borrado en una conversación se lee completo.
+• Tocar la hora de una conversación en la bandeja ya no la cierra.

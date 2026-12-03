@@ -1,15 +1,16 @@
 # baucord
 
-A lightweight voice, text, and screen sharing application built with Rust,
-for Windows, macOS, Linux, Android and iPhone.
+A lightweight voice, text, screen sharing and camera application built with
+Rust, for Windows, macOS, Linux, Android and iPhone.
 
 Uses [Slint](https://slint.dev) for the UI on every platform, QUIC
 (`quinn-proto`, driven from the app's own threads with no async runtime)
 for network transport, and FFmpeg for video on the desktop (MediaCodec on
 Android, VideoToolbox on iOS). Audio runs on dedicated threads with
 crossbeam channels. Screen sharing follows the same architecture:
-capture → encode → network → decode → viewer. The server is a simple
-relay — no mixing, no transcoding.
+capture → encode → network → decode → viewer. The server relays media
+without transcoding; only a recording makes it decode and mix voice
+(and, with `transcribe`, write down who said what).
 
 Working on the code? Start with [`START-HERE.md`](START-HERE.md).
 [`ARCHITECTURE.md`](ARCHITECTURE.md) is how the pieces fit together,
@@ -190,8 +191,11 @@ will pick up the libraries automatically.
 ### Tests
 
 ```bash
-cargo test --all
+cargo test
 ```
+
+The workspace's default members leave out the phone hosts, which build
+only for their own targets (`-p android`, `-p ios`).
 
 The transport and server suites run entirely in-process on a simulated
 network with a fake clock (delay, jitter, loss, bandwidth, address
@@ -237,6 +241,12 @@ recording:                              # voice channel recording (1.5)
   max_concurrent: 2                     # recordings at once on the server
   total_cap_gb: 10                      # a start is refused at this much on disk
   retain_days: 30                       # 0 = keep recordings forever
+  transcribe: false                     # a transcript with each recording (1.6.0;
+                                        # the Docker image only)
+limits:
+  max_sharers: 8                        # screen shares at once
+  max_viewers_per_stream: 16
+  max_cameras_per_channel: 12           # cameras on at once in one channel
 ```
 
 A recording is started by someone with the `record` permission (the

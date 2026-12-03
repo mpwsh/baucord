@@ -210,7 +210,6 @@ impl VoiceRelay {
         }
     }
 
-    #[allow(clippy::cast_precision_loss)]
     pub fn print_stats(&self) {
         if self.stats.packets_received == 0 {
             return;
@@ -355,6 +354,16 @@ impl VideoRelay {
         }
     }
 
+    /// What this relay carries, for its log lines: the camera relay
+    /// logged as "screen" (P3-5).
+    fn label(&self) -> &'static str {
+        if self.track_bit == 0 {
+            "Screen"
+        } else {
+            "Camera"
+        }
+    }
+
     /// The viewer-side track of `sender`'s stream.
     fn track(&self, sender: ClientId) -> u64 {
         sender | self.track_bit
@@ -365,8 +374,11 @@ impl VideoRelay {
     /// A client started (or re-announced) sharing their screen.
     pub fn start_sharing(&mut self, client_id: ClientId, info: ShareInfo) {
         info!(
-            "Screen share started: {client_id:#x} ({}x{}, {:?} scope)",
-            info.width, info.height, info.scope
+            "{} share started: {client_id:#x} ({}x{}, {:?} scope)",
+            self.label(),
+            info.width,
+            info.height,
+            info.scope
         );
         self.sharers.insert(client_id, info);
         self.subscribers.entry(client_id).or_default();
@@ -390,7 +402,7 @@ impl VideoRelay {
     /// A client stopped sharing their screen. Any group still open on
     /// its viewers is finished.
     pub fn stop_sharing(&mut self, driver: &mut Driver, now: Instant, client_id: ClientId) {
-        info!("Screen share stopped: {client_id:#x}");
+        info!("{} share stopped: {client_id:#x}", self.label());
         self.sharers.remove(&client_id);
         if let Some(viewers) = self.subscribers.remove(&client_id) {
             for viewer in viewers {
@@ -407,7 +419,10 @@ impl VideoRelay {
     pub fn subscribe(&mut self, viewer: ClientId, streamer: ClientId) {
         if self.sharers.contains_key(&streamer) {
             self.subscribers.entry(streamer).or_default().insert(viewer);
-            info!("{viewer:#x} subscribed to {streamer:#x}'s screen");
+            info!(
+                "{viewer:#x} subscribed to {streamer:#x}'s {}",
+                self.label().to_lowercase()
+            );
         } else {
             debug!("{viewer:#x} tried to subscribe to {streamer:#x} who is not sharing");
         }
@@ -522,7 +537,6 @@ impl VideoRelay {
                 let base = window.front().copied().unwrap_or_default();
                 let started = track.groups_started.saturating_sub(base.groups_started);
                 let reset = track.groups_reset.saturating_sub(base.groups_reset);
-                #[allow(clippy::cast_precision_loss)]
                 let behind = if started == 0 {
                     0.0
                 } else {
@@ -550,16 +564,6 @@ impl VideoRelay {
 
     // ── Group relay (called every tick) ─────────────────────────────
 
-    /// Read the incoming groups of `senders` — the admitted peers with
-    /// something to read — and mirror them onto their viewers' tracks.
-    pub fn process(&mut self, driver: &mut Driver, now: Instant, senders: &[ClientId]) {
-        for sender in senders {
-            while let Some((_, item)) = driver.recv_video(*sender) {
-                self.relay_video_item(driver, now, *sender, item);
-            }
-        }
-    }
-
     /// One group item from `sender`, mirrored onto its viewers' tracks.
     /// The tick reads the sender's tracks itself and hands screen items
     /// here and camera items to the camera relay (1.5).
@@ -576,17 +580,16 @@ impl VideoRelay {
             }
             return;
         }
-        let viewers: Vec<ClientId> = self
-            .subscribers
-            .get(&sender)
-            .map(|subs| subs.iter().copied().collect())
-            .unwrap_or_default();
+        // The set itself, not a copy: this runs per chunk (P3-6). The
+        // fields borrowed below are other fields than `subscribers`.
+        let none = HashSet::new();
+        let track = self.track(sender);
+        let viewers = self.subscribers.get(&sender).unwrap_or(&none);
 
         match item {
             VideoItem::GroupStart => {
                 self.stats.groups_received += 1;
-                let track = self.track(sender);
-                for viewer in &viewers {
+                for viewer in viewers {
                     driver.video_new_group(now, *viewer, track);
                     self.stats.groups_relayed += 1;
                 }
@@ -604,9 +607,8 @@ impl VideoRelay {
                     return;
                 }
                 let envelope = Shared::relayed(Lane::Video, sender, &message);
-                let track = self.track(sender);
                 let mut sent = 0u64;
-                for viewer in &viewers {
+                for viewer in viewers {
                     // A viewer whose group was reset simply misses the
                     // rest of it; the next GroupStart reopens.
                     if driver.video_group_open(*viewer, track)
@@ -623,15 +625,13 @@ impl VideoRelay {
                 }
             }
             VideoItem::GroupEnd => {
-                let track = self.track(sender);
-                for viewer in &viewers {
+                for viewer in viewers {
                     driver.video_finish_group(now, *viewer, track);
                 }
             }
             VideoItem::GroupReset => {
                 self.stats.groups_reset_by_sharer += 1;
-                let track = self.track(sender);
-                for viewer in &viewers {
+                for viewer in viewers {
                     driver.video_reset_group(now, *viewer, track);
                 }
             }
@@ -675,8 +675,8 @@ impl VideoRelay {
             return;
         }
 
-        let viewers: Vec<ClientId> = match self.subscribers.get(&sender) {
-            Some(subs) if !subs.is_empty() => subs.iter().copied().collect(),
+        let viewers = match self.subscribers.get(&sender) {
+            Some(subs) if !subs.is_empty() => subs,
             _ => {
                 self.stats.sys_audio_dropped_no_subscribers += 1;
                 return;
@@ -686,7 +686,7 @@ impl VideoRelay {
         let envelope = Shared::relayed(Lane::SystemAudio, sender, message);
         let mut sent = 0u64;
         for viewer in viewers {
-            if driver.send_shared(now, viewer, &envelope).is_ok() {
+            if driver.send_shared(now, *viewer, &envelope).is_ok() {
                 sent += 1;
             }
         }
@@ -697,7 +697,6 @@ impl VideoRelay {
         }
     }
 
-    #[allow(clippy::cast_precision_loss)]
     pub fn print_stats(&self) {
         if self.stats.chunks_received == 0
             && self.stats.sys_audio_received == 0
@@ -706,8 +705,9 @@ impl VideoRelay {
             return;
         }
 
+        let what = self.label();
         info!(
-            "Video — chunks RX: {}, FWD: {}, groups RX: {} (sharer resets {}), groups relayed: {}, relayed: {:.2} MB",
+            "{what} video — chunks RX: {}, FWD: {}, groups RX: {} (sharer resets {}), groups relayed: {}, relayed: {:.2} MB",
             self.stats.chunks_received,
             self.stats.chunks_forwarded,
             self.stats.groups_received,
@@ -716,19 +716,19 @@ impl VideoRelay {
             self.stats.bytes_relayed as f64 / 1_048_576.0,
         );
         info!(
-            "Video drops — no subs: {}, not sharing: {}, malformed: {}",
+            "{what} video drops — no subs: {}, not sharing: {}, malformed: {}",
             self.stats.chunks_dropped_no_subscribers,
             self.stats.chunks_dropped_not_sharing,
             self.stats.chunks_dropped_malformed,
         );
         info!(
-            "Streams active: {}, total subscribers: {}",
+            "{what} streams active: {}, total subscribers: {}",
             self.sharers.len(),
             self.subscribers.values().map(HashSet::len).sum::<usize>(),
         );
         if self.stats.keyframe_requests_forwarded + self.stats.keyframe_requests_suppressed > 0 {
             info!(
-                "Keyframe requests — forwarded: {}, rate-limited: {}",
+                "{what} keyframe requests — forwarded: {}, rate-limited: {}",
                 self.stats.keyframe_requests_forwarded, self.stats.keyframe_requests_suppressed,
             );
         }

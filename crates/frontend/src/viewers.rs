@@ -37,6 +37,9 @@ pub struct Viewer {
     /// Whether the window is minimized, as last told to the screen
     /// thread (the page has the host's visibility instead).
     minimized: Rc<Minimized>,
+    /// The sharer's camera box is wanted: hidden, their camera is not
+    /// subscribed for this viewer (P2-52).
+    pub camera_shown: bool,
 }
 
 /// A viewer window's minimized state, shared with its reveal hook. A
@@ -104,7 +107,6 @@ impl Viewer {
     /// Open a viewer for `client_id`, sized to the sharer's announced
     /// dimensions (the window; the page fills `main`).
     // Pixel dimensions (≤ 8K) fit losslessly in f32.
-    #[allow(clippy::cast_precision_loss)]
     pub fn open(
         client_id: u64,
         peer_name: &str,
@@ -153,6 +155,9 @@ impl Viewer {
             win.on_stop_watching(move || {
                 app::with_current(move |app| app.handle_unwatch_peer(id));
             });
+            win.on_camera_shown_changed(move |shown| {
+                app::with_current(move |app| app.viewer_camera_shown(id, shown));
+            });
             // Your own mic and headphones, from the stream (IOS-SPEC.md
             // §14 D43): the main window's toggles; the new state comes
             // back through `set_self_audio`.
@@ -169,8 +174,10 @@ impl Viewer {
             let weak = win.as_weak();
             let armed = std::rc::Rc::new(std::cell::Cell::new(false));
             let seen = Rc::clone(&minimized);
+            let covered = Rc::clone(&minimized);
             crate::app::repaint_on_reveal(
                 win.window(),
+                false,
                 armed,
                 move || {
                     if let Some(w) = weak.upgrade() {
@@ -181,7 +188,10 @@ impl Viewer {
                     // applied, so the look comes after.
                     seen.recheck(&weak);
                 },
-                |_| {},
+                // Wholly covered (where the system says so: macOS,
+                // X11/Wayland compositors) is as unseen as minimized:
+                // nothing decoded or presented until it shows (P3-35).
+                move |hidden| covered.update(hidden),
             );
             win.show()?;
             Surface::Window(win)
@@ -196,6 +206,7 @@ impl Viewer {
             height,
             peer_name: peer_name.to_string(),
             minimized,
+            camera_shown: true,
         })
     }
 
@@ -249,10 +260,11 @@ impl Viewer {
         }
     }
 
-    /// The sharer's camera picture for the box over the stream, or
-    /// `None` when their camera is off or no longer watched (1.5.2).
-    pub fn set_camera(&self, frame: Option<slint::Image>) {
-        let on = frame.is_some();
+    /// Whether the sharer's camera is on (the bar's camera button), and
+    /// its picture for the box over the stream: `None` while it is not
+    /// watched (1.5.2). A box the viewer hid keeps the button, so it
+    /// can be shown again (P2-52).
+    pub fn set_camera(&self, on: bool, frame: Option<slint::Image>) {
         let frame = frame.unwrap_or_default();
         match &self.surface {
             Surface::Window(win) => {
@@ -275,7 +287,6 @@ impl Viewer {
     }
 
     /// Blit a decoded frame and refresh the once-per-second stats line.
-    #[allow(clippy::cast_precision_loss)]
     pub fn update_frame(
         &mut self,
         buffer: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
@@ -392,6 +403,13 @@ pub(crate) fn wire_page(main: &MainWindow) {
             }
         });
     });
+    logic.on_watch_camera_shown(|shown| {
+        app::with_current(move |app| {
+            if let Some(id) = app.page_viewer_id() {
+                app.viewer_camera_shown(id, shown);
+            }
+        });
+    });
     logic.on_watch_stop(|| {
         app::with_current(|app| {
             if let Some(id) = app.page_viewer_id() {
@@ -446,9 +464,16 @@ pub fn open_gallery(app: &mut AppState, row_id: i32) {
     // animation then loops for as long as the overlay shows it, frame
     // by frame like a chat row's (no autoplay budget here).
     s.set_viewer_image(crate::pictures::preview(row_id));
+    // Each step takes a number; a decode whose number is no longer the
+    // newest is not started — stepping fast through a gallery of large
+    // pictures decoded every one of them at full size (P3-33).
+    let generation = GALLERY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let spawned = std::thread::Builder::new()
         .name("gallery-decode".into())
         .spawn(move || {
+            if GALLERY_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return;
+            }
             let decoded = ui::convert::decode_preview_pixels(&bytes, u32::MAX);
             let _ = slint::invoke_from_event_loop(move || {
                 crate::app::with_current(|app| {
@@ -473,6 +498,9 @@ pub fn open_gallery(app: &mut AppState, row_id: i32) {
 
     app.main.global::<State>().set_viewer_open(true);
 }
+
+/// The newest gallery decode asked for (`open_gallery`).
+static GALLERY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Move to the previous/next image row.
 pub fn step_gallery(app: &mut AppState, dir: i32) {

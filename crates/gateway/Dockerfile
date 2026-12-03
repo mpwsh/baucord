@@ -1,7 +1,9 @@
 # baucord-gateway, built the way the server's image is (the root
-# Dockerfile): the same chef base, the same `deploy` profile, the same
-# distroless runtime. The one difference is `cmake`, which the voice
-# path's libopus needs to build. Build from the repo root:
+# Dockerfile): the same chef image, the same `deploy` profile, a
+# distroless runtime. Two differences: `cmake`, which the voice path's
+# libopus needs to build, and Debian 12 where the server is on 13 (the
+# server moved for ONNX Runtime's glibc 2.38, which the gateway does
+# not use). Build from the repo root:
 #   docker build -f crates/gateway/Dockerfile -t baucord-gateway .
 ARG RUST_VERSION=1.95
 FROM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-bookworm AS chef

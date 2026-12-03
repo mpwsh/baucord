@@ -1,6 +1,6 @@
-1.4.0
-• A phone in the lobby with the screen off keeps its session.
-• A stream you watch pauses in the background and resumes when you come back.
-• Pictures you send lose their camera and location data and arrive the right way up.
-• Settings fit small screens; Back cancels an edit; Clear chat asks first.
-• A mention plays its own chime; a burst of direct messages makes one sound.
+1.6.0
+• A recording can come with a transcript: who said what and when, as text, JSON and captions.
+• The REC label stays on screen when channels change while a recording runs.
+• What you say right after unmuting is in the recording.
+• A deleted message in a conversation reads whole.
+• A tap on a conversation's time in the inbox no longer closes it.

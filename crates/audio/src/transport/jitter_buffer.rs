@@ -346,7 +346,6 @@ pub struct AdaptiveJitterBuffer {
 
 impl AdaptiveJitterBuffer {
     pub fn new(sample_rate: usize, initial_target_ms: usize, peers: Arc<PeerTable>) -> Self {
-        #[allow(clippy::cast_precision_loss)]
         let initial_ms = initial_target_ms as f32;
         Self {
             sample_rate,
@@ -409,7 +408,6 @@ impl AdaptiveJitterBuffer {
         } else {
             self.frame_samples_hint
         };
-        #[allow(clippy::cast_precision_loss)]
         {
             span as f32 * 1000.0 / self.sample_rate as f32 + PROTECT_MARGIN_MS
         }
@@ -554,7 +552,6 @@ impl AdaptiveJitterBuffer {
         // seconds of clean-LAN speech, ratcheting the target +10 ms
         // each time).
         if let Some(dry_time) = peer.dry_at.take() {
-            #[allow(clippy::cast_precision_loss)]
             let media_gap = peer
                 .last_ts
                 .map(|lt| ts.wrapping_sub(lt) as f32 / self.sample_rate as f32);
@@ -571,7 +568,6 @@ impl AdaptiveJitterBuffer {
         // both clocks together, so they contribute ~zero jitter.
         if let (Some(last_arrival), Some(last_ts)) = (peer.last_arrival, peer.last_ts) {
             let arrival_delta = arrival.duration_since(last_arrival).as_secs_f32();
-            #[allow(clippy::cast_precision_loss)]
             let expected_delta = ts.wrapping_sub(last_ts) as f32 / self.sample_rate as f32;
             // Only near-continuous packets inform the estimator.
             // Inter-arrival jitter is defined on a flowing stream;
@@ -614,7 +610,6 @@ impl AdaptiveJitterBuffer {
         peer.last_ts = Some(ts);
         peer.pushed_samples += pushed;
         peer.last_push = Instant::now();
-        #[allow(clippy::cast_possible_truncation)] // ≤ MAX_FRAME
         {
             self.frame_samples_hint = pushed as usize;
         }
@@ -772,18 +767,14 @@ impl AdaptiveJitterBuffer {
             peer.consumed_samples += n as u64;
             let mut desired = n;
             if peer.drift_estimate != 0.0 {
-                #[allow(clippy::cast_precision_loss)] // n is one hop (480)
                 {
                     peer.slip_frac += n as f64 * peer.drift_estimate;
                 }
                 // One hop at the ±2000 ppm clamp moves the carry by at
                 // most 0.96, so the truncation is always -1, 0, or +1.
-                #[allow(clippy::cast_possible_truncation)]
                 let adj = peer.slip_frac.trunc() as i64;
                 peer.slip_frac -= adj as f64;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let base = n as i64;
-                #[allow(clippy::cast_sign_loss)] // .max(1) keeps it positive
                 {
                     desired = (base + adj).max(1) as usize;
                 }
@@ -844,7 +835,6 @@ impl AdaptiveJitterBuffer {
                 if peer.fade_in_remaining > 0 {
                     let n_fade = peer.fade_in_remaining.min(available);
                     let done = RESUME_FADE_SAMPLES - peer.fade_in_remaining;
-                    #[allow(clippy::cast_precision_loss)]
                     for (i, s) in self.scratch[..n_fade].iter_mut().enumerate() {
                         *s *= (done + i + 1) as f32 / RESUME_FADE_SAMPLES as f32;
                     }
@@ -862,7 +852,6 @@ impl AdaptiveJitterBuffer {
 
                 // Only count peers with meaningful audio (not silence/DTX residue).
                 // Threshold: ~-60 dBFS per sample average.
-                #[allow(clippy::cast_precision_loss)]
                 if (peer_energy / available as f32) > 1e-6 {
                     contributing_peers += 1;
                 }
@@ -901,7 +890,6 @@ impl AdaptiveJitterBuffer {
         // sqrt scaling above that. The scale is smoothed (~80 ms) and
         // interpolated across the frame so a third speaker starting or
         // stopping doesn't step the whole mix by 3 dB between frames.
-        #[allow(clippy::cast_precision_loss)]
         let target_scale = if contributing_peers > 2 {
             1.0 / ((contributing_peers as f32 - 1.0).sqrt())
         } else {
@@ -910,10 +898,8 @@ impl AdaptiveJitterBuffer {
         let scale_start = self.mix_scale;
         let scale_end = scale_start + 0.25 * (target_scale - scale_start);
         if (scale_start - 1.0).abs() > 1e-6 || (scale_end - 1.0).abs() > 1e-6 {
-            #[allow(clippy::cast_precision_loss)]
             let inv_len = 1.0 / n.max(1) as f32;
             for (i, s) in out.iter_mut().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
                 let t = i as f32 * inv_len;
                 *s *= scale_start + (scale_end - scale_start) * t;
             }
@@ -929,7 +915,6 @@ impl AdaptiveJitterBuffer {
         // the deferred underrun classification owns that verdict, and
         // counting it here would charge the target for every DTX pause
         // (the v0.7.1 bug in a new coat).
-        #[allow(clippy::cast_possible_truncation)]
         {
             self.concealment_count = self
                 .concealment_count
@@ -994,7 +979,6 @@ impl AdaptiveJitterBuffer {
                         let dp = p.pushed_samples - pushed0;
                         let dc = p.consumed_samples - consumed0;
                         if dc >= min_window_consumed {
-                            #[allow(clippy::cast_precision_loss)] // window sums ≪ 2^53
                             let skew = (dp as f64 - dc as f64) / dc as f64;
                             let blended = 0.5 * p.drift_estimate
                                 + 0.5 * skew.clamp(-MAX_DRIFT_CORRECTION, MAX_DRIFT_CORRECTION);
@@ -1053,7 +1037,6 @@ impl AdaptiveJitterBuffer {
             // Problems detected — increase target, scaled by severity.
             // Underruns are weighted 2× because they mean audio was
             // audibly interrupted, not just recovered by concealment.
-            #[allow(clippy::cast_precision_loss)]
             let severity = self.concealment_count as f32 + self.underrun_count as f32 * 2.0;
             let bump_ms = (severity * 5.0).min(40.0); // 5ms per event, cap 40ms per cycle
             let current_ms = self.target_ms();
@@ -1128,6 +1111,21 @@ impl AdaptiveJitterBuffer {
     }
 
     /// Take the accumulated loss/concealment counters (for `AudioStats`).
+    /// Nothing to play and nothing on its way out: no peer playing,
+    /// none with packets queued or a comfort-noise floor still fading,
+    /// no self-monitor left. Pulling now only mixes silence, so the
+    /// output worker may rest until a packet comes (P2-44).
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        self.loopback.is_empty()
+            && self.buffers.values().all(|peer| {
+                peer.settings.is_muted
+                    || (!peer.playing
+                        && peer.packets.is_empty()
+                        && peer.last_push.elapsed() >= CNG_MAX_GAP)
+            })
+    }
+
     pub fn drain_stats(&mut self) -> JitterStats {
         std::mem::take(&mut self.stats)
     }
@@ -1137,14 +1135,12 @@ impl AdaptiveJitterBuffer {
         if self.buffers.is_empty() {
             return 0.0;
         }
-        #[allow(clippy::cast_precision_loss)]
         let avg: f32 = self
             .buffers
             .values()
             .map(|p| p.packets.buffered_media() as f32)
             .sum::<f32>()
             / self.buffers.len() as f32;
-        #[allow(clippy::cast_precision_loss)]
         {
             (avg * 1000.0) / self.sample_rate as f32
         }
@@ -1159,7 +1155,6 @@ impl AdaptiveJitterBuffer {
     /// Current target depth in milliseconds (for stats).
     #[must_use]
     pub fn target_ms(&self) -> f32 {
-        #[allow(clippy::cast_precision_loss)]
         {
             (self.target_samples as f32 * 1000.0) / self.sample_rate as f32
         }
@@ -1168,14 +1163,12 @@ impl AdaptiveJitterBuffer {
     // ── Internal helpers ────────────────────────────────────────────
 
     fn min_ms(&self) -> f32 {
-        #[allow(clippy::cast_precision_loss)]
         {
             (self.min_samples as f32 * 1000.0) / self.sample_rate as f32
         }
     }
 
     fn max_ms(&self) -> f32 {
-        #[allow(clippy::cast_precision_loss)]
         {
             (self.max_samples as f32 * 1000.0) / self.sample_rate as f32
         }

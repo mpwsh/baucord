@@ -61,7 +61,6 @@ impl Downmix {
         let mut planner = RealFftPlanner::<f32>::new();
         let forward = planner.plan_fft_forward(N);
         let inverse = planner.plan_fft_inverse(N);
-        #[allow(clippy::cast_precision_loss)] // n < 1024
         let window = (0..N)
             .map(|n| (std::f32::consts::PI * n as f32 / N as f32).sin())
             .collect();
@@ -144,7 +143,6 @@ impl Downmix {
             &mut self.frame_l,
             &mut self.scratch_inv,
         );
-        #[allow(clippy::cast_precision_loss)]
         let scale = 1.0 / N as f32; // the inverse FFT is unnormalised
         for ((acc, &y), &w) in self.ola.iter_mut().zip(&self.frame_l).zip(&self.window) {
             *acc += y * w * scale;
@@ -181,7 +179,6 @@ mod tests {
     const RATE: f32 = 48_000.0;
 
     fn sine(freq: f32, len: usize) -> Vec<f32> {
-        #[allow(clippy::cast_precision_loss)]
         (0..len)
             .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / RATE).sin())
             .collect()
@@ -203,7 +200,6 @@ mod tests {
     }
 
     fn rms(x: &[f32]) -> f32 {
-        #[allow(clippy::cast_precision_loss)]
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
     }
 
@@ -211,12 +207,10 @@ mod tests {
     fn level_at(x: &[f32], freq: f32) -> f32 {
         let (mut s, mut c) = (0.0f32, 0.0f32);
         for (i, &v) in x.iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
             let ph = 2.0 * std::f32::consts::PI * freq * i as f32 / RATE;
             s += v * ph.sin();
             c += v * ph.cos();
         }
-        #[allow(clippy::cast_precision_loss)]
         let n = x.len() as f32;
         2.0 * (s * s + c * c).sqrt() / n
     }

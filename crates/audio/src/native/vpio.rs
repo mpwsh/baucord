@@ -20,9 +20,11 @@
 //! shared [`super::pump`] halves. The unit's client format is 48 kHz mono
 //! `f32` both ways — it converts to and from the hardware — so the
 //! workers never resample. The callbacks run on the I/O thread: no
-//! blocking, no logging, no freeing there — the mailbox is `try_lock`
-//! behind an atomic flag, and a half the callback lets go of goes back
-//! through a channel to be freed on the control side.
+//! blocking and no logging there, and no freeing in the ordinary run —
+//! the mailbox is `try_lock` behind an atomic flag, and a half the
+//! callback lets go of goes back through a channel to be freed on the
+//! control side. Only when that channel is full (four reopens nobody
+//! swept, [`Mailbox::retire`]) is a half freed on the I/O thread.
 
 use std::ptr::{self, addr_of};
 use std::slice;

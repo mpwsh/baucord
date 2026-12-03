@@ -34,14 +34,24 @@ const CATCH_UP: Duration = Duration::from_millis(100);
 /// bytes, inside the wire's cap.
 pub const KBPS_RANGE: std::ops::RangeInclusive<u32> = 16..=128;
 
-/// One frame of samples on its way to the pacer, stamped with the
+/// One frame of samples on its way to the pacer, stamped with its
 /// [`Feeder`]'s generation: a stop bumps the generation, and every
 /// frame still queued from before is dropped on sight — so a stop
 /// takes effect now, not after the ten seconds already queued play.
+/// Each feeder (each bot) has its own: one bot's stop leaves another's
+/// frames playing.
 #[derive(Debug)]
 pub struct PcmChunk {
     generation: u32,
+    of: Arc<AtomicU32>,
     samples: Vec<f32>,
+}
+
+impl PcmChunk {
+    /// Not stopped since it was fed.
+    fn live(&self) -> bool {
+        self.of.load(Ordering::Relaxed) == self.generation
+    }
 }
 
 /// The sink's input side: slices any run of samples into frames,
@@ -56,25 +66,19 @@ pub struct Feeder {
 }
 
 impl Feeder {
-    /// The feeder and the pacer's input, made together so they share
-    /// the generation.
+    /// The feeder and the pacer's input, made together.
     #[must_use]
     pub fn pair() -> (Self, Pacer) {
         let (tx, rx) = crossbeam_channel::bounded(QUEUE_FRAMES);
-        let generation = Arc::new(AtomicU32::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 tx,
-                generation: Arc::clone(&generation),
+                generation: Arc::new(AtomicU32::new(0)),
                 pending: Arc::clone(&pending),
                 carry: Vec::new(),
             },
-            Pacer {
-                rx,
-                generation,
-                pending,
-            },
+            Pacer { rx, pending },
         )
     }
 
@@ -93,6 +97,7 @@ impl Feeder {
                 .tx
                 .send(PcmChunk {
                     generation,
+                    of: Arc::clone(&self.generation),
                     samples: frame,
                 })
                 .is_err()
@@ -106,7 +111,7 @@ impl Feeder {
         true
     }
 
-    /// Drop everything queued, the partial frame included.
+    /// Drop everything this feeder queued, the partial frame included.
     pub fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.carry.clear();
@@ -120,12 +125,13 @@ impl Feeder {
         self.pending.load(Ordering::Relaxed)
     }
 
-    /// Another feeder on the same sink (one per bot connection).
+    /// Another feeder on the same sink (one per bot connection), with
+    /// a generation of its own.
     #[must_use]
     pub fn another(&self) -> Self {
         Self {
             tx: self.tx.clone(),
-            generation: Arc::clone(&self.generation),
+            generation: Arc::new(AtomicU32::new(0)),
             pending: Arc::clone(&self.pending),
             carry: Vec::new(),
         }
@@ -135,7 +141,6 @@ impl Feeder {
 /// The pacer's input side.
 pub struct Pacer {
     rx: Receiver<PcmChunk>,
-    generation: Arc<AtomicU32>,
     pending: Arc<AtomicUsize>,
 }
 
@@ -202,19 +207,19 @@ pub fn run(pacer: &Pacer, link: &Link, kbps: u32) {
             continue;
         }
         if now < next {
-            // Gather while the slot is not due.
-            match pcm.recv_timeout(next - now) {
-                Ok(chunk) => take(&mut queue, chunk, pacer),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
+            // The next frame is in hand: wait for its slot and take
+            // nothing more meanwhile. Gathering here emptied the bounded
+            // channel into the queue between every two slots, so a feeder
+            // never waited and a bot's whole track sat in memory: 691 MB
+            // an hour (P1-28). The channel's ten seconds are the bound.
+            std::thread::sleep(next - now);
             continue;
         }
         let Some(frame) = queue.pop_front() else {
             continue;
         };
         pacer.pending.fetch_sub(1, Ordering::Relaxed);
-        if frame.generation != pacer.generation.load(Ordering::Relaxed) {
+        if !frame.live() {
             // Stopped since it was queued: gone without taking a slot.
             continue;
         }
@@ -236,7 +241,7 @@ pub fn run(pacer: &Pacer, link: &Link, kbps: u32) {
 }
 
 fn take(queue: &mut VecDeque<PcmChunk>, chunk: PcmChunk, pacer: &Pacer) {
-    if chunk.generation != pacer.generation.load(Ordering::Relaxed) {
+    if !chunk.live() {
         // Stopped since it was fed: gone, and no longer pending.
         pacer.pending.fetch_sub(1, Ordering::Relaxed);
         return;
@@ -291,5 +296,55 @@ mod tests {
         assert!(lights[0].1, "the light went on first");
         assert!(!lights[1].1, "and off after the last frame");
         assert!(lights[1].0 >= voice_at[24] + SPEAKING_HOLD);
+    }
+
+    /// A bot that sends faster than the room plays waits once ten
+    /// seconds are queued: the gateway never holds more.
+    #[test]
+    fn a_feeder_waits_once_the_queue_is_full() {
+        let (link, _commands, _waker) = crate::net::link().expect("a link");
+        let (mut feeder, pacer) = Feeder::pair();
+        let probe = feeder.another();
+        let pacer = std::thread::spawn(move || run(&pacer, &link, 64));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fed = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    feeder.feed(&[0.0; FRAME_SAMPLES]);
+                }
+                feeder.stop();
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let pending = probe.pending();
+        assert!(
+            pending <= QUEUE_FRAMES + 2,
+            "{pending} frames held: more than the channel's {QUEUE_FRAMES}"
+        );
+        // Told to end, the feeder stops what it queued and leaves.
+        done.store(true, Ordering::Relaxed);
+        fed.join().expect("the feeder ends once told");
+        drop(probe);
+        pacer.join().expect("the pacer ends with its feeders");
+    }
+
+    /// One bot's stop drops its own frames only.
+    #[test]
+    fn a_stop_leaves_another_bots_frames_queued() {
+        let (mut first, pacer) = Feeder::pair();
+        let mut second = first.another();
+        first.feed(&[0.0; FRAME_SAMPLES]);
+        second.feed(&[0.0; FRAME_SAMPLES]);
+        first.stop();
+        let mut queue = VecDeque::new();
+        while let Ok(chunk) = pacer.rx.try_recv() {
+            take(&mut queue, chunk, &pacer);
+        }
+        assert_eq!(
+            queue.len(),
+            1,
+            "the second bot's frame was dropped with the first's"
+        );
     }
 }

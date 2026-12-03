@@ -22,11 +22,16 @@ does and how it is run.
  └──────────────────────────────────────────┘         └────────────────────────┘
 ```
 
-Three long-lived threads on the client (the screen "thread" is two
-since 1.2.1 — `screen-share` for our own share, `screen-watch` for the
-streams we watch — behind one sender, `ScreenTx`, that routes each
-command; review P2-44), one process-wide loop on the server, and one
-transport crate shared by both. Everything crosses
+Three long-lived threads on the client, as drawn (the screen "thread"
+is two since 1.2.1 — `screen-share` for our own share, `screen-watch`
+for the streams we watch — behind one sender, `ScreenTx`, that routes
+each command; review P2-44), and beside them `camera` while a camera
+is open or a list is asked for, `net-inbound` (the inbound wake) and
+short-lived workers (`upload-prep`, `download-check`). One
+process-wide loop on the server, with the `persistence` thread beside
+it when the server keeps history, and `recorder` and `transcriber`
+from the first recording or transcript on; one transport crate shared
+by both. Everything crosses
 thread boundaries as owned messages over crossbeam channels; nothing
 network-related is `async`.
 
@@ -62,7 +67,11 @@ viewer on an 8 Mbit/s share or a 20-second blackout, run as an ordinary
 `gateway` is a library (`Bot`) with a thin binary too, and knows
 nothing of `client` — it is a second, smaller client of the same
 protocol; its design (the session thread, the wire, the voice sink's
-pacing) is in `crates/gateway/README.md`. `protocol` and `transport` have no platform dependencies
+pacing) is in `crates/gateway/README.md`. Since 1.6.0 each bot's
+WebSocket thread blocks on its socket and is woken for outbound events
+(it polled every 25 ms, P1-8), the voice queue is bounded and paced per
+bot (a `STOP` drops only that bot's audio), and the session re-resolves
+`--server` and backs off at every reconnect (P1-28, P2-27, P2-28). `protocol` and `transport` have no platform dependencies
 and build anywhere.
 
 Lints: workspace-wide `clippy::all = deny`, `pedantic = warn`. Keep new
@@ -455,7 +464,8 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   decides: who may start (`start_refusal`: recording enabled on a
   persistent server, the permission, being in the channel and not the
   lobby or AFK, none running there, `recording.max_concurrent`, the
-  `total_cap_gb` storage cap, every member's client having the bit),
+  `recording.total_cap_gb` storage cap — recordings only, apart from
+  `files.total_cap_gb` (P2-2) — every member's client having the bit),
   announces `RecordingStarted` to the channel's clients, refuses a join
   by a client without the bit while it runs, and writes a
   `recording_access` row for everyone placed in the channel while it
@@ -468,8 +478,15 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   full queue drops and counts — voice is never delayed). That thread
   starts with the first recording and blocks on its queues. It decodes
   each speaker (libopus, the RED/FEC/PLC repair the client uses),
-  reorders within 400 ms, anchors each talk spurt to its arrival time,
-  corrects drift by ±60 ms, mixes with a soft limiter at −1 dBFS
+  reorders within 400 ms, anchors each talk spurt to its arrival time
+  (1.6.0: a packet its timestamps would place 300 ms behind its
+  arrival begins a spurt too — the app's media clock stands still
+  while it is muted or off the push-to-talk key, and what was said
+  after a mute was laid in the past and dropped), corrects drift past
+  ±60 ms a frame at a time (back at most once a second: a frame moved
+  back lands on the one before it, and a burst a link held was laid on
+  one spot), writes a silence longer than a second as it goes, mixes
+  with a soft limiter at −1 dBFS
   (`recorder/mix.rs`) and writes a 16-bit WAV spool in `recordings/`
   beside `blobs/`, patching the header as it goes
   (`recorder/wav.rs`). At the end it hashes the file and moves it into
@@ -478,8 +495,8 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   activity line goes to everyone), and sends `RecordingReady`
   to each participant online — delivery is a pseudo-conversation,
   "Server", in the client's DMs. A stop comes from the REC label, the
-  menu, `/record stop`, the room emptying, `recording.max_minutes`, the
-  storage cap or a failed write, the channel going, or shutdown. Shutdown parks a running
+  menu, `/record stop`, the room emptying, `recording.max_minutes`, a
+  failed write (the storage cap refuses a start only), the channel going, or shutdown. Shutdown parks a running
   recording (its row is closed with the reason, the spool keeps its
   bytes) and the next start finishes the file (`repair_recordings`).
   Recording files hold a reference while their row exists, so the
@@ -564,14 +581,30 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   lossy `CameraHealth` reports step it down one size, never below
   480p (`CAMERA_FLOOR`); fifteen clean ones step it back up. The
   frames go to the network thread for track 1. The server is told the size (`CameraStart`) once the
-  first frame is encoded; the self-view is a copy of up to 640×360 on
-  our tile, mirrored unless Settings → Camera says
-  not. That tab's preview is the same thread without the encoder; its
+  first frame is encoded; the self-view is a copy of up to 640×360 of
+  every frame (1.6.0: it was every second one, half the rate the
+  others saw) on our tile, mirrored unless Settings → Camera says
+  not, made only while the tile or that tab's preview is on screen
+  (`CameraShared::set_preview_wanted`, from `AppState::sync_self_view`).
+  That tab's preview is the same thread without the encoder; its
   quality list is what the camera reports (`CameraControl::Probe`,
   `Quality::camera_choices`); its picker names the camera, kept by the
   system's name
   (`settings.camera`). The phones' capture and
   encoders are still to come (PRODUCTION-PLAN CAM-3).
+  1.6.0 (review 2026-11): with no `CameraHealth` or keyframe request for
+  3 s (`UNWATCHED`, `Audience` in `client/camera.rs`) nobody is
+  subscribed, and the encoder rests — frames are still read for the
+  self-view, none encoded — until a viewer is heard of, which forces a
+  keyframe (P1-4). A camera track is decoded no larger than 640×360
+  (`VideoDecoder::set_output_bound`, `CAMERA_PICTURE`), the most a
+  tile draws (P1-6). Frames reach the stage through their own model,
+  `State.stage-frames`, so a frame no longer rewrites its tile's row
+  (P2-54); a stream window's camera box reports whether it is shown
+  (`camera-shown-changed`), and a hidden box's camera is not
+  subscribed for it (P2-52). On Linux a camera read times out after
+  5 s (the vendored bindings' `set_timeout`) and the camera turns off
+  with a notice (P1-22).
 
 ### Profiles and blobs (`server/profiles.rs`)
 
@@ -670,7 +703,11 @@ WAL, `synchronous=NORMAL`, `data/baucord/baucord.db`); the tick holds a
 
 Migrations are forward-only (`persistence/migrations/`), applied on the
 main thread before the socket binds; a database from a newer build
-refuses to open. Wall time on the tick comes from `Clock`
+refuses to open. Before the first pending migration a file database
+is copied whole with `VACUUM INTO` to `<db>.schema-<version>` (1.6.0,
+review 2026-11 P1-21): the way back from a one-way step, which the
+last release opens. A copy already there is kept; one that cannot be
+written is a warning, and the migration goes on. Wall time on the tick comes from `Clock`
 (`clock.rs`): `base_wall + (now − base_instant)`, so the simulator's
 fake `Instant` moves wall time too.
 
@@ -742,7 +779,10 @@ P2-5). The reason string is a wire contract with the client
   thread), waits on each picture, encodes it and hands it to the
   network thread on the shared bounded media channel
   (`MediaOut::CameraFrame`, track 1). The self-view is a newest-only
-  slot the UI takes on its next pass.
+  slot the UI takes on its next pass: one picture a frame while
+  Channel view or Settings → Camera's preview shows it, none (and no
+  wake of the UI) while neither does; its buffers go round between the
+  two threads (`CameraShared::recycle`, `present::PixelRing`).
 
 The loop in `run_network_loop` selects on the control channel, the
 voice encoder's packets and the inbound wake (a `ReadWaiter` thread
@@ -1121,6 +1161,20 @@ pushes nothing and stops ringing, and the worker waits 5 s at a time
 wait, five wakes a second for as long as one stayed muted or in the
 lobby (review 2026-10, P3-24). The chain resets once, on the unmute
 edge.
+
+1.6.0 (review 2026-11, P2-44, P2-45): the capture callback rings only
+once a frame's worth is queued (`InputConfig::wake_at`), one wake per
+20 ms frame instead of two. The output worker *rests*: with nothing
+queued for 500 ms (`RESTING_WAIT`; no voice, no stream, no sound) the
+render callback plays silence by itself and stops ringing
+(`latch::Ring::gated`), and whatever feeds the output — a voice
+packet, a stream's audio, a chime — rings the worker's `Doorbell`
+first. It woke 100 times a second to mix silence while any output was
+open. A packet older than 500 ms when the worker gets to it
+(`STALE_PACKET`) is dropped rather than played late. The 2 s device
+poll is announced only where it can find something (`poll_watches()`:
+a voice-call plan to check, or a default device to follow; Linux and
+BSD follow no default, P2-46).
 
 Windows' "Default" device means the Communications default unless echo
 cancellation is Off, for the AEC decision, both streams and the device

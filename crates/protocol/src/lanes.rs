@@ -35,6 +35,11 @@
 /// ALPN token negotiated in the TLS handshake. `baucord/<wire version>`.
 pub const ALPN: &[u8] = b"baucord/1";
 
+/// The close reason the server sends to every connection when it stops
+/// for a restart. Clients (the app, the gateway) reconnect on it as on
+/// a lost link. Wire contract: do not reword.
+pub const SERVER_RESTART_REASON: &str = "server restarting";
+
 /// User-facing text when the peer's ALPN does not match ours.
 pub const OUTDATED_MESSAGE: &str = "Client outdated — download the latest version from baucord.com";
 

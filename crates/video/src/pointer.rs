@@ -107,7 +107,6 @@ impl Shape {
         let covered = self.covered(frame_w, frame_h, x, y)?;
         let (left, top) = (covered.x as usize, covered.y as usize);
         let (right, bottom) = (left + covered.width as usize, top + covered.height as usize);
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // left ≥ x, top ≥ y
         let (skip_x, skip_y) = (
             (i64::from(covered.x) - i64::from(x)) as usize,
             (i64::from(covered.y) - i64::from(y)) as usize,
@@ -195,7 +194,6 @@ impl Shape {
         if left >= right || top >= bottom {
             return None;
         }
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // clamped above
         Some(Rect {
             x: left as u32,
             y: top as u32,
@@ -295,7 +293,6 @@ fn blend(dst: &mut [u8], src: &[u8]) {
         _ => {
             for c in 0..3 {
                 let mixed = u32::from(src[c]) * a + u32::from(dst[c]) * (255 - a);
-                #[allow(clippy::cast_possible_truncation)] // ≤ 255 by construction
                 {
                     dst[c] = ((mixed + 127) / 255) as u8;
                 }
@@ -356,7 +353,6 @@ pub fn halve(frame: &[u8], width: u32, height: u32) -> Vec<u8> {
                     + u16::from(top[at + 4])
                     + u16::from(bottom[at])
                     + u16::from(bottom[at + 4]);
-                #[allow(clippy::cast_possible_truncation)] // ≤ 255
                 out.push(((sum + 2) / 4) as u8);
             }
         }

@@ -201,6 +201,9 @@ enum Waiting {
     BlobRange {
         client: ClientId,
         blob_id: protocol::BlobId,
+        /// Where the piece was read from: a `FetchBlobFrom` meanwhile
+        /// moves the download, and the piece is then stale (P2-4).
+        offset: u64,
     },
 }
 
@@ -372,6 +375,10 @@ pub struct ChatServer {
     finishing: HashMap<u64, recording::FinishingRecording>,
     /// Who may fetch each recording's file.
     recording_access: HashMap<protocol::BlobId, HashSet<UserId>>,
+    /// Channels renamed since the list was last applied, old name to
+    /// new: `apply_channel_list` follows people by name, and a renamed
+    /// room's were sent to the lobby, its recording ended (P2-5).
+    channel_renames: HashMap<String, String>,
     /// Each finished recording's file.
     recording_blob_of: HashMap<u64, protocol::BlobId>,
     /// Each transcribed recording's transcript files (1.6.0).
@@ -549,6 +556,7 @@ impl ChatServer {
             recordings: HashMap::new(),
             finishing: HashMap::new(),
             recording_access: startup.recordings.access,
+            channel_renames: HashMap::new(),
             recording_blob_of: startup.recordings.blob_of,
             recording_files: startup.recordings.files_of,
             early_transcripts: HashMap::new(),
@@ -565,6 +573,14 @@ impl ChatServer {
         }
         // UI-created channels from the store join the list.
         server.rebuild_channel_list()?;
+        if !server.snapshot_fits(None) {
+            warn!(
+                "With network.max_clients = {} and these channels and greeting, a full \
+                 server's snapshot for a newcomer would not fit one message: past some \
+                 point nobody could join. Lower max_clients, or shorten the greeting.",
+                server.config.network.max_clients
+            );
+        }
         if !server.policy.channels.is_empty() {
             info!(
                 "UI channels: {}",
@@ -760,9 +776,33 @@ impl ChatServer {
             };
             let recipients = self.sessions_of(&user);
             self.send_to(&recipients, &msg);
+            // What it forbids and is running stops now: it only refused
+            // the next start (P1-13).
+            if stored.kind == RestrictionKind::Share && stored.active(self.wall_now()) {
+                for client in recipients {
+                    self.stop_screen_share(client);
+                    self.handle_camera_stop(client);
+                }
+            }
         }
         self.refresh_enforcement();
         stored
+    }
+
+    /// End `client`'s screen share, if it has one: its viewers' tracks
+    /// close and everyone is told, the sharer too.
+    pub(crate) fn stop_screen_share(&mut self, client_id: ClientId) {
+        // Only a share that exists ends: an unguarded stop was a log
+        // line and a message to everyone, as often as a client cared to
+        // send it.
+        if !self.video.is_sharing(client_id) {
+            return;
+        }
+        let username = self.username_of(client_id);
+        info!("{username} stopped screen share");
+        self.video
+            .stop_sharing(&mut self.driver, self.now, client_id);
+        self.broadcast_msg(&ServerMessage::ScreenShareStopped { client_id });
     }
 
     /// Stop a code from admitting anyone else (spec §3.1). Nobody who
@@ -1004,9 +1044,9 @@ impl ChatServer {
             self.last_config_check = now;
         }
 
-        if now.duration_since(self.last_stats)
-            >= Duration::from_secs(self.config.logging.stats_interval_secs)
-        {
+        // 0 is off, as for the `link:` lines: it printed on every tick.
+        let stats = self.config.logging.stats_interval_secs;
+        if stats > 0 && now.duration_since(self.last_stats) >= Duration::from_secs(stats) {
             self.print_stats();
             self.last_stats = now;
         }
@@ -1039,7 +1079,7 @@ impl ChatServer {
         .into_iter()
         .min()
         .unwrap_or(self.now);
-        // A zero interval prints on every tick; it is no deadline.
+        // A zero interval is off: no deadline.
         let stats = Duration::from_secs(self.config.logging.stats_interval_secs);
         if !stats.is_zero() {
             due = due.min(self.last_stats + stats);
@@ -1093,8 +1133,13 @@ impl ChatServer {
     /// (bounded). The last step of a shutdown.
     pub fn finish_shutdown(&mut self) {
         // The spools' headers first: they are what the next start
-        // finishes recordings from.
-        self.recorder.shutdown(Duration::from_secs(3));
+        // finishes recordings from. A recording that finished while the
+        // recorder wound down is written now, its row with it: the
+        // events were thrown away, and its WAV sat in `blobs/` with no
+        // row pointing at it (P2-8).
+        for event in self.recorder.shutdown(Duration::from_secs(3)) {
+            self.recorder_event(event);
+        }
         self.persist.shutdown();
     }
 
@@ -1772,8 +1817,12 @@ impl ChatServer {
                     }
                     _ => debug!("a recordings list for {client:#x} did not come"),
                 },
-                Waiting::BlobRange { client, blob_id } => {
-                    self.resolve_blob_range(client, blob_id, outcome);
+                Waiting::BlobRange {
+                    client,
+                    blob_id,
+                    offset,
+                } => {
+                    self.resolve_blob_range(client, blob_id, offset, outcome);
                 }
             }
         }
@@ -1894,11 +1943,9 @@ impl ChatServer {
     /// receiver's downlink queue — voice shares that queue.
     fn relay_image(&mut self, client_id: ClientId, upload_id: u32, image: &[u8], hash: [u8; 32]) {
         let (id, ts) = self.stamp();
-        #[allow(clippy::cast_possible_truncation)] // bounded by MAX_IMAGE_CHUNKS
         let count = image.len().div_ceil(protocol::IMAGE_CHUNK_BYTES) as u32;
         let mut encoded: Vec<protocol::Bytes> = Vec::with_capacity(count as usize);
         for (i, chunk) in image.chunks(protocol::IMAGE_CHUNK_BYTES).enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
             let msg = ServerMessage::ChatImageChunk {
                 client_id,
                 upload_id,
@@ -2279,8 +2326,8 @@ impl ChatServer {
     }
 
     /// A session went back to the lobby (an admin move, a channel
-    /// kick): to everyone else it left. Its own stream stops, it stops
-    /// watching, and every stream disappears from its view.
+    /// kick): to everyone else it left. Its own stream and camera stop,
+    /// it stops watching, and every stream disappears from its view.
     fn withdraw(&mut self, client_id: ClientId) {
         if self.video.is_sharing(client_id) {
             self.video
@@ -2298,6 +2345,7 @@ impl ChatServer {
                 &ServerMessage::ScreenShareStopped { client_id: sharer },
             );
         }
+        self.cameras_off(client_id);
         self.broadcast_msg_except(client_id, &ServerMessage::UserLeft { client_id });
         self.send_msg(
             client_id,
@@ -2633,19 +2681,7 @@ impl ChatServer {
                 self.note_activity(client_id);
                 self.handle_share_start(client_id, width, height, scope);
             }
-            ClientMessage::ScreenShareStop => {
-                // Only a share that exists ends: an unguarded stop was a
-                // log line and a message to everyone, as often as a
-                // client cared to send it.
-                if !self.video.is_sharing(client_id) {
-                    return;
-                }
-                let username = self.username_of(client_id);
-                info!("{username} stopped screen share");
-                self.video
-                    .stop_sharing(&mut self.driver, self.now, client_id);
-                self.broadcast_msg(&ServerMessage::ScreenShareStopped { client_id });
-            }
+            ClientMessage::ScreenShareStop => self.stop_screen_share(client_id),
             ClientMessage::SubscribeScreen { target_id } => {
                 self.note_activity(client_id);
                 self.handle_subscribe(client_id, target_id);
@@ -2777,13 +2813,13 @@ impl ChatServer {
                 if self.persist.is_persistent()
                     && let Some(user_id) = self.user_of.get(&client_id).copied()
                     && let Some(key_hash) = self.key_of.get(&client_id).copied()
-                    && let Some(row) = TelemetryRow::from_sample(
+                {
+                    let row = TelemetryRow::from_sample(
                         self.clock.wall_ms(self.now),
                         user_id,
                         key_hash,
                         &sample,
-                    )
-                {
+                    );
                     self.pending_telemetry.insert(user_id, row);
                 }
             }
@@ -3076,7 +3112,6 @@ impl ChatServer {
         let new_default = validate_channel_list(&channels)?;
         let channels = crate::config::with_lobby(&channels);
 
-        #[allow(clippy::cast_possible_truncation)] // validated ≤ MAX_CHANNELS
         let new_id_of: HashMap<String, u16> = channels
             .iter()
             .enumerate()
@@ -3098,9 +3133,11 @@ impl ChatServer {
             .collect();
 
         let mut moved_to_default = 0usize;
+        let renames = std::mem::take(&mut self.channel_renames);
         let new_channel_of: HashMap<ClientId, u16> = old_name_of
             .iter()
             .map(|(client, name)| {
+                let name = renames.get(name).unwrap_or(name);
                 let new_id = new_id_of.get(name).copied().unwrap_or_else(|| {
                     moved_to_default += 1;
                     new_default
@@ -3143,14 +3180,29 @@ impl ChatServer {
         );
 
         // Memberships per recipient: lobby members other than the
-        // recipient itself stay out, as in `Init`.
-        for client in self.clients() {
-            let memberships: HashMap<ClientId, u16> = self
-                .channel_of
-                .iter()
-                .filter(|(c, _)| **c == client || !self.in_lobby(**c))
-                .map(|(c, ch)| (*c, *ch))
-                .collect();
+        // recipient itself stay out, as in `Init`. Everyone outside the
+        // lobby gets the same bytes: encoded once for all of them; a
+        // lobby session's list adds itself (P3-7).
+        let seen: HashMap<ClientId, u16> = self
+            .channel_of
+            .iter()
+            .filter(|(c, _)| !self.in_lobby(**c))
+            .map(|(c, ch)| (*c, *ch))
+            .collect();
+        let (in_lobby, in_rooms): (Vec<ClientId>, Vec<ClientId>) =
+            self.clients().into_iter().partition(|c| self.in_lobby(*c));
+        self.send_to(
+            &in_rooms,
+            &ServerMessage::ChannelListUpdated {
+                channels: self.channel_infos.clone(),
+                memberships: seen.clone(),
+            },
+        );
+        for client in in_lobby {
+            let mut memberships = seen.clone();
+            if let Some(ch) = self.channel_of.get(&client) {
+                memberships.insert(client, *ch);
+            }
             self.send_msg(
                 client,
                 &ServerMessage::ChannelListUpdated {
@@ -3163,9 +3215,14 @@ impl ChatServer {
         for client in demoted {
             self.withdraw(client);
         }
-        // The list renumbered: every running timer again, by its new id.
+        // The list renumbered: every running timer and every recording
+        // again, by its new id. The apps drop both when the list comes
+        // and wait for these. The recordings were not sent (1.5.0): the
+        // REC label went from every screen at the first channel made,
+        // edited or expired while the server went on recording.
         for client in self.clients() {
             self.send_channel_clocks(client);
+            self.send_recordings_running(client);
         }
 
         // ── Re-derive channel-scoped share visibility ───────────────
@@ -3502,7 +3559,6 @@ impl ChatServer {
     /// received of its voice (spec §6.1) — the only loss figure its
     /// audio ladder may act on — and, when enabled, log the `link:`
     /// line for the same interval.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     fn send_voice_reports(&mut self) {
         let link_interval = Duration::from_secs(self.config.logging.link_stats_interval_secs);
         let logging = !link_interval.is_zero();
@@ -3625,7 +3681,6 @@ impl ChatServer {
             .unwrap_or_else(|| format!("User{client_id:x}"))
     }
 
-    #[allow(clippy::cast_precision_loss)]
     fn print_stats(&self) {
         info!("=== {} Statistics ===", self.config.server.name);
         info!(
@@ -3642,6 +3697,13 @@ impl ChatServer {
 
         self.voice.print_stats();
         self.video.print_stats();
+        self.cameras.print_stats();
+        if self.recorder.dropped > 0 {
+            info!(
+                "Recorder: {} voice packets dropped, its queue full",
+                self.recorder.dropped
+            );
+        }
 
         info!(
             "Control data sent: {:.2} MB, received: {:.2} MB",

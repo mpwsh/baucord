@@ -139,7 +139,6 @@ pub fn wav_bytes(samples: &[f32]) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
     let written = hound::WavWriter::new(&mut out, spec).and_then(|mut w| {
         for &s in samples {
-            #[allow(clippy::cast_possible_truncation)]
             w.write_sample((s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)?;
         }
         w.finalize()
@@ -161,14 +160,10 @@ fn synth_notes(notes: &[(f32, f32)], gain: f32) -> Vec<f32> {
     const RATE: f32 = 48_000.0;
     let mut out = Vec::new();
     for &(hz, secs) in notes {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let len = (secs * RATE) as usize;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let attack = (RATE * 0.005) as usize;
         for i in 0..len {
-            #[allow(clippy::cast_precision_loss)]
             let t = i as f32 / RATE;
-            #[allow(clippy::cast_precision_loss)]
             let env = if i < attack {
                 i as f32 / attack as f32
             } else {
@@ -186,7 +181,6 @@ fn synth_notes(notes: &[(f32, f32)], gain: f32) -> Vec<f32> {
 /// short linear taper so it never clicks. Peaks at about `gain`.
 fn synth_soft_note(hz: f32, secs: f32, gain: f32) -> Vec<f32> {
     const RATE: f32 = 48_000.0;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let len = (secs * RATE) as usize;
     let attack = 0.008;
     let taper = 0.012;
@@ -194,7 +188,6 @@ fn synth_soft_note(hz: f32, secs: f32, gain: f32) -> Vec<f32> {
     let tau = secs / 4.6;
     (0..len)
         .map(|i| {
-            #[allow(clippy::cast_precision_loss)]
             let t = i as f32 / RATE;
             let rise = if t < attack {
                 0.5 - 0.5 * (std::f32::consts::PI * t / attack).cos()

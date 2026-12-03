@@ -43,7 +43,7 @@
 //! (review P1-4), and on a device not at 48 kHz it held a backlog for
 //! good (PRODUCTION-PLAN.md CLI-14).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use audioadapter_buffers::direct::SequentialSliceOfVecs;
@@ -94,6 +94,9 @@ pub struct StreamAudioOutput {
     /// (`DeviceNotAvailable`, `StreamInvalidated`: a reroute, an unplugged
     /// headset): the stream is dead and the owner reopens it.
     failed: Arc<AtomicBool>,
+    /// Errors the stream lived through (an xrun is one), counted on the
+    /// audio thread and logged once, when it closes (P2-48).
+    errors: Arc<AtomicU64>,
 }
 
 impl StreamAudioOutput {
@@ -146,6 +149,7 @@ impl StreamAudioOutput {
             volume,
             is_muted,
             failed: Arc::new(AtomicBool::new(false)),
+            errors: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -219,6 +223,7 @@ impl StreamAudioOutput {
         let volume = self.volume.clone();
         let is_muted = self.is_muted.clone();
         let failed = self.failed.clone();
+        let errors = self.errors.clone();
         // cpal's render thread runs this callback at its own priority,
         // below a game's audio: promoted on first entry like the voice
         // output's (review P3-26; `promote_callback_thread`).
@@ -254,13 +259,19 @@ impl StreamAudioOutput {
                 // device, a stream the backend says must be rebuilt: this
                 // one will not play again; the decoder opens a new one
                 // (`stream::decoder`).
+                // Said once, the moment it dies; anything else (an xrun
+                // is one) is counted, not logged from the audio thread
+                // for every occurrence (P2-48).
                 if matches!(
                     err.kind(),
                     cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
                 ) {
-                    failed.store(true, Ordering::Relaxed);
+                    if !failed.swap(true, Ordering::Relaxed) {
+                        error!("Stream audio output failed: {err}");
+                    }
+                } else {
+                    errors.fetch_add(1, Ordering::Relaxed);
                 }
-                error!("Stream audio output error: {err}");
             },
             None,
         )?;
@@ -273,7 +284,12 @@ impl Drop for StreamAudioOutput {
     fn drop(&mut self) {
         // Stops the device's callbacks, and with them the reading.
         self.stream.take();
-        info!("Stream audio output dropped");
+        let errors = self.errors.load(Ordering::Relaxed);
+        if errors > 0 {
+            info!("Stream audio output dropped after {errors} non-fatal errors");
+        } else {
+            info!("Stream audio output dropped");
+        }
     }
 }
 
@@ -436,7 +452,6 @@ mod tests {
     fn frame() -> Vec<f32> {
         (0..RESAMPLE_CHUNK)
             .flat_map(|i| {
-                #[allow(clippy::cast_precision_loss)]
                 let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
                 [s, -s]
             })

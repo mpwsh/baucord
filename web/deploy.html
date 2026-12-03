@@ -540,8 +540,9 @@ channels:
           builds libopus to decode the voice.
         </li>
         <li>
-          <strong>Transcripts</strong> (<code>transcribe: true</code>):
-          each recording also gets a transcript of who said what and
+          <strong>Transcripts</strong> (<code>transcribe: true</code>,
+          Docker image only: the downloaded server has no speech model
+          runtime): each recording also gets a transcript of who said what and
           when, including who talked over whom. The people recorded get
           it from "Server" under the recording, as plain text, JSON and
           WebVTT captions, and only they can download it; it is deleted

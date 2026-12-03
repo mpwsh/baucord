@@ -136,6 +136,21 @@ public class BaucordActivity extends NativeActivity {
      * Activity, a new intent). One about a message opens its
      * conversation; the voice service's just brings the app back.
      */
+    /**
+     * Rust, once at start: the conversation of the message notification
+     * that launched the app (the process was gone when it was tapped),
+     * or null. Taken from the intent, so it opens once.
+     */
+    public String launchConversation() {
+        Intent intent = getIntent();
+        if (intent == null) {
+            return null;
+        }
+        String dm = intent.getStringExtra(Notices.EXTRA_DM);
+        intent.removeExtra(Notices.EXTRA_DM);
+        return dm;
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);

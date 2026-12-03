@@ -156,9 +156,18 @@ user_channels:                        # `channels:` stays the hot-reloaded base 
   temporary_after_min: 30             # empty user channels are deleted after this
   afk_channel: AFK                    # where idle people are moved (a config channel)
   afk_after_min: 30                   # default idle timeout; a channel may set its own
+recording:                            # voice recording (1.5; §12), needs persistence on
+  enabled: true
+  sample_rate_hz: 48000
+  max_minutes: 240
+  max_concurrent: 2
+  total_cap_gb: 10                    # recordings only; files.total_cap_gb leaves them out
+  retain_days: 30
+  transcribe: false                   # 1.6.0
 limits:
   max_sharers: 8                      # relay egress guards (§13), not user policy
   max_viewers_per_stream: 16
+  max_cameras_per_channel: 12         # cameras on at once in one channel (1.5)
   chat: { burst: 5, per_secs: 5 }     # per-user chat rate limit
 ```
 

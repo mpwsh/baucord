@@ -72,7 +72,6 @@ impl Samples {
         self.0.is_empty()
     }
 
-    #[allow(clippy::cast_precision_loss)] // a few hundred samples
     fn mean(&self) -> f32 {
         if self.0.is_empty() {
             return 0.0;
@@ -257,7 +256,6 @@ impl Viewing {
         ))
     }
 
-    #[allow(clippy::cast_possible_truncation)] // a percentage
     fn busy_pct(&self, now: Instant) -> u32 {
         let window = now.duration_since(self.window_start).as_secs_f64();
         if window <= 0.0 {
@@ -293,7 +291,20 @@ impl Viewing {
         }
         self.track_freeze(now, buffer, &mut lines);
         if now.duration_since(self.window_start) >= SUMMARY_EVERY {
-            lines.push(self.summary(now, &buffer.stats, audio, present()));
+            // A window in which nothing came (a camera tile that sends
+            // nothing, a still share) is no line: one every 5 s per
+            // tile said so (P3-17).
+            let silent = self.pictures == 0
+                && self.unseen == 0
+                && self.decode_errors == 0
+                && buffer.stats.packets_received == self.buffer_base.packets_received
+                && (audio.is_none() || audio == self.audio_base);
+            if silent {
+                self.window_start = now;
+                self.busy = Duration::ZERO;
+            } else {
+                lines.push(self.summary(now, &buffer.stats, audio, present()));
+            }
         }
         lines
     }
@@ -385,7 +396,6 @@ impl Viewing {
 
     /// Frames in, decoded, shown, and what went missing. True when
     /// any did, or the stream is frozen.
-    #[allow(clippy::cast_precision_loss)] // counts per second
     fn write_frames(
         &self,
         line: &mut String,
@@ -444,7 +454,6 @@ impl Viewing {
 
     /// Where a frame's time went: decoding, how late it was by then,
     /// and the UI's part.
-    #[allow(clippy::cast_precision_loss)] // ms averages
     fn write_timing(&mut self, line: &mut String, busy: u32, present: Option<PresentTally>) {
         let _ = write!(line, " | decoding busy {busy}%");
         if !self.codec.is_empty() {
@@ -604,7 +613,6 @@ impl Sharing {
     }
 
     /// The summary line when one is due.
-    #[allow(clippy::cast_precision_loss)] // rates
     pub(crate) fn poll(&mut self, now: Instant, state: &ShareState<'_>) -> Option<(Level, String)> {
         let secs = now.duration_since(self.window_start).as_secs_f32();
         if secs < SUMMARY_EVERY.as_secs_f32() {
@@ -831,7 +839,10 @@ mod tests {
         assert!(line.contains("3 not decoded (off screen)"), "{line}");
         assert_eq!(*level, Level::Info);
         let lines = v.poll(t0 + SUMMARY_EVERY * 2, &buffer, None, || None);
-        assert!(!lines[0].1.contains("off screen"), "a fresh window");
+        assert!(
+            lines.is_empty(),
+            "a fresh, silent window writes no line: {lines:?}"
+        );
     }
 
     /// Frames the decoder refuses are a count on the summary line, with
@@ -851,7 +862,10 @@ mod tests {
         );
         assert_eq!(*level, Level::Warn);
         let lines = v.poll(t0 + SUMMARY_EVERY * 2, &buffer, None, || None);
-        assert!(!lines[0].1.contains("refused"), "a fresh window");
+        assert!(
+            lines.is_empty(),
+            "a fresh, silent window writes no line: {lines:?}"
+        );
     }
 
     #[test]

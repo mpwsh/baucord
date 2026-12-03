@@ -250,7 +250,6 @@ impl Sink {
         } else {
             self.play_own(stereo, now);
         }
-        #[allow(clippy::cast_possible_truncation)] // ms of audio
         let queued_ms = if let Some(source) = &self.mix {
             (source.queued() as u64 * 1000 / u64::from(OPUS_SAMPLE_RATE)) as u32
         } else {
@@ -416,7 +415,6 @@ enum Gap {
 impl Gap {
     fn between(last: u32, curr: u32) -> Self {
         // The distance from the expected number, wrapped into ±2³¹.
-        #[allow(clippy::cast_possible_wrap)]
         let ahead = curr.wrapping_sub(last.wrapping_add(1)) as i32;
         match ahead {
             0 => Self::Next,

@@ -13,11 +13,12 @@
 use std::path::Path;
 
 /// The crates whose version is the product's.
-const PUBLIC: [&str; 8] = [
+const PUBLIC: [&str; 9] = [
     "protocol",
     "transport",
     "client",
     "server",
+    "gateway",
     "frontend",
     "desktop",
     "android",

@@ -16,17 +16,20 @@
 //! The device belongs to this thread (some backends cannot move
 //! between threads), so it is opened here, not handed in.
 //!
-//! The self-view: a smaller copy of every other frame goes into
-//! [`CameraShared::preview`], newest only, and the UI is woken to take
-//! it. Settings → Camera's preview is the same thread without the
-//! encoder (`Start { send: false }`).
+//! The self-view: while something on screen shows it
+//! ([`CameraShared::set_preview_wanted`]), a smaller copy of every
+//! frame — the rate the others see us at — goes into [`CameraShared`],
+//! newest only, and the UI is woken to take it. Settings → Camera's
+//! preview is the same thread without the encoder
+//! (`Start { send: false }`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
-use log::{info, warn};
+use log::{debug, info, warn};
 use video::{EncoderPreference, Quality, VideoEncoder};
 
 use crate::network::MediaOut;
@@ -54,8 +57,10 @@ pub enum CameraControl {
         mirror: bool,
         quality: Quality,
     },
-    /// The sizes a camera can deliver (Settings → Camera's list):
-    /// answered with [`CameraEvent::Heights`].
+    /// The cameras there are and the sizes one can deliver (Settings →
+    /// Camera's lists): answered with [`CameraEvent::Cameras`], then
+    /// [`CameraEvent::Heights`]. Listed here, not on the UI thread,
+    /// where a slow driver held the window (P3-16).
     Probe {
         device: Option<String>,
     },
@@ -85,6 +90,8 @@ pub enum CameraEvent {
     Stopped,
     /// It could not start or stopped working.
     Error(CameraFailure),
+    /// A `Probe`'s first answer: the cameras' names.
+    Cameras(Vec<String>),
     /// A `Probe`'s answer: the camera's heights, tallest first (empty:
     /// it would not say, or there is none).
     Heights(Vec<u32>),
@@ -112,10 +119,74 @@ fn pick_camera(device: Option<&str>) -> Result<u32, CameraFailure> {
 /// The newest self-view picture: RGBA, its width and height.
 pub type Preview = (Vec<u8>, u32, u32);
 
-/// Between the thread and the UI.
+/// Between the thread and the UI: the self-view.
+///
+/// One picture waits at most, the newest. Its buffer goes round: the
+/// UI hands it back once the picture is on screen ([`Self::recycle`]),
+/// and a picture the UI never took is written over, so a self-view at
+/// the camera's rate allocates nothing once it runs.
 #[derive(Default)]
 pub struct CameraShared {
-    pub preview: Mutex<Option<Preview>>,
+    preview: Mutex<Option<Preview>>,
+    /// A buffer the UI is done with, for the next picture.
+    spare: Mutex<Option<Vec<u8>>>,
+    wanted: AtomicBool,
+}
+
+impl CameraShared {
+    /// Whether anything on screen shows the self-view (our tile in
+    /// Channel view, Settings → Camera's preview). While nothing does,
+    /// the thread makes no picture for it and wakes nobody: the UI was
+    /// woken for every one, in the tray and behind Settings too.
+    pub fn set_preview_wanted(&self, wanted: bool) {
+        self.wanted.store(wanted, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn preview_wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    /// The newest self-view picture, if one came since the last take.
+    #[must_use]
+    pub fn take_preview(&self) -> Option<Preview> {
+        self.preview.lock().ok()?.take()
+    }
+
+    /// A taken picture's buffer, back for the next one.
+    pub fn recycle(&self, pixels: Vec<u8>) {
+        if let Ok(mut spare) = self.spare.lock() {
+            *spare = Some(pixels);
+        }
+    }
+
+    /// The buffer to write the next picture into: the waiting
+    /// picture's when the UI has not taken it (it is replaced), else
+    /// the one the UI gave back, else a new one.
+    fn next_buffer(&self) -> Vec<u8> {
+        if let Some((pixels, ..)) = self.take_preview() {
+            return pixels;
+        }
+        self.spare
+            .lock()
+            .ok()
+            .and_then(|mut spare| spare.take())
+            .unwrap_or_default()
+    }
+
+    fn put(&self, picture: Preview) {
+        if let Ok(mut preview) = self.preview.lock() {
+            *preview = Some(picture);
+        }
+    }
+
+    /// The camera closed: no picture waits, no buffer is kept.
+    fn clear(&self) {
+        let _ = self.take_preview();
+        if let Ok(mut spare) = self.spare.lock() {
+            *spare = None;
+        }
+    }
 }
 
 pub struct CameraThreadHandle {
@@ -149,12 +220,51 @@ const LOSSY_REPORTS_DOWN: u32 = 3;
 const CLEAN_REPORTS_UP: u32 = 15;
 /// What counts as loss in a report: a viewer behind on a twentieth.
 const LOSSY: f32 = 0.05;
-/// The self-view's bound, and how often it is refreshed (every n-th
-/// frame: 12 a second at 24).
+/// No sign of a viewer for this long (no `CameraHealth`, which comes
+/// once a second while anyone watches, and no keyframe request): the
+/// encoder rests. Viewers subscribe only while Channel view is on
+/// their screen, so a call whose people are all in a game encoded 30
+/// pictures a second and sent 1.7 Mbit/s for the relay to drop.
+const UNWATCHED: Duration = Duration::from_secs(3);
+
+/// Whether anyone watches our camera, from what the relay says.
+#[derive(Debug, Clone, Copy)]
+struct Audience {
+    /// The last health report with viewers, keyframe request or start.
+    heard: Instant,
+    resting: bool,
+}
+
+impl Audience {
+    fn new(now: Instant) -> Self {
+        Self {
+            heard: now,
+            resting: false,
+        }
+    }
+
+    /// A viewer was heard of. `true`: the encoder was resting and must
+    /// begin again with a keyframe.
+    fn heard(&mut self, now: Instant) -> bool {
+        self.heard = now;
+        std::mem::replace(&mut self.resting, false)
+    }
+
+    /// Whether this frame is encoded. Until the camera is announced
+    /// it always is: the server learns of it from the first frame.
+    fn encode(&mut self, now: Instant, announced: bool) -> bool {
+        if announced && now.duration_since(self.heard) > UNWATCHED {
+            self.resting = true;
+        }
+        !self.resting
+    }
+}
+/// The self-view's bound. Every frame gets one while it is shown: it
+/// was every second frame (15 a second from a 30 fps camera), and our
+/// own tile stuttered beside the others'.
 // A tile is small, but most screens are dense: the self-view is drawn
 // from up to 640×360 so it does not look soft beside the others.
 const PREVIEW_MAX: (u32, u32) = (640, 360);
-const PREVIEW_EVERY: u64 = 2;
 
 fn failure(e: &video::camera::CameraError) -> CameraFailure {
     use video::camera::CameraError as E;
@@ -237,34 +347,37 @@ struct Running {
     encoder: Option<Box<dyn VideoEncoder + Send>>,
     mirror: bool,
     preference: EncoderPreference,
+    /// What Settings asked for when the device was opened: the device
+    /// gives no more than it was opened at, so a bigger ask reopens it.
+    asked: Quality,
     ladder: Ladder,
     seq: u32,
     frames: u64,
     announced: bool,
+    audience: Audience,
     started: Instant,
     dropped: u64,
+    /// The encoder's name, for the telemetry: a thread-local held it
+    /// (P3-14).
+    encoder_name: &'static str,
 }
 
+/// An encoder at `quality`, and its name for the telemetry.
 fn encoder_for(
     quality: Quality,
     preference: EncoderPreference,
-) -> Result<Box<dyn VideoEncoder + Send>, CameraFailure> {
+) -> Result<(Box<dyn VideoEncoder + Send>, &'static str), CameraFailure> {
     match video::codec::FfmpegEncoder::new_with(quality, preference, &[]) {
         Ok(enc) => {
-            info!("camera: encoding with {} at {quality}", enc.encoder_name());
-            ENCODER_NAME.with(|n| n.set(enc.encoder_name()));
-            Ok(Box::new(enc))
+            let name = enc.encoder_name();
+            info!("camera: encoding with {name} at {quality}");
+            Ok((Box::new(enc), name))
         }
         Err(e) => {
             warn!("camera: no encoder: {e}");
             Err(CameraFailure::NoEncoder)
         }
     }
-}
-
-thread_local! {
-    /// The encoder the camera thread opened last, for telemetry.
-    static ENCODER_NAME: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
 struct StartWith {
@@ -293,10 +406,11 @@ fn start(with: &StartWith) -> Result<Running, CameraFailure> {
     // upscale, and a 720p label on a 480p picture would be a lie.
     let ladder = Ladder::new(top_for(with.quality, camera.size().1));
     info!("camera: sending at most {}", ladder.top);
-    let encoder = if with.send {
-        Some(encoder_for(ladder.quality, with.preference)?)
+    let (encoder, encoder_name) = if with.send {
+        let (encoder, name) = encoder_for(ladder.quality, with.preference)?;
+        (Some(encoder), name)
     } else {
-        None
+        (None, "")
     };
     Ok(Running {
         camera,
@@ -304,12 +418,15 @@ fn start(with: &StartWith) -> Result<Running, CameraFailure> {
         encoder,
         mirror: with.mirror,
         preference: with.preference,
+        asked: with.quality,
         ladder,
         seq: 0,
         frames: 0,
         announced: false,
+        audience: Audience::new(Instant::now()),
         started: Instant::now(),
         dropped: 0,
+        encoder_name,
     })
 }
 
@@ -340,8 +457,15 @@ fn fail(
 
 /// A new encoder at `quality` for a camera that is sending.
 fn reencode(r: &mut Running, quality: Quality) -> Result<(), CameraFailure> {
-    if r.encoder.is_some() {
-        r.encoder = Some(encoder_for(quality, r.preference)?);
+    // The same encoder at the new size: a new one probed every encoder
+    // again, two sessions per ladder step (P2-53).
+    let Some(enc) = r.encoder.as_mut() else {
+        return Ok(());
+    };
+    if !enc.set_quality(quality) {
+        let (encoder, name) = encoder_for(quality, r.preference)?;
+        r.encoder = Some(encoder);
+        r.encoder_name = name;
     }
     Ok(())
 }
@@ -379,9 +503,7 @@ fn handle(
         }
         CameraControl::Stop => {
             stop(running.take(), event_tx);
-            if let Ok(mut p) = shared.preview.lock() {
-                *p = None;
-            }
+            shared.clear();
             wake();
         }
         CameraControl::Options { mirror, quality } => {
@@ -389,25 +511,28 @@ fn handle(
                 return true;
             };
             r.mirror = mirror;
+            // A bigger size than the device was opened at needs it
+            // opened again; a smaller one is the encoder's alone. The
+            // test read the size after capping it at the device's, and
+            // so never passed: raising the quality did nothing (P2-18).
+            if quality.height() > r.camera.size().1 && quality.height() > r.asked.height() {
+                let with = StartWith {
+                    device: r.device.clone(),
+                    preference: r.preference,
+                    send: r.encoder.is_some(),
+                    mirror,
+                    quality,
+                };
+                stop(running.take(), event_tx);
+                match start(&with) {
+                    Ok(r) => *running = Some(r),
+                    Err(f) => fail(running, event_tx, wake, f),
+                }
+                return true;
+            }
+            r.asked = quality;
             let top = top_for(quality, r.camera.size().1);
             if top != r.ladder.top {
-                // A bigger size than the device was opened at needs it
-                // opened again; a smaller one is the encoder's alone.
-                if top.height() > r.camera.size().1 {
-                    let with = StartWith {
-                        device: r.device.clone(),
-                        preference: r.preference,
-                        send: r.encoder.is_some(),
-                        mirror,
-                        quality,
-                    };
-                    stop(running.take(), event_tx);
-                    match start(&with) {
-                        Ok(r) => *running = Some(r),
-                        Err(f) => fail(running, event_tx, wake, f),
-                    }
-                    return true;
-                }
                 r.ladder = Ladder::new(top);
                 if let Err(f) = reencode(r, top) {
                     fail(running, event_tx, wake, f);
@@ -415,6 +540,10 @@ fn handle(
             }
         }
         CameraControl::Probe { device } => {
+            let names = video::camera::list_cameras()
+                .map(|list| list.into_iter().map(|c| c.name).collect())
+                .unwrap_or_default();
+            let _ = event_tx.send(CameraEvent::Cameras(names));
             let heights = match running.as_mut() {
                 Some(r) if r.device == device => r.camera.heights(),
                 _ => pick_camera(device.as_deref())
@@ -426,8 +555,11 @@ fn handle(
             wake();
         }
         CameraControl::ForceKeyframe => {
-            if let Some(enc) = running.as_mut().and_then(|r| r.encoder.as_mut()) {
-                enc.force_keyframe();
+            if let Some(r) = running.as_mut() {
+                r.audience.heard(Instant::now());
+                if let Some(enc) = r.encoder.as_mut() {
+                    enc.force_keyframe();
+                }
             }
         }
         CameraControl::Health {
@@ -437,6 +569,12 @@ fn handle(
             let Some(r) = running.as_mut().filter(|r| r.encoder.is_some()) else {
                 return true;
             };
+            if viewers > 0 && r.audience.heard(Instant::now()) {
+                info!("camera: watched again, encoding");
+                if let Some(enc) = r.encoder.as_mut() {
+                    enc.force_keyframe();
+                }
+            }
             if let Some(q) = r.ladder.report(worst_loss, viewers) {
                 info!("camera: viewers' loss {worst_loss:.2}, now {q}");
                 if let Err(f) = reencode(r, q) {
@@ -492,7 +630,6 @@ fn run(
 }
 
 /// One picture: capture, the self-view, encode, send.
-#[allow(clippy::cast_possible_truncation)]
 fn step(
     r: &mut Running,
     event_tx: &Sender<CameraEvent>,
@@ -502,23 +639,60 @@ fn step(
 ) -> Result<(), CameraFailure> {
     let frame = r.camera.frame().map_err(|e| failure(&e))?;
     r.frames += 1;
-    if r.frames % PREVIEW_EVERY == 1 {
-        let mut small = video::camera::downscale_rgba(&frame, PREVIEW_MAX.0, PREVIEW_MAX.1);
-        if r.mirror {
-            mirror(&mut small);
-        }
-        if let Ok(mut p) = shared.preview.lock() {
-            *p = Some(small);
-        }
-        wake();
+    if shared.preview_wanted() {
+        self_view(&frame, r.mirror, shared, wake);
     }
+    let result = send(r, &frame, event_tx, media_tx, wake);
+    r.camera.recycle(frame.data);
+    result
+}
+
+/// `frame` encoded and handed to the network thread, unless nobody
+/// watches or nothing is sent.
+fn send(
+    r: &mut Running,
+    frame: &video::Frame,
+    event_tx: &Sender<CameraEvent>,
+    media_tx: &Sender<MediaOut>,
+    wake: &WakeFn,
+) -> Result<(), CameraFailure> {
     let Some(encoder) = r.encoder.as_mut() else {
         return Ok(());
     };
+    let was_resting = r.audience.resting;
+    if !r.audience.encode(Instant::now(), r.announced) {
+        if !was_resting {
+            info!("camera: nobody has watched for {UNWATCHED:?}; resting the encoder");
+        }
+        return Ok(());
+    }
     let encoded = encoder
-        .encode(&frame)
+        .encode(frame)
         .map_err(|e| CameraFailure::Other(e.to_string()))?;
     for e in encoded {
+        // Too large for the wire: dropped here, before it takes a
+        // sequence number (the network thread dropped it after, and the
+        // viewers saw a hole), and the encoder's quantizer floor goes
+        // up as the share's does, so the next keyframe fits (P2-20).
+        if e.data.len() > protocol::MAX_VIDEO_FRAME_BYTES {
+            let limit = protocol::MAX_VIDEO_FRAME_BYTES;
+            if let Some(enc) = r.encoder.as_mut() {
+                match enc.frame_too_large(e.data.len(), limit) {
+                    Some(qp) => warn!(
+                        "camera: a frame of {} KB is over the {} KB limit; QP ≥ {qp} from now",
+                        e.data.len() / 1000,
+                        limit / 1000
+                    ),
+                    None => debug!(
+                        "camera: a frame of {} bytes is too large; dropped",
+                        e.data.len()
+                    ),
+                }
+                enc.force_keyframe();
+            }
+            r.dropped += 1;
+            continue;
+        }
         if !r.announced {
             // The server is told the size the viewers will decode.
             r.announced = true;
@@ -527,7 +701,7 @@ fn step(
                 height: e.height.min(u32::from(u16::MAX)) as u16,
                 camera: r.camera.name().to_string(),
                 mode: format!("{}, sending {}", r.camera.mode(), r.ladder.quality),
-                encoder: ENCODER_NAME.with(std::cell::Cell::get).to_string(),
+                encoder: r.encoder_name.to_string(),
             });
             wake();
         }
@@ -542,41 +716,203 @@ fn step(
             data: e.data,
         });
         if sent.is_err() {
-            // The network thread is behind: the viewers see the gap and
-            // ask for a keyframe.
+            // The network thread is behind: the next frame is a
+            // keyframe, so the viewers need not ask for one (P3-14).
             r.dropped += 1;
+            if let Some(enc) = r.encoder.as_mut() {
+                enc.force_keyframe();
+            }
         }
     }
     Ok(())
 }
 
-/// The self-view reads as a mirror, as every video call shows it; what
-/// is sent is not mirrored.
-fn mirror((pixels, width, _): &mut Preview) {
-    let row = *width as usize * 4;
-    if row == 0 {
+/// `frame` as the self-view's newest picture, and the UI woken to take
+/// it. It reads as a mirror (`mirror`), as every video call shows it;
+/// what is sent is not mirrored.
+fn self_view(frame: &video::Frame, mirror: bool, shared: &CameraShared, wake: &WakeFn) {
+    let mut pixels = shared.next_buffer();
+    let (width, height) = video::camera::downscale_rgba_into(
+        frame,
+        PREVIEW_MAX.0,
+        PREVIEW_MAX.1,
+        mirror,
+        &mut pixels,
+    );
+    if width == 0 || height == 0 {
+        shared.recycle(pixels);
         return;
     }
-    for line in pixels.chunks_exact_mut(row) {
-        let px = line.len() / 4;
-        for x in 0..px / 2 {
-            let (a, b) = (x * 4, (px - 1 - x) * 4);
-            for k in 0..4 {
-                line.swap(a + k, b + k);
-            }
-        }
-    }
+    shared.put((pixels, width, height));
+    wake();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
+    /// A three-pixel-wide picture: 1, 2, 3 from left to right.
+    fn picture() -> video::Frame {
+        video::Frame {
+            data: vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
+            width: 3,
+            height: 1,
+            timestamp_ms: 0,
+            format: video::PixelFormat::Rgba,
+        }
+    }
+
+    /// A wake that counts its calls.
+    fn counting_wake() -> (WakeFn, Arc<AtomicUsize>) {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        let wake: WakeFn = Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        (wake, wakes)
+    }
+
     #[test]
-    fn the_self_view_is_mirrored() {
-        let mut p: Preview = (vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3], 3, 1);
-        mirror(&mut p);
-        assert_eq!(p.0, vec![3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1]);
+    fn the_self_view_is_mirrored_unless_settings_say_not() {
+        let shared = CameraShared::default();
+        let (wake, _) = counting_wake();
+        self_view(&picture(), true, &shared, &wake);
+        let (mirrored, width, height) = shared.take_preview().expect("a picture");
+        assert_eq!((width, height), (3, 1));
+        assert_eq!(mirrored, [3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1]);
+        self_view(&picture(), false, &shared, &wake);
+        assert_eq!(shared.take_preview().expect("a picture").0, picture().data);
+    }
+
+    /// A camera that delivers `picture()` for as long as it is asked.
+    struct Steady {
+        name: String,
+    }
+
+    impl video::camera::Camera for Steady {
+        fn frame(&mut self) -> Result<video::Frame, video::camera::CameraError> {
+            Ok(picture())
+        }
+
+        fn size(&self) -> (u32, u32) {
+            (3, 1)
+        }
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn heights(&mut self) -> Vec<u32> {
+            vec![1]
+        }
+
+        fn mode(&self) -> String {
+            String::new()
+        }
+    }
+
+    /// Settings → Camera's preview: the camera open, nothing encoded.
+    fn previewing() -> Running {
+        Running {
+            camera: Box::new(Steady {
+                name: "steady".to_string(),
+            }),
+            device: None,
+            encoder: None,
+            mirror: true,
+            preference: EncoderPreference::default(),
+            asked: Quality::Cam240,
+            ladder: Ladder::new(Quality::Cam240),
+            seq: 0,
+            frames: 0,
+            announced: false,
+            audience: Audience::new(Instant::now()),
+            started: Instant::now(),
+            dropped: 0,
+            encoder_name: "",
+        }
+    }
+
+    #[test]
+    fn an_unwatched_camera_rests_and_starts_again_with_a_keyframe() {
+        let t0 = Instant::now();
+        let mut a = Audience::new(t0);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(a.encode(at(10), false), "not yet announced: always encoded");
+        assert!(a.encode(at(2), true), "heard of at the start");
+        assert!(!a.encode(at(4), true), "three seconds unheard: rests");
+        assert!(a.heard(at(5)), "a viewer: begin again with a keyframe");
+        assert!(a.encode(at(5), true));
+        assert!(!a.heard(at(6)), "watched all along: no extra keyframe");
+        assert!(a.encode(at(8), true));
+    }
+
+    #[test]
+    fn every_frame_is_a_self_view_picture_while_one_is_shown_and_none_is_made_while_not() {
+        let mut r = previewing();
+        let (event_tx, _event_rx) = unbounded();
+        let (media_tx, _media_rx) = unbounded();
+        let shared = CameraShared::default();
+        let (wake, wakes) = counting_wake();
+        let mut one_frame = || step(&mut r, &event_tx, &media_tx, &shared, &wake).expect("a frame");
+
+        // Nothing on screen shows it: no picture, and the UI sleeps.
+        for _ in 0..4 {
+            one_frame();
+        }
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            0,
+            "woken with nothing to show"
+        );
+        assert!(shared.take_preview().is_none());
+
+        // Shown: a picture and a wake for each frame, not every second
+        // one (the self-view ran at half the camera's rate).
+        shared.set_preview_wanted(true);
+        for shown in 1..=4 {
+            one_frame();
+            assert_eq!(wakes.load(Ordering::Relaxed), shown);
+            let (pixels, ..) = shared.take_preview().expect("a picture for every frame");
+            shared.recycle(pixels);
+        }
+
+        // Out of sight again: it stops with the next frame.
+        shared.set_preview_wanted(false);
+        one_frame();
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
+        assert!(shared.take_preview().is_none());
+    }
+
+    #[test]
+    fn the_self_view_keeps_the_newest_picture_and_its_buffers_go_round() {
+        let shared = CameraShared::default();
+        let (wake, _) = counting_wake();
+        // The UI is busy: the second picture replaces the first, in
+        // the first's buffer.
+        self_view(&picture(), true, &shared, &wake);
+        let first = shared.preview.lock().unwrap().as_ref().unwrap().0.as_ptr();
+        self_view(&picture(), false, &shared, &wake);
+        let (newest, ..) = shared.take_preview().expect("the newest");
+        assert_eq!(
+            newest,
+            picture().data,
+            "the picture taken is the last one made"
+        );
+        assert_eq!(newest.as_ptr(), first, "written over, not allocated again");
+        assert!(shared.take_preview().is_none(), "one picture waits at most");
+        // The UI hands the buffer back: the next picture is written
+        // into it.
+        shared.recycle(newest);
+        self_view(&picture(), true, &shared, &wake);
+        assert_eq!(shared.take_preview().expect("a picture").0.as_ptr(), first);
+        // The camera closes: nothing waits and nothing is kept.
+        self_view(&picture(), true, &shared, &wake);
+        shared.clear();
+        assert!(shared.take_preview().is_none());
+        assert!(shared.spare.lock().unwrap().is_none());
     }
 
     #[test]

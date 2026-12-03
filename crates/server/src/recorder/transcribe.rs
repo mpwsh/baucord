@@ -100,6 +100,17 @@ impl Handle {
         match std::thread::Builder::new()
             .name("transcriber".into())
             .spawn(move || {
+                // Below the tick: ONNX Runtime spreads a segment over
+                // every core, and on a 2-vCPU host the relay shared
+                // them at the same priority (P2-57). On Linux this sets
+                // the calling thread's nice value, and the pools the
+                // model makes later inherit it. The image, the one
+                // build that transcribes, is Linux.
+                #[cfg(target_os = "linux")]
+                // SAFETY: a plain syscall on this thread; no pointers.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                }
                 Worker {
                     model: None,
                     recs: HashMap::new(),

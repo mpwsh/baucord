@@ -22,12 +22,12 @@
 // The list virtualizes via ListView; updates are in-place row writes
 // from the shell, so scroll position survives (same contract as before).
 
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Icon, IconSet, IconDisplay } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic, UserRow } from "globals.slint";
-import { IconBtn, Btn, AvatarTile, RoleGlyph, Tip, LongPress } from "widgets.slint";
+import { Btn, AvatarTile, RoleGlyph, Tip, LongPress } from "widgets.slint";
 import { RecChip } from "views.slint";
 import { MicBtn, DeafenBtn, ShareBtn, CameraBtn, HangUpBtn } from "controls.slint";
 
@@ -302,7 +302,7 @@ component ChipButton inherits Rectangle {
     in property <string> text;
     in property <Icon> icon;
     in property <bool> show-text: true;
-    in property <brush> tint: Theme.text-primary;
+    property <brush> tint: Theme.text-primary;
     callback clicked;
     width: root.show-text ? lbl.preferred-width + 2 * Theme.gap-sm + 14px + Theme.gap-xs : 28px;
     height: 26px;
@@ -417,8 +417,6 @@ component LatencyLine inherits HorizontalLayout {
 }
 
 export component Sidebar inherits Rectangle {
-    /// A narrow window (the rail and one column).
-    in property <bool> narrow: false;
     /// Too short for the full stack — a phone on its side (~370 px
     /// tall), a small desktop window. Everything stays on screen by
     /// giving up room, not controls: tighter gaps, the status on one

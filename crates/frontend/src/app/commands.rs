@@ -81,19 +81,19 @@ impl AppState {
     /// log under what was typed ([`Self::send_admin`]).
     pub(super) fn handle_slash_command(&mut self, command: &str, args: &str) {
         let shown = args.trim();
-        self.typed_command = Some(if shown.is_empty() {
+        self.session.typed_command = Some(if shown.is_empty() {
             format!("/{command}")
         } else {
             format!("/{command} {shown}")
         });
         self.run_slash_command(command, args);
         // Not every command asks the server anything.
-        self.typed_command = None;
+        self.session.typed_command = None;
     }
 
     fn run_slash_command(&mut self, command: &str, args: &str) {
         // Output goes back where the command was typed.
-        self.command_conv = self.session.chat.active_dm;
+        self.session.command_conv = self.session.chat.active_dm;
         match command {
             "invite" => self.handle_invite_command(args),
             "help" | "commands" => {
@@ -539,6 +539,7 @@ impl AppState {
     pub(super) fn channel_create(&mut self) {
         self.session.chat.channel_dialog = Some(ChannelDialog {
             editing: None,
+            name: String::new(),
             min_role: None,
             pending: false,
         });
@@ -569,6 +570,7 @@ impl AppState {
             .is_some_and(|c| c.has_password);
         self.session.chat.channel_dialog = Some(ChannelDialog {
             editing: Some(channel_id),
+            name: spec.name.clone(),
             min_role: spec.min_role,
             pending: false,
         });
@@ -694,11 +696,11 @@ impl AppState {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         if matches!(then, PendingAdmin::Show) {
-            self.command_conv = self.session.chat.active_dm;
+            self.session.command_conv = self.session.chat.active_dm;
             // A typed command is named in the activity log when the
             // server says it is done. A menu pick is not: what it did
             // shows where it was picked.
-            if let Some(typed) = self.typed_command.take() {
+            if let Some(typed) = self.session.typed_command.take() {
                 self.session.admin_typed.insert(request_id, typed);
             }
         }

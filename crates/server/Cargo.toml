@@ -28,7 +28,7 @@ rand.workspace = true
 # The persistence store (spec §1). `bundled` compiles SQLite in (no
 # system library on any platform; `cc` handles MSVC); `backup` is the
 # online backup API behind `server backup`.
-rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 # The recorder (1.5) decodes the voice it relays in a recording channel:
 # the same crate and libopus the audio engine and the gateway use.
 opus = "0.4"
@@ -38,11 +38,17 @@ tar = "0.4.46"
 # activity, the 16 kHz resampler and Parakeet speech to text, without
 # ramble's microphone (no cpal, no audio-device library). ONNX Runtime
 # comes in through `ort`, which downloads its prebuilt library while
-# building. Pinned to the branch until ramble-core 0.3.0 is tagged;
-# then `tag = "core-v0.3.0"`.
-ramble-core = { git = "https://github.com/mpwsh/ramble", branch = "core/no-capture-feat", default-features = false, features = ["stt"], optional = true }
+# building. Pinned to a commit of the `core/no-capture-feat` branch
+# until ramble-core 0.3.0 is tagged; then `tag = "core-v0.3.0"`. Not to
+# the branch itself: a `cargo update` (Dependabot's weekly run is one)
+# would move the speech-to-text code to the branch's head.
+ramble-core = { git = "https://github.com/mpwsh/ramble", rev = "679ada02b26a2135a9ccdacd9ec69ec0ffd9dd78", default-features = false, features = ["stt"], optional = true }
 # The transcript's JSON.
 serde_json.workspace = true
+
+# The transcriber thread lowers its own priority (`setpriority`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [features]
 default = ["transcribe"]

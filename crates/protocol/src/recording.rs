@@ -12,10 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::BlobId;
 
-/// The label every language shows on a recording channel. Not
-/// translated: it is a mark, like LIVE.
-pub const REC_LABEL: &str = "REC";
-
 /// The longest recording the server will make, in minutes: a WAV of
 /// 16-bit mono at 48 kHz reaches its 4 GiB limit at 12 h 25 min.
 pub const MAX_RECORDING_MINUTES: u32 = 720;

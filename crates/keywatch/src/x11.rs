@@ -80,11 +80,16 @@ pub(crate) fn open(interest: Interest) -> Option<(Keys, Kick)> {
     ))
 }
 
-/// Ask for raw key presses and releases on the root window. `XInput`
-/// 2.0 is enough, and has to be asked for before anything else of it.
+/// Ask for raw key presses and releases on the root window. The
+/// version has to be asked for before anything else of `XInput`, and
+/// it decides what comes: a client that says 2.0 gets no raw events
+/// while another program holds a grab (a game, a full-screen app, a
+/// menu), which is when push-to-talk is held (P1-25). From 2.1 they
+/// come regardless. A server with only 2.0 answers 2.0 and works as
+/// before.
 fn select_raw_keys(conn: &RustConnection, root: u32) -> bool {
     let version = conn
-        .xinput_xi_query_version(2, 0)
+        .xinput_xi_query_version(2, 1)
         .ok()
         .and_then(|cookie| cookie.reply().ok());
     if version.is_none() {

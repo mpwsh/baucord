@@ -68,10 +68,12 @@ impl ChatServer {
             .and_then(|i| u16::try_from(i).ok())
     }
 
-    fn channel_name_of(&self, channel_id: u16) -> Option<String> {
+    /// Borrowed: `recording_in` runs per recorded voice packet, and
+    /// made a `String` each time (P3-6).
+    fn channel_name_of(&self, channel_id: u16) -> Option<&str> {
         self.channel_list
             .get(usize::from(channel_id))
-            .map(|c| c.name.trim().to_string())
+            .map(|c| c.name.trim())
     }
 
     /// The recording running in `channel_id`, if any.
@@ -158,7 +160,7 @@ impl ChatServer {
             .get(&channel_id)
             .cloned()
             .unwrap_or_default();
-        let Some(channel) = self.channel_name_of(channel_id) else {
+        let Some(channel) = self.channel_name_of(channel_id).map(str::to_string) else {
             return;
         };
         let Some(spool) = self.spool_dir.clone() else {
@@ -342,7 +344,7 @@ impl ChatServer {
         let Some(user) = self.user_of.get(&client).copied() else {
             return;
         };
-        let Some(name) = self.channel_name_of(channel_id) else {
+        let Some(name) = self.channel_name_of(channel_id).map(str::to_string) else {
             return;
         };
         let speaker = self.username_of(client);
@@ -458,7 +460,7 @@ impl ChatServer {
         }
     }
 
-    fn recorder_event(&mut self, event: RecEvent) {
+    pub(super) fn recorder_event(&mut self, event: RecEvent) {
         match event {
             RecEvent::Finished {
                 rec_id,
@@ -701,13 +703,35 @@ impl ChatServer {
                     .map(|f| f.blob_id),
             )
             .collect::<Vec<_>>();
-        for blob in blobs {
-            if let Some(set) = self.recording_access.get_mut(&blob) {
+        for blob in &blobs {
+            if let Some(set) = self.recording_access.get_mut(blob) {
                 set.remove(&user);
             }
         }
         self.persist
             .send(Command::RemoveRecordingAccess { rec_id, user });
+        // Nobody left who may fetch it: the store deletes it and its
+        // files (P2-12), and it is forgotten here on the same rule.
+        let unreachable = !blobs.is_empty()
+            && blobs
+                .iter()
+                .all(|b| self.recording_access.get(b).is_none_or(HashSet::is_empty));
+        if unreachable {
+            for blob in &blobs {
+                self.recording_access.remove(blob);
+                // The store took the recording's reference off; the
+                // count here follows without writing it back.
+                match self.policy.blobs.get_mut(blob) {
+                    Some(meta) if meta.refs > 1 => meta.refs -= 1,
+                    Some(_) => {
+                        self.forget_blob(blob);
+                    }
+                    None => {}
+                }
+            }
+            self.recording_blob_of.remove(&rec_id);
+            self.recording_files.remove(&rec_id);
+        }
     }
 
     /// `MarkRecordingsSeen`.

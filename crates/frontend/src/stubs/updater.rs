@@ -20,3 +20,6 @@ pub fn start_download(_app: &mut crate::app::AppState) {
 pub fn extract_and_install(_zip_path: &str) -> Result<(), String> {
     Err("no updater on this host".to_string())
 }
+
+/// Nothing is ever left: there is no updater here.
+pub fn clean_leftovers() {}

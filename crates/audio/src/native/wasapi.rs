@@ -133,13 +133,11 @@ impl SampleLayout {
                 // Left-justified: the full-scale value is 2^31 regardless of
                 // how many of the low bits are valid.
                 for c in frame.chunks_exact(4) {
-                    #[allow(clippy::cast_precision_loss)]
                     let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0;
                     sum += v;
                 }
             }
         }
-        #[allow(clippy::cast_precision_loss)]
         {
             sum / channels as f32
         }
@@ -151,12 +149,10 @@ impl SampleLayout {
         match self {
             Self::F32 => dst.copy_from_slice(&sample.to_le_bytes()),
             Self::I16 => {
-                #[allow(clippy::cast_possible_truncation)]
                 let v = (sample * 32_767.0).round() as i16;
                 dst.copy_from_slice(&v.to_le_bytes());
             }
             Self::I32 { .. } => {
-                #[allow(clippy::cast_possible_truncation)]
                 let v = (f64::from(sample) * 2_147_483_647.0).round() as i32;
                 dst.copy_from_slice(&v.to_le_bytes());
             }

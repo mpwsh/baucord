@@ -386,6 +386,7 @@ impl BandPool {
     }
 
     /// Threads a picture is spread over, the caller's included.
+    #[cfg(test)]
     #[must_use]
     pub fn threads(&self) -> usize {
         self.jobs.len() + 1

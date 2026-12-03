@@ -18,11 +18,15 @@ makes nokhwa's `nokhwa-bindings-windows = "0.4"` resolve here.
    (2026-11-13, a 1.5.0 user on Windows). `rate_of` rounds the
    fraction instead, in `compatible_format_list` and in `set_format`'s
    matching alike, so a listed format can also be set.
-2. **Skipped formats are logged.** A subtype the crate does not read
+2. **The open format's rate is rounded too.** `format_refreshed` read
+   the rate as `as u32` of the packed fraction: its denominator, 1 or
+   1001, which the app logged as the camera's rate. It goes through
+   `rate_of` now, as the list does (review P3-21).
+3. **Skipped formats are logged.** A subtype the crate does not read
    (I420, RGB32, H.264…) is still left out, but `compatible_format_list`
    now says so at `info`, with its FourCC and size, so a user's log
    shows what their camera offers when nothing fits.
 
-The crate gained a `log = "0.4"` dependency for the second change.
+The crate gained a `log = "0.4"` dependency for the third change.
 Nothing else in `src/` differs from the published crate. Not copied:
 `Cargo.lock`, `Cargo.toml.orig`, `.cargo_vcs_info.json`.

@@ -49,7 +49,13 @@ impl CapturePump {
             // (gate → AGC → compressor → clamp) owns levels.
             chunk.fill_from_iter(mono.take(want));
         }
-        self.wake_tx.ring();
+        // Only once the worker can make a frame of what is queued (the
+        // fence pairs with the worker's, after it sets `wake_at`).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let queued = self.producer.buffer().capacity() - self.producer.slots();
+        if queued >= self.config.wake_at.load(Ordering::SeqCst) {
+            self.wake_tx.ring();
+        }
     }
 
     /// One callback's worth of interleaved `f32` (`channels` per frame)
@@ -60,7 +66,6 @@ impl CapturePump {
     )]
     pub fn push(&mut self, data: &[f32], channels: usize) {
         let ch = channels.max(1);
-        #[allow(clippy::cast_precision_loss)]
         let mono = data
             .chunks_exact(ch)
             .map(|frame| frame.iter().sum::<f32>() / ch as f32);
@@ -125,7 +130,11 @@ impl RenderPump {
             let mono = &mut self.scratch[..want];
             let (_, missing) = self.consumer.pop_partial_slice(mono);
             if !missing.is_empty() {
-                self.stats.output_underruns.fetch_add(1, Ordering::Relaxed);
+                // A resting worker queued nothing on purpose: silence,
+                // not an underrun.
+                if !self.wake_tx.resting() {
+                    self.stats.output_underruns.fetch_add(1, Ordering::Relaxed);
+                }
                 missing.fill(0.0);
             }
             for (i, &s) in mono.iter().enumerate() {
@@ -135,7 +144,6 @@ impl RenderPump {
             done += want;
         }
         if frames > 0 {
-            #[allow(clippy::cast_precision_loss)]
             let rms = (rms_acc / frames as f32).sqrt();
             self.stats
                 .output_level

@@ -120,7 +120,7 @@ pub struct BufferedPacket {
     pub timestamp_ms: u32,
 }
 
-/// Counters for observability. All monotonic except `current_depth`.
+/// Counters for observability, all monotonic.
 #[derive(Debug, Default, Clone)]
 pub struct JitterBufferStats {
     /// Packets pushed into the buffer.
@@ -139,8 +139,6 @@ pub struct JitterBufferStats {
     pub keyframe_resets: u64,
     /// Keyframe requests raised toward the sender.
     pub keyframe_requests: u64,
-    /// Packets currently buffered.
-    pub current_depth: usize,
 }
 
 /// Sequence-ordered jitter buffer with keyframe-aware loss recovery.
@@ -237,7 +235,6 @@ impl VideoJitterBuffer {
         if self.pending.len() > self.max_depth() {
             self.recover_from_overflow();
         }
-        self.stats.current_depth = self.pending.len();
     }
 
     /// Release the next packet in sequence, if the buffer's rules allow.
@@ -274,7 +271,6 @@ impl VideoJitterBuffer {
             }
             let packet = self.pending.pop_front()?;
             self.next_seq = Some(next.wrapping_add(1));
-            self.stats.current_depth = self.pending.len();
             return Some(packet);
         }
     }
@@ -331,7 +327,6 @@ impl VideoJitterBuffer {
         let dropped = self.pending.len();
         self.pending.clear();
         self.stats.packets_dropped_broken_reference += dropped as u64;
-        self.stats.current_depth = 0;
         self.next_seq = None;
         self.unprimed_since = Some(now);
         self.want_keyframe = true;
@@ -343,7 +338,6 @@ impl VideoJitterBuffer {
     /// is asked for until it is seen again ([`Self::wait_for_keyframe`]).
     pub fn set_aside(&mut self) {
         self.pending.clear();
-        self.stats.current_depth = 0;
         self.next_seq = None;
     }
 
@@ -408,7 +402,6 @@ impl VideoJitterBuffer {
         self.unprimed_since = None;
         self.want_keyframe = false;
         self.playout = PlayoutClock::new();
-        self.stats.current_depth = 0;
     }
 
     // ── Internals ───────────────────────────────────────────────────
@@ -432,7 +425,6 @@ impl VideoJitterBuffer {
     }
 
     /// The backlog cap: [`BACKLOG_CAP_SECS`] at the learned frame rate.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a frame count
     fn max_depth(&self) -> usize {
         let fps = 1000.0 / self.jitter.expected_interval_ms.max(1.0);
         ((fps * BACKLOG_CAP_SECS).round() as usize).max(8)
@@ -458,7 +450,6 @@ impl VideoJitterBuffer {
         self.pending.drain(..keep_from);
         self.next_seq = Some(seq);
         self.stats.keyframe_resets += 1;
-        self.stats.current_depth = self.pending.len();
         keep_from
     }
 
@@ -493,7 +484,6 @@ impl VideoJitterBuffer {
         let dropped = self.pending.len();
         self.pending.clear();
         self.stats.packets_dropped_broken_reference += dropped as u64;
-        self.stats.current_depth = 0;
         self.next_seq = None;
         self.unprimed_since = Some(now);
         self.want_keyframe = true;
@@ -525,7 +515,6 @@ impl VideoJitterBuffer {
         } else {
             self.stats.packets_dropped_overflow += depth as u64;
             self.pending.clear();
-            self.stats.current_depth = 0;
             // Same freeze as a gap with no keyframe: nothing buffered is
             // decodable without one, so drop to unprimed and resume at
             // the next IDR.
@@ -597,13 +586,11 @@ impl PlayoutClock {
 
     /// Milliseconds since the epoch, at microsecond resolution so a
     /// round trip through [`Self::instant_at`] reproduces the instant.
-    #[allow(clippy::cast_precision_loss)] // µs since a process-local epoch: exact for centuries
     fn local_ms(epoch: Instant, at: Instant) -> f64 {
         at.saturating_duration_since(epoch).as_micros() as f64 / 1000.0
     }
 
     /// Inverse of [`Self::local_ms`].
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped ≥ 0, µs fits
     fn instant_at(epoch: Instant, local_ms: f64) -> Instant {
         epoch + Duration::from_micros((local_ms.max(0.0) * 1000.0).round() as u64)
     }
@@ -614,7 +601,6 @@ impl PlayoutClock {
             // Wrap-aware signed delta: a u32 timestamp that wrapped
             // still yields a small positive step.
             Some((last_raw, last_unwrapped)) => {
-                #[allow(clippy::cast_possible_wrap)] // reinterpreting the wrapped delta as signed
                 let delta = ts.wrapping_sub(last_raw) as i32;
                 last_unwrapped + f64::from(delta)
             }
@@ -654,7 +640,6 @@ impl PlayoutClock {
         let epoch = self.epoch?;
         let (last_raw, last_unwrapped) = self.last_ts?;
         let offset = self.offset.min()?;
-        #[allow(clippy::cast_possible_wrap)] // see unwrap_ts
         let delta = ts.wrapping_sub(last_raw) as i32;
         let sender_ms = last_unwrapped + f64::from(delta);
         Some(Self::instant_at(epoch, sender_ms + offset))
@@ -683,7 +668,6 @@ impl MinWindow {
                 // it overwrites; a long silence clears the whole window.
                 let elapsed = at.saturating_duration_since(opened);
                 let steps = (elapsed.as_secs_f64() / OFFSET_BUCKET.as_secs_f64()).floor();
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // floor ≥ 0
                 let steps = (steps as usize).min(OFFSET_BUCKETS);
                 for _ in 0..steps {
                     self.current = (self.current + 1) % OFFSET_BUCKETS;

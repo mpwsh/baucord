@@ -23,6 +23,8 @@ pub(crate) struct Download {
     /// Byte ranges received, start → end, merged as they touch.
     have: BTreeMap<u64, u64>,
     last_pct: u8,
+    /// When the last part came (or the download began).
+    pub(crate) last_part: std::time::Instant,
 }
 
 impl Download {
@@ -43,11 +45,13 @@ impl Download {
             total,
             have: BTreeMap::new(),
             last_pct: 0,
+            last_part: std::time::Instant::now(),
         })
     }
 
     /// Write one part; the new percentage when it moved.
     pub(crate) fn write(&mut self, offset: u64, data: &[u8]) -> std::io::Result<Option<u8>> {
+        self.last_part = std::time::Instant::now();
         if data.is_empty() {
             return Ok(None);
         }
@@ -94,6 +98,21 @@ impl Download {
     /// Every byte is here.
     pub(crate) fn complete(&self) -> bool {
         self.have.get(&0).is_some_and(|e| *e >= self.total)
+    }
+
+    /// Given up: the file is closed and deleted. Returns the size, for
+    /// the server's stream to be ended (`FetchBlobFrom` at the end).
+    pub(crate) fn abandon(self) -> u64 {
+        let Self {
+            file, path, total, ..
+        } = self;
+        drop(file);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("A cancelled download's file {} stays: {e}", path.display());
+        }
+        total
     }
 
     /// Close the file and hand back where it is.

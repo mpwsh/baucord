@@ -10,11 +10,18 @@
 //! bundle, else from Opus in-band FEC carried by the next packet, else
 //! by up to [`MAX_CONCEALED`] frames of concealment, else left silent.
 //! A talk spurt is placed where its first packet arrived; within it,
-//! packets follow the sender's 48 kHz timestamps, pulled back by a
-//! frame whenever the sender's clock has drifted [`DRIFT`] from arrival
-//! time (a bot that never pauses). Speakers are summed, limited, and
-//! handed out [`HOLD`] behind the newest arrival, so memory stays
-//! constant however long the recording runs.
+//! packets follow the sender's 48 kHz timestamps, moved by a frame
+//! whenever the sender's clock has drifted [`DRIFT`] from arrival time
+//! (a bot that never pauses): forward at once, back at most once every
+//! [`PULL_EVERY`], because a frame moved back lands on the one before
+//! it. A packet whose place would be
+//! [`STALE`] behind its arrival starts a new spurt instead: the sender
+//! paused without its clock running (a mute, a released push-to-talk
+//! key). Speakers are summed, limited, and handed out [`HOLD`] behind
+//! the newest arrival; a silence longer than a second goes out a second
+//! at a time before the packet that ends it is placed
+//! ([`Mixer::silence_before`]), so memory stays constant however long
+//! the recording runs and however long nobody speaks.
 //!
 //! With [`Mixer::tap`] on (a transcribed recording, 1.6.0), each
 //! speaker's decoded audio is also kept apart, where it was placed, for
@@ -30,8 +37,28 @@ pub const REORDER_MS: u64 = 400;
 pub const HOLD_MS: u64 = 1_000;
 /// Drift from arrival time that moves a spurt by one frame.
 pub const DRIFT_MS: u64 = 60;
+/// A spurt is moved back a frame at most this often, and not at all in
+/// its first such stretch. Moved back, a frame is summed onto the one
+/// before it: right for a clock that gains a frame in a minute, wrong
+/// for a link that held half a second of speech and delivered it at
+/// once, where every frame after the third came out ahead of its
+/// arrival and all of them were laid on one spot. Such a burst now
+/// stays end to end, late by what the link held, until the speaker's
+/// next pause.
+pub const PULL_EVERY_MS: u64 = 1_000;
 /// A pause in a sender's timestamps this long starts a new spurt.
 const SPURT_GAP_MS: u64 = 200;
+/// A packet whose timestamps put it this far behind its arrival starts
+/// a new spurt too. The app's media clock stands still while its
+/// microphone sends nothing (muted, a push-to-talk key released, a
+/// phone's microphone closed: `audio/src/encoder.rs`), so the speech
+/// after such a pause carries on from the last timestamp, the pause
+/// later. Above any drift ([`DRIFT_MS`] is put right a frame at a time)
+/// and the delay of any link but a stalled one; below it the drift rule
+/// stands. Speech a stalled link held and delivers at once reads the
+/// same as the words after a mute, and is laid from its arrival too:
+/// late by what the link held, whole ([`PULL_EVERY_MS`]).
+pub const STALE_MS: u64 = 300;
 /// Frames of concealment before a hole is left silent.
 pub const MAX_CONCEALED: usize = 3;
 /// A forward jump in sequence numbers past this is a restarted
@@ -70,11 +97,72 @@ struct Speaker {
     next: Option<u64>,
     /// (extended timestamp, output position) the spurt is laid from.
     anchor: Option<(u64, u64)>,
+    /// Where the packet arrived that began the spurt or last moved it
+    /// back a frame ([`PULL_EVERY_MS`]).
+    pulled: u64,
     /// Extended 48 kHz timestamp where the last frame placed ended.
     ts_end: u64,
     /// The last frame's length, output samples.
     frame: usize,
     concealed_run: usize,
+}
+
+impl Speaker {
+    /// Whether `held` begins a talk spurt, to be laid where it arrived:
+    /// the speaker's first packet, one after a pause in the timestamps
+    /// ([`SPURT_GAP_MS`]), or one the sender's clock would place away
+    /// from its arrival.
+    ///
+    /// Behind it by [`STALE_MS`]: the pause before it was not counted
+    /// (a mute, a released push-to-talk key). Such a packet was laid
+    /// where the speech before the pause had ended, in the past: what
+    /// followed a mute was dropped as too late, for as long as the
+    /// mute had been, and the transcriber was handed the rest out of
+    /// place.
+    ///
+    /// Ahead of it by [`HOLD_MS`]: a sender's clock is not trusted to
+    /// place sound in the future. The drift rule moves a spurt back a
+    /// frame at a time ([`Speaker::lay`]); a clock that gains faster
+    /// than that outran it, and every sample up to where it pointed was
+    /// held in memory.
+    fn begins_spurt(&self, held: &Held, rate: u32) -> bool {
+        let Some((a_ts, a_pos)) = self.anchor else {
+            return true;
+        };
+        if held.ts > self.ts_end + 48 * SPURT_GAP_MS {
+            return true;
+        }
+        let samples = |ms: u64| ms * u64::from(rate) / 1000;
+        let by_clock = a_pos + held.ts.saturating_sub(a_ts) * u64::from(rate) / 48_000;
+        by_clock + samples(STALE_MS) < held.arrival || by_clock > held.arrival + samples(HOLD_MS)
+    }
+
+    /// Where `held` goes on the timeline: by the sender's clock from
+    /// the spurt's anchor, the anchor moved one frame toward the
+    /// packet's arrival when the clock has drifted [`DRIFT_MS`] from
+    /// it. Forward leaves a gap. Back lands on the frame before, so
+    /// that way it goes at most once a [`PULL_EVERY_MS`]. A spurt has
+    /// its anchor from its first packet (`place_packet`); without one
+    /// the packet is laid where it arrived.
+    fn lay(&mut self, held: &Held, rate: u32) -> u64 {
+        let samples = |ms: u64| ms * u64::from(rate) / 1000;
+        let (a_ts, mut a_pos) = self.anchor.unwrap_or((held.ts, held.arrival));
+        let mut pos = a_pos + held.ts.saturating_sub(a_ts) * u64::from(rate) / 48_000;
+        let frame = self.frame as u64;
+        if pos + samples(DRIFT_MS) < held.arrival {
+            a_pos += frame;
+            pos += frame;
+        } else if pos > held.arrival + samples(DRIFT_MS)
+            && a_pos >= frame
+            && held.arrival >= self.pulled + samples(PULL_EVERY_MS)
+        {
+            a_pos -= frame;
+            pos -= frame;
+            self.pulled = held.arrival;
+        }
+        self.anchor = Some((a_ts, a_pos));
+        pos
+    }
 }
 
 fn extend(raw: u32, last_raw: u32, last_ext: u64) -> u64 {
@@ -159,6 +247,7 @@ impl Mixer {
                     seen: false,
                     next: None,
                     anchor: None,
+                    pulled: 0,
                     ts_end: 0,
                     frame: rate as usize / 50,
                     concealed_run: 0,
@@ -238,8 +327,6 @@ impl Mixer {
     /// `gap_from` up to it first.
     fn place_packet(&mut self, sender: ClientId, seq: u64, held: &Held, gap_from: Option<u64>) {
         let rate = self.rate;
-        let spurt_gap = 48 * SPURT_GAP_MS;
-        let drift = self.samples(DRIFT_MS);
         let buf_start = self.buf_start;
         let Some(sp) = self.speakers.get_mut(&sender) else {
             return;
@@ -255,24 +342,13 @@ impl Mixer {
             (&held.payload[..], None)
         };
         // A new spurt starts where its first packet arrived.
-        let new_spurt = sp.anchor.is_none() || held.ts > sp.ts_end + spurt_gap;
+        let new_spurt = sp.begins_spurt(held, rate);
         if new_spurt {
             sp.anchor = Some((held.ts, held.arrival.max(buf_start)));
+            sp.pulled = held.arrival;
             sp.concealed_run = 0;
         }
-        let (a_ts, mut a_pos) = sp.anchor.expect("set above");
-        let mut pos = a_pos + (held.ts.saturating_sub(a_ts)) * u64::from(rate) / 48_000;
-        // The sender's clock drifting from arrival time: one frame back
-        // toward it.
-        let frame = sp.frame as u64;
-        if pos + drift < held.arrival {
-            a_pos += frame;
-            pos += frame;
-        } else if pos > held.arrival + drift && a_pos >= frame {
-            a_pos -= frame;
-            pos -= frame;
-        }
-        sp.anchor = Some((a_ts, a_pos));
+        let pos = sp.lay(held, rate);
 
         let mut repaired: Vec<(u64, Vec<i16>)> = Vec::new();
         if let Some(from) = gap_from.filter(|_| !new_spurt) {
@@ -372,10 +448,39 @@ impl Mixer {
             self.release(s, upto + self.samples(HOLD_MS));
         }
         while self.buf_start < upto {
-            let v = self.buf.pop_front().unwrap_or(0);
+            let Some(v) = self.buf.pop_front() else {
+                // Nothing was placed from here on: silence, in one go.
+                let silent = usize::try_from(upto - self.buf_start).unwrap_or(usize::MAX);
+                out.resize(out.len().saturating_add(silent), 0);
+                self.buf_start = upto;
+                break;
+            };
             out.push(limit(v));
             self.buf_start += 1;
         }
+    }
+
+    /// Where to write the timeline to before placing a packet that
+    /// arrived at `arrival`, when nobody was heard for more than a
+    /// second before it: [`HOLD_MS`] short of it. The caller hands that
+    /// stretch out with [`Self::drain_step`] first. Placing the packet
+    /// straight away built the whole silence in memory — four bytes a
+    /// sample here, two more on the way out: half a gigabyte for half
+    /// an hour of a quiet room at 48 kHz, four for four hours.
+    #[must_use]
+    pub fn silence_before(&self, arrival: u64) -> Option<u64> {
+        (arrival > self.newest + u64::from(self.rate))
+            .then(|| arrival.saturating_sub(self.samples(HOLD_MS)))
+    }
+
+    /// The next second, at most, of the timeline before `upto` into
+    /// `out`. False once it is all handed out (and `out` untouched).
+    pub fn drain_step(&mut self, upto: u64, out: &mut Vec<i16>) -> bool {
+        if self.buf_start >= upto {
+            return false;
+        }
+        self.drain_until(upto.min(self.buf_start + u64::from(self.rate)), out);
+        true
     }
 
     /// What may be written now: up to [`HOLD_MS`] before the newest
@@ -387,13 +492,21 @@ impl Mixer {
         }
     }
 
-    /// The recording ended at `end`: place what still waits, and hand
-    /// out the timeline to there.
-    pub fn finish(&mut self, end: u64, out: &mut Vec<i16>) {
+    /// The recording is ending: place every packet that still waits
+    /// for its turn. [`Self::finish`] does this itself; a caller that
+    /// hands the tail out a second at a time ([`Self::drain_step`])
+    /// calls it before the first step.
+    pub fn release_all(&mut self) {
         let senders: Vec<ClientId> = self.speakers.keys().copied().collect();
         for s in senders {
             self.release(s, u64::MAX / 2);
         }
+    }
+
+    /// The recording ended at `end`: place what still waits, and hand
+    /// out the timeline to there.
+    pub fn finish(&mut self, end: u64, out: &mut Vec<i16>) {
+        self.release_all();
         self.drain_until(end, out);
         self.buf.clear();
     }
@@ -410,7 +523,6 @@ impl Mixer {
 fn limit(v: i32) -> i16 {
     const KNEE: f32 = 0.7;
     const CEIL: f32 = 0.891;
-    #[allow(clippy::cast_precision_loss)]
     let x = v as f32 / 32_768.0;
     let a = x.abs();
     let y = if a <= KNEE {
@@ -538,6 +650,236 @@ mod tests {
         let mut plain = Mixer::new(RATE);
         plain.push(1, 0, &a.next());
         assert!(plain.take_tapped().is_empty());
+    }
+
+    /// Feed `packet` as the recorder thread does: a long silence first,
+    /// a second at a time, then the packet, then what is ready.
+    /// Returns the most samples `out` held at once.
+    fn feed(
+        mix: &mut Mixer,
+        who: ClientId,
+        arrival: u64,
+        packet: &[u8],
+        file: &mut Vec<i16>,
+    ) -> usize {
+        let mut out = Vec::new();
+        let mut most = 0;
+        if let Some(upto) = mix.silence_before(arrival) {
+            while mix.drain_step(upto, &mut out) {
+                most = most.max(out.len());
+                file.append(&mut out);
+            }
+        }
+        mix.push(who, arrival, packet);
+        mix.drain_ready(&mut out);
+        most = most.max(out.len());
+        file.append(&mut out);
+        most
+    }
+
+    #[test]
+    fn speech_after_a_mute_lands_where_it_arrived() {
+        // Half a second of speech, ten seconds muted, two of speech.
+        // Muted, the app's clock stands still: the timestamps after the
+        // mute carry on from the last one before it.
+        let mut mix = Mixer::new(RATE).tap();
+        let mut a = Talker::new(440.0);
+        let mut file = Vec::new();
+        for i in 0..25u64 {
+            feed(&mut mix, 1, i * FRAME as u64, &a.next(), &mut file);
+        }
+        let unmuted = 10 * 48_000 + 24_000;
+        for i in 0..100u64 {
+            feed(
+                &mut mix,
+                1,
+                unmuted + i * FRAME as u64,
+                &a.next(),
+                &mut file,
+            );
+        }
+        let mut out = Vec::new();
+        mix.finish(13 * 48_000, &mut out);
+        file.append(&mut out);
+        assert_eq!(file.len(), 13 * 48_000);
+        assert_eq!(mix.stats.too_late, 0, "nothing of it was dropped");
+        assert!(
+            energy(&file[2_000..20_000]) > 1e5,
+            "the speech before the mute"
+        );
+        assert!(
+            energy(&file[48_000..10 * 48_000]) < 1e3,
+            "the mute is silence"
+        );
+        let after = unmuted as usize;
+        assert!(
+            energy(&file[after + 4_800..after + 2 * 48_000 - 4_800]) > 1e5,
+            "the two seconds after the mute are in the recording"
+        );
+        // The transcriber gets them where they were said, back to back.
+        let tapped = mix.take_tapped();
+        assert_eq!(tapped.len(), 125);
+        assert_eq!(
+            tapped[25].1, unmuted,
+            "the first frame after the mute, at its arrival"
+        );
+        for w in tapped[25..].windows(2) {
+            assert_eq!(w[1].1, w[0].1 + FRAME as u64);
+        }
+    }
+
+    #[test]
+    fn a_late_burst_and_a_drifting_clock_do_not_start_a_spurt() {
+        // A link that holds 200 ms of speech and delivers it at once is
+        // not a pause: the frames stay back to back.
+        let mut mix = Mixer::new(RATE).tap();
+        let mut a = Talker::new(440.0);
+        for i in 0..25u64 {
+            mix.push(1, i * FRAME as u64, &a.next());
+        }
+        for _ in 0..10 {
+            mix.push(1, 35 * FRAME as u64, &a.next());
+        }
+        let mut out = Vec::new();
+        mix.finish(48_000, &mut out);
+        let tapped = mix.take_tapped();
+        assert_eq!(tapped.len(), 35);
+        // The drift rule's one frame toward the arrival, not a move to it.
+        assert_eq!(
+            tapped[25].1,
+            26 * FRAME as u64,
+            "laid by its timestamp, not where the burst arrived"
+        );
+    }
+
+    #[test]
+    fn a_burst_the_link_held_is_laid_end_to_end_and_never_on_one_spot() {
+        // Half a second of speech, then a link that holds 400 ms of it
+        // and delivers the 20 packets at once, then speech as it comes.
+        // Nothing tells such a burst from the first words after a mute
+        // (the timestamps carry on, the arrival is late), so it is laid
+        // from where it arrived: late by what the link held, whole.
+        let mut mix = Mixer::new(RATE).tap();
+        let mut a = Talker::new(440.0);
+        for i in 0..25u64 {
+            mix.push(1, i * FRAME as u64, &a.next());
+        }
+        let burst = 45 * FRAME as u64;
+        for _ in 0..20 {
+            mix.push(1, burst, &a.next());
+        }
+        for i in 1..=30u64 {
+            mix.push(1, burst + i * FRAME as u64, &a.next());
+        }
+        let mut out = Vec::new();
+        mix.finish(3 * 48_000, &mut out);
+        let tapped = mix.take_tapped();
+        assert_eq!(tapped.len(), 75);
+        assert_eq!(mix.stats.too_late, 0);
+        assert_eq!(tapped[25].1, burst, "the burst begins where it arrived");
+        for w in tapped[25..].windows(2) {
+            assert_eq!(
+                w[1].1,
+                w[0].1 + FRAME as u64,
+                "each frame after the one before it: none summed onto another"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clock_that_gains_is_moved_back_a_frame_at_most_once_a_second() {
+        // A sender whose clock gains 2 ms a frame (ten percent fast),
+        // for ten seconds without a pause, a second into the recording:
+        // its frames come out ahead of their arrival, and one in fifty
+        // at most is laid on the frame before it.
+        let mut mix = Mixer::new(RATE).tap();
+        let mut a = Talker::new(440.0);
+        let mut out = Vec::new();
+        for i in 0..500u64 {
+            let packet = a.next();
+            a.pause(2);
+            mix.push(1, 48_000 + i * FRAME as u64, &packet);
+            mix.drain_ready(&mut out);
+        }
+        mix.finish(13 * 48_000, &mut out);
+        let tapped = mix.take_tapped();
+        assert_eq!(tapped.len(), 500);
+        let on_the_one_before = tapped
+            .windows(2)
+            .filter(|w| w[1].1 < w[0].1 + FRAME as u64)
+            .count();
+        assert!(
+            (1..=10).contains(&on_the_one_before),
+            "{on_the_one_before} frames laid on the one before in ten seconds"
+        );
+    }
+
+    #[test]
+    fn a_clock_that_runs_ahead_cannot_grow_the_timeline() {
+        // A sender whose timestamps move three frames for each one it
+        // sends, for a minute: its sound stays near where it arrived.
+        let mut mix = Mixer::new(RATE);
+        let mut a = Talker::new(440.0);
+        let mut out = Vec::new();
+        let mut most = 0;
+        for i in 0..3_000u64 {
+            let packet = a.next();
+            a.pause(40);
+            mix.push(1, i * FRAME as u64, &packet);
+            most = most.max(mix.buf.len());
+            out.clear();
+            mix.drain_ready(&mut out);
+        }
+        assert!(
+            most <= 3 * 48_000,
+            "{most} samples held: the timeline followed the sender's clock"
+        );
+    }
+
+    #[test]
+    fn a_long_silence_is_written_as_it_goes_and_never_held_in_memory() {
+        // One word, four hours of a quiet room, one word.
+        let mut mix = Mixer::new(RATE);
+        let mut a = Talker::new(440.0);
+        let mut written = 0u64;
+        let mut most = 0usize;
+        let mut count = |mix: &mut Mixer, arrival: u64, packet: &[u8]| {
+            let mut out = Vec::new();
+            if let Some(upto) = mix.silence_before(arrival) {
+                while mix.drain_step(upto, &mut out) {
+                    most = most.max(out.len()).max(mix.buf.len());
+                    written += out.len() as u64;
+                    out.clear();
+                }
+            }
+            mix.push(1, arrival, packet);
+            most = most.max(mix.buf.len());
+            mix.drain_ready(&mut out);
+            written += out.len() as u64;
+        };
+        let four_hours = 4 * 3_600 * 48_000u64;
+        count(&mut mix, 0, &a.next());
+        a.pause(4 * 3_600 * 1_000);
+        count(&mut mix, four_hours, &a.next());
+        // The tail, as the recorder closes a recording.
+        let end = four_hours + 4 * 3_600 * 48_000;
+        mix.release_all();
+        let mut out = Vec::new();
+        while mix.drain_step(end, &mut out) {
+            most = most.max(out.len());
+            written += out.len() as u64;
+            out.clear();
+        }
+        mix.finish(end, &mut out);
+        assert_eq!(
+            written + out.len() as u64,
+            end,
+            "every sample of the eight hours"
+        );
+        assert!(
+            most <= 2 * 48_000,
+            "at most two seconds in memory at once, not the silence: {most} samples"
+        );
     }
 
     #[test]

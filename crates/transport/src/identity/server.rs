@@ -133,6 +133,14 @@ impl ServerIdentity {
         let new_key = KeyPair::generate_for(&PKCS_ED25519).map_err(IdentityError::Certificate)?;
         let key_path = dir.join(KEY_FILE);
         let staged = dir.join("identity.key.new");
+        // One a failed rotation left behind would block every next one
+        // (`create_new`): it never became the key, so it goes.
+        match fs::remove_file(&staged) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(IdentityError::Io(staged, e));
+            }
+            _ => {}
+        }
         write_private(&staged, new_key.serialize_pem().as_bytes())?;
 
         // Retention counts from the retirement, so record it: a rename
@@ -145,8 +153,10 @@ impl ServerIdentity {
             current.fingerprint.file_stem(),
             unix_secs(now)
         ));
-        fs::rename(&key_path, &retired_path)
-            .map_err(|e| IdentityError::Io(retired_path.clone(), e))?;
+        if let Err(e) = fs::rename(&key_path, &retired_path) {
+            let _ = fs::remove_file(&staged);
+            return Err(IdentityError::Io(retired_path, e));
+        }
         if let Err(e) = fs::File::options()
             .write(true)
             .open(&retired_path)
@@ -206,6 +216,20 @@ impl ServerIdentity {
             .into_iter()
             .map(|(info, _)| info)
             .collect()
+    }
+
+    /// The key QUIC's stateless resets are made with, derived from the
+    /// identity key: the same across restarts, so a client whose packet
+    /// reaches a restarted server is told at once that its connection is
+    /// gone. A random key per start meant no restarted server could say
+    /// so, and every client waited out its 30 s idle timeout (P2-14).
+    /// Derived one way and labelled, so it says nothing of the key.
+    #[must_use]
+    pub fn reset_key(&self) -> [u8; 32] {
+        let mut h = crate::sha256::Hasher::new();
+        h.update(b"baucord QUIC stateless reset key v1\0");
+        h.update(self.key.serialized_der());
+        h.finish()
     }
 
     /// The rustls server configuration: TLS 1.3 only, our ALPN, the key

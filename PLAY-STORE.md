@@ -170,8 +170,10 @@ licences (decision 7). Addresses for the Console: the privacy policy
     user loses if it is delayed or stopped, and a video link (§5).
   - News, health, financial, government: not applicable.
 - [ ] **MOB-16 — store listing**: short description (80 characters),
-  full description (4,000), app icon 512 × 512 PNG (from
-  `assets/icons/icon.png`), feature graphic 1024 × 500 (no alpha),
+  full description (4,000), app icon 512 × 512 PNG
+  (`assets/icons/icon-android.png`, made from `assets/icons/icon.png`),
+  feature graphic 1024 × 500 with no alpha (`assets/icons/featured.png`;
+  neither file is read by a build),
   phone screenshots — at least 2, better 4+ at 1080 × 1920; no
   "best"/"#1", no store badges — in en, es-AR and pt-BR like the app.
   The assistant renders the screenshots from the UI with demo data

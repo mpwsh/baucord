@@ -1,8 +1,6 @@
 # Builds the server image and pushes it to Docker Hub on release.
-# A manual run builds the chosen branch, or with a tag that release
-# (using this branch's Dockerfile). It pushes only when `push` is ticked:
-# a release as :X.Y.Z and :<sha> (plus :latest if newest), a branch as
-# :sha-<sha> and :branch-<name>.
+# Manual run with a tag rebuilds that release using this branch's Dockerfile;
+# without a tag it only builds.
 # Needs: variable DOCKERHUB_USER, secret DOCKERHUB_TOKEN.
 name: docker
 
@@ -12,22 +10,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Build a release tag instead (optional, e.g. v1.2.0)"
+        description: "Release tag to rebuild and push (e.g. v1.2.0); empty = build only"
         type: string
         default: ""
-      push:
-        description: "Push to Docker Hub"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-# Not `docker-<ref>`: the called check (pr-check.yaml) takes the group
-# `<caller's name>-<ref>`, which for a branch run is `docker-refs/heads/…`;
-# the same name here made the check wait on this run, a deadlock.
 concurrency:
-  group: docker-image-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  group: docker-${{ github.event.release.tag_name || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -36,9 +27,9 @@ env:
 jobs:
   # The checks (format, lints, tests) on the commit being imaged: no
   # image is pushed from one that failed them (review 2026-10-27,
-  # P1-4). A run that pushes nothing skips them.
+  # P1-4). A build-only run (no tag) pushes nothing and skips them.
   check:
-    if: ${{ github.event_name == 'release' || inputs.push }}
+    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
     uses: ./.github/workflows/pr-check.yaml
     with:
       ref: ${{ inputs.tag || '' }}
@@ -51,7 +42,6 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       PRERELEASE: ${{ github.event.release.prerelease == true }}
-      PUSH: ${{ github.event_name == 'release' || inputs.push == true }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -76,24 +66,9 @@ jobs:
           set -euo pipefail
           SHA=$(git rev-parse --short=7 HEAD)
           if [ -z "$TAG" ]; then
-            if [ "$PUSH" != "true" ]; then
-              echo "push=false" >> "$GITHUB_OUTPUT"
-              echo "tags=" >> "$GITHUB_OUTPUT"
-              echo "Build only: ${GITHUB_REF_NAME} (${SHA})"
-              exit 0
-            fi
-            # Prefixed so a branch build can never land on :latest or a
-            # version tag (P2-27); '/' and other characters Docker tags
-            # refuse become '-'.
-            BRANCH=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-100)
-            {
-              echo "push=true"
-              echo "tags<<EOF"
-              echo "${DOCKERHUB_REPO}:sha-${SHA}"
-              echo "${DOCKERHUB_REPO}:branch-${BRANCH}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-            echo "Untagged push: ${GITHUB_REF_NAME} (${SHA})"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "tags=" >> "$GITHUB_OUTPUT"
+            echo "Build only: ${GITHUB_REF_NAME} (${SHA})"
             exit 0
           fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
@@ -105,12 +80,6 @@ jobs:
           if [ "$CRATE" != "$VERSION" ]; then
             echo "::error::$TAG does not match the version in Cargo.toml ($CRATE)"
             exit 1
-          fi
-          if [ "$PUSH" != "true" ]; then
-            echo "push=false" >> "$GITHUB_OUTPUT"
-            echo "tags=" >> "$GITHUB_OUTPUT"
-            echo "Build only: $TAG (${SHA})"
-            exit 0
           fi
           # `latest` only for the newest release: rebuilding an older
           # tag, or a backport, moved it backwards, and a host pulling

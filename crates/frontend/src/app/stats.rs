@@ -127,6 +127,8 @@ impl AppState {
         self.set_app_shown(true);
         // The stream left in the background: asked for again; the
         // server starts it with a keyframe.
+        // The sharer's camera on the page, asked for again (P1-7).
+        self.sync_camera_watch();
         if let Some(id) = self.paused_watch.take()
             && self.viewers.contains_key(&id)
             && self.session.active_sharers.contains_key(&id)
@@ -179,7 +181,15 @@ impl AppState {
                 .send(NetworkControl::UnsubscribeScreen { target_id: id })
                 .ok();
         }
+        // And its sharer's camera (P1-7).
+        self.sync_camera_watch();
         self.set_audio_tab_open(false);
+        // A microphone test ends with the screen too: it went on
+        // playing the room back to a phone in a pocket (P3-36).
+        if self.is_testing_mic {
+            self.handle_test_microphone(false);
+            crate::settingsui::test_ended(self);
+        }
     }
 
     /// Whether anything of ours is on screen, for what only draws
@@ -191,19 +201,9 @@ impl AppState {
             return;
         }
         s.set_app_shown(shown);
-        // The screen's own timers at the pace of what is seen: shown,
-        // the device poll every 2.5 s and the resource line every 2 s;
-        // out of sight the poll every 10 s (a picked device that went
-        // away still falls back to the default) and no resource line.
-        // Both ran at full pace from launch to exit (review 2026-10,
-        // P2-33).
-        self.device_timer
-            .set_interval(Duration::from_millis(if shown { 2500 } else { 10_000 }));
-        if shown {
-            self.resource_timer.restart();
-        } else {
-            self.resource_timer.stop();
-        }
+        // The device poll runs at the device-list cache's 10 s shown or
+        // not (P3-24); hidden, it skips the look. The resource line
+        // rides on the link stats below (P2-60).
         // The link stats feed only the screen: the network thread stops
         // handing them over (P2-48, already so on the phones).
         client::network::set_ui_visible(shown);
@@ -227,7 +227,6 @@ impl AppState {
     /// are `width × height × 4` of each `slint::Image` held; the
     /// renderer's own caches (Skia's glyphs and surfaces) and the
     /// allocator's slack are the remainder.
-    #[allow(clippy::cast_precision_loss)]
     pub(super) fn memory_report(&mut self) -> String {
         let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
         let texture = |img: &slint::Image| {
@@ -281,7 +280,6 @@ impl AppState {
         )
     }
 
-    #[allow(clippy::cast_precision_loss)]
     pub(super) fn sample_resources(&mut self) {
         // Sample only when someone can actually see the result. The
         // check comes first so a hidden/minimized app pays nothing —
@@ -396,18 +394,15 @@ impl AppState {
         let s = self.main.global::<State>();
         s.set_toast_kind(kind);
         s.set_error_text(text.into());
-        let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-        if let Some(weak) = weak {
-            self.error_timer.start(
-                slint::TimerMode::SingleShot,
-                Duration::from_secs(5),
-                move || {
-                    with_app(&weak, |app| {
-                        app.main.global::<State>().set_error_text("".into());
-                    });
-                },
-            );
-        }
+        self.error_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(5),
+            move || {
+                with_current(|app| {
+                    app.main.global::<State>().set_error_text("".into());
+                });
+            },
+        );
     }
 
     /// Update-flow state transitions (called from `updater.rs`).
@@ -443,14 +438,15 @@ impl AppState {
     }
 
     pub fn set_download_failed(&mut self, error: &str) {
+        // The updater's own words go to the log; the page says what to do.
+        log::warn!("update: {error}");
         let s = self.main.global::<State>();
         s.set_update_heading(t!("update-failed-heading").into());
-        s.set_update_body(error.into());
+        s.set_update_body(t!("update-failed-body").into());
         s.set_phase(Phase::DownloadFailed);
     }
 
     // Window px values fit comfortably in every one of these casts.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub(super) fn save_window_geometry(&mut self) {
         let size = self.main.window().size();
         let scale = self.main.window().scale_factor();
@@ -461,7 +457,6 @@ impl AppState {
     /// Push every localized static label into the Tr global (called at
     /// startup and on language change — this is live language
     /// switching, no rebuilds).
-    #[allow(clippy::too_many_lines)]
     pub fn push_tr(&self) {
         // Settings and the admin panel are pages of the main window:
         // its Tr is theirs. (A stream viewer window fills its own when

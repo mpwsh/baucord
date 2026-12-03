@@ -58,7 +58,6 @@ pub fn human_duration(secs: u64) -> String {
 /// `1.2 MB`, `640 KB`, `12 B`.
 #[must_use]
 pub fn human_size(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
     let b = bytes as f64;
     if bytes >= 1 << 30 {
         format!("{:.1} GB", b / f64::from(1u32 << 30))
@@ -80,9 +79,18 @@ impl ChatServer {
             .min(protocol::MAX_BLOB_BYTES)
     }
 
-    /// Every stored blob's bytes, as the policy knows them.
+    /// Every stored file's bytes, as the policy knows them: what
+    /// `files.total_cap_gb` bounds. Recordings and their transcripts
+    /// are not files people posted: they have `recording.*`'s own
+    /// limits and retention, never go for room, and counted here they
+    /// took half the files' room at the defaults (P2-2).
     fn blob_bytes_total(&self) -> u64 {
-        self.policy.blobs.values().map(|b| u64::from(b.size)).sum()
+        self.policy
+            .blobs
+            .iter()
+            .filter(|(id, _)| !self.recording_access.contains_key(*id))
+            .map(|(_, b)| u64::from(b.size))
+            .sum()
     }
 
     /// Admit a file upload at announce time, or say why not. Runs the

@@ -55,6 +55,10 @@ pub const LIST_ENVELOPE_BYTES: usize = 1024;
 /// How many bytes the items of one list message may take.
 pub const LIST_ITEMS_BUDGET: usize = MAX_CONTROL_MESSAGE_BYTES - LIST_ENVELOPE_BYTES;
 
+/// The most a chat text may be, in bytes, whatever a server's
+/// `limits.max_chat_bytes` says: four fit a list message (P2-17).
+pub const MAX_CHAT_TEXT_BYTES: usize = LIST_ITEMS_BUDGET / 4;
+
 /// Maximum payload of a chat image (PNG, JPEG, or animated GIF),
 /// enforced on both ends: the sending client downscales/rejects until
 /// it fits, and both reassembly paths refuse anything larger — so a
@@ -83,7 +87,6 @@ pub const IMAGE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Most chunks a single image may span (ceil of the size cap, plus one
 /// for the remainder). Reassemblers refuse anything claiming more.
-#[allow(clippy::cast_possible_truncation)] // 641 with current constants
 pub const MAX_IMAGE_CHUNKS: u32 = (MAX_CHAT_IMAGE_BYTES / IMAGE_CHUNK_BYTES + 1) as u32;
 
 /// The largest blob the wire carries (spec §7: `files.max_mb` is capped
@@ -92,14 +95,12 @@ pub const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
 /// Most chunks a blob may span: the ceiling of [`MAX_BLOB_BYTES`] in
 /// [`IMAGE_CHUNK_BYTES`] pieces, plus one for the remainder. Reassemblers
 /// refuse anything claiming more.
-#[allow(clippy::cast_possible_truncation)] // 3201 with current constants
 pub const MAX_BLOB_CHUNKS: u32 = (MAX_BLOB_BYTES / IMAGE_CHUNK_BYTES + 1) as u32;
 
 /// Size cap for a "send my log" upload (§9.1) **[default]**.
 pub const MAX_LOG_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Most chunks a log upload may span.
-#[allow(clippy::cast_possible_truncation)] // 129 with current constants
 pub const MAX_LOG_UPLOAD_CHUNKS: u32 = (MAX_LOG_UPLOAD_BYTES / IMAGE_CHUNK_BYTES + 1) as u32;
 
 /// Client upload pacing for image chunks, bytes per second. Chosen to

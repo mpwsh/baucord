@@ -75,11 +75,7 @@ pub enum ScreenControl {
         data: Vec<u8>,
     },
     /// A remote peer started sharing — prepare a decoder.
-    PeerStartedSharing {
-        client_id: u64,
-        width: u32,
-        height: u32,
-    },
+    PeerStartedSharing { client_id: u64 },
     /// A remote peer stopped sharing — drop their decoder.
     PeerStoppedSharing { client_id: u64 },
     /// We opened a viewer on a peer's stream: its frames are wanted
@@ -169,14 +165,22 @@ pub struct FrameMeta {
     /// The encoded frame's size.
     pub frame_bytes: usize,
     pub seq: u32,
-    /// When the jitter buffer released the frame for decoding (after
-    /// its playout hold), so `decoded_at - enqueued_at` is decode
-    /// latency alone.
-    pub enqueued_at: Instant,
     pub decoded_at: Instant,
     pub buffer_depth_ms: f32,
     pub buffer_target_ms: f32,
     pub buffer_jitter_ms: f32,
+}
+
+/// The share and stream failures the UI names, each with a message of
+/// its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenFailure {
+    /// Our screen could not be captured.
+    Capture,
+    /// No video encoder for our share started.
+    Encoder,
+    /// Someone's stream cannot be decoded here.
+    Decoder,
 }
 
 #[derive(Debug, Clone)]
@@ -185,8 +189,8 @@ pub enum ScreenEvent {
     SharingStarted { quality: Quality },
     /// Our screen share stopped.
     SharingStopped,
-    /// Error during capture or encode.
-    Error(String),
+    /// What failed, and the library's words for why (for the log).
+    Error(ScreenFailure, String),
     /// A decoded frame is ready for display. `pixels` are laid out as
     /// `format` says: RGBA from the desktop decoders, the codec's YUV
     /// planes on Android, converted only if the frame is the one that
@@ -415,7 +419,6 @@ fn report_share_telemetry(
     const TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
     // Called on every capture tick: a name, not a `String` made for it
     // each time (review P3-16).
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a percentage
     let share = ShareState {
         preset: state.quality.label(),
         bitrate_pct: state.ladder.pct(),
@@ -714,7 +717,6 @@ impl BitrateLadder {
     }
 
     /// Apply one uplink sample and decide whether the rung changes.
-    #[allow(clippy::cast_precision_loss)] // kbit/s comparisons, exactness irrelevant
     fn sample(&mut self, now: Instant, link: LinkSample) -> Option<RungChange> {
         let LinkSample {
             loss_pct,
@@ -1016,7 +1018,6 @@ fn viewerless(state: &CaptureState, now: Instant) -> bool {
 /// Record a viewer keyframe request and step the pace down if requests
 /// have become a pattern — but only when loss on neither leg explains
 /// them (see `PACE_DISTRESS_REQUESTS`).
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn note_keyframe_request(state: &mut CaptureState, now: Instant, shared: &SharedScreenState) {
     state.kf_request_times.push(now);
     state
@@ -1048,7 +1049,6 @@ fn note_keyframe_request(state: &mut CaptureState, now: Instant, shared: &Shared
 
 /// Step the pace back up once viewers have been quiet for the distress
 /// hold. Runs on the uplink sample tick (~2 s).
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn recover_pace(state: &mut CaptureState, now: Instant, shared: &SharedScreenState) {
     if state.pace_idx == 0 {
         return;
@@ -1145,8 +1145,6 @@ struct Fed {
     frame_bytes: usize,
     /// The sender's capture timestamp (for "behind live").
     sent_at: u32,
-    /// When the jitter buffer released it.
-    enqueued_at: Instant,
 }
 
 /// The server's viewing counters (spec §9.1).
@@ -1411,7 +1409,6 @@ fn emit_picture(
                 height: decoded.height,
                 frame_bytes: fed.frame_bytes,
                 seq: fed.seq,
-                enqueued_at: fed.enqueued_at,
                 decoded_at,
                 buffer_depth_ms: stream.jitter_buffer.depth_ms(),
                 // The buffer's steady hold; the reorder window this
@@ -1461,7 +1458,6 @@ fn drain_and_decode(
                 seq,
                 frame_bytes: packet.data.len(),
                 sent_at: packet.timestamp_ms,
-                enqueued_at: Instant::now(),
             };
             stream.last_fed = Some(fed);
 
@@ -1605,7 +1601,7 @@ fn handle_control(
                 Err(e) => {
                     video::gpu_priority::release();
                     event_tx
-                        .send(ScreenEvent::Error(format!("Capture init: {e}")))
+                        .send(ScreenEvent::Error(ScreenFailure::Capture, e.to_string()))
                         .ok();
                     return;
                 }
@@ -1617,7 +1613,7 @@ fn handle_control(
                     Err(e) => {
                         video::gpu_priority::release();
                         event_tx
-                            .send(ScreenEvent::Error(format!("Encoder init: {e}")))
+                            .send(ScreenEvent::Error(ScreenFailure::Encoder, e.to_string()))
                             .ok();
                         return;
                     }
@@ -1741,7 +1737,7 @@ fn handle_control(
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 st.peer_streams.entry(client_id)
             {
-                match create_decoder() {
+                match create_decoder_for(client_id) {
                     Ok(decoder) => {
                         info!("Created decoder for peer {client_id} ({width}x{height})");
                         // Assume 30fps initially; will be refined when
@@ -1768,9 +1764,7 @@ fn handle_control(
                         warn!("Decoder init failed for peer {client_id}: {e}");
                         st.decoder_failed.insert(client_id);
                         event_tx
-                            .send(ScreenEvent::Error(format!(
-                                "Video decoder init failed: {e}"
-                            )))
+                            .send(ScreenEvent::Error(ScreenFailure::Decoder, e.to_string()))
                             .ok();
                         return;
                     }
@@ -1782,7 +1776,7 @@ fn handle_control(
                 // Seen again: a real decoder for the keyframe that
                 // starts the picture over.
                 if seen && stream.decoder_parked && is_keyframe {
-                    match create_decoder() {
+                    match create_decoder_for(client_id) {
                         Ok(decoder) => {
                             stream.decoder = decoder;
                             stream.decoder_parked = false;
@@ -1815,14 +1809,9 @@ fn handle_control(
             }
         }
 
-        ScreenControl::PeerStartedSharing {
-            client_id,
-            width,
-            height,
-        } => {
+        ScreenControl::PeerStartedSharing { client_id } => {
             // New share session — allow a fresh decoder attempt even if
             // a previous one failed.
-            let _ = (width, height);
             st.decoder_failed.remove(&client_id);
         }
 
@@ -1965,7 +1954,6 @@ fn handle_control(
                     .log
                     .on_uplink(groups_started, groups_reset, path_loss_pct, rtt_ms, kbps_up);
                 let secs = now.duration_since(state.offered_since).as_secs_f32();
-                #[allow(clippy::cast_precision_loss)] // kbit/s, exactness irrelevant
                 let kbps_offered = if secs > 0.0 {
                     state.offered_bytes as f32 * 8.0 / 1000.0 / secs
                 } else {
@@ -2305,6 +2293,21 @@ fn create_encoder(
     }
 }
 
+/// The largest picture a camera is decoded to: it is drawn in a tile at
+/// most 560 px wide, or a box over a stream, and the self-view beside
+/// it is drawn from the same 640×360 (P1-6).
+const CAMERA_PICTURE: (u32, u32) = (640, 360);
+
+/// A decoder for `client_id`'s stream: a camera's (the camera bit set)
+/// hands out pictures no larger than [`CAMERA_PICTURE`].
+fn create_decoder_for(client_id: u64) -> Result<Box<dyn VideoDecoder + Send>, CodecError> {
+    let mut decoder = create_decoder()?;
+    if client_id & protocol::recording::CAMERA_TRACK_BIT != 0 {
+        decoder.set_output_bound(CAMERA_PICTURE.0, CAMERA_PICTURE.1);
+    }
+    Ok(decoder)
+}
+
 /// Create the video decoder: `FFmpeg` on the desktop.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn create_decoder() -> Result<Box<dyn VideoDecoder + Send>, CodecError> {
@@ -2438,7 +2441,6 @@ mod tests {
         /// Link samples at `loss` percent while the link is carrying the
         /// current rung's full rate (so the exercised gates pass).
         fn carrying(ladder: &mut BitrateLadder, now: Instant, loss: f32) -> Option<u32> {
-            #[allow(clippy::cast_precision_loss)]
             let kbps = ladder.quality.scaled_bitrate(ladder.pct()) as f32 / 1000.0;
             ladder
                 .sample(now, link(loss, 220.0, kbps, kbps))

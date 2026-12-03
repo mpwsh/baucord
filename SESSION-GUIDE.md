@@ -267,7 +267,7 @@ named `set_<new property>`" (2026-10-05). Say which files to delete —
 the archive cannot. Edit scripts assert their anchors (`assert old in
 s`): a silent miss once shipped a function that did not exist.
 
-**Style:** edition 2024 (`audio` and `video` are still 2021), Rust
+**Style:** edition 2024 (every crate, from the workspace), Rust
 1.95, `clippy::all = deny`,
 `clippy::pedantic = warn` (the allowed pedantic lints and why are in
 the root `Cargo.toml`), rustfmt at 100 columns with the repo's
@@ -309,13 +309,17 @@ otherwise).
   identity and pinning, the simulator.
 - `server` — the tick in `server.rs`; child modules `moderation`,
   `history`, `channels`, `profiles`, `dms`, `files`, `admin`, `safety`
-  (block, report, erase); `relay.rs` (voice and video fan-out); the
+  (block, report, erase), and since 1.5 `cameras`, `recording`,
+  `clocks` and `downloads`; `relay.rs` (voice and video fan-out);
+  `recorder/` (1.5: a thread that mixes a channel's voice into a WAV,
+  `mix.rs`, `wav.rs`; 1.6.0: `transcribe.rs`, `transcript.rs`); the
   persistence thread in `persistence/` (`store.rs` is SQLite, the CLI
   helpers `cli_*` live there too); `main.rs` is the CLI; migrations
-  in `persistence/migrations/` (`0001`…`0007`; `0007_drop_unused.sql`
+  in `persistence/migrations/` (`0001`…`0009`; `0007_drop_unused.sql`
   drops the columns nothing read and the stored telemetry blobs — a
   server older than schema 7 refuses the database, so going back means
-  restoring a backup). The CLI is `server rotate-key`,
+  restoring a backup; `0008` is recordings, `0009` their transcripts'
+  files and the `recorder` role's repair). The CLI is `server rotate-key`,
   `server user|role|invite|restriction|key|telemetry|backup|restore`,
   `server db check|db prune`, `server user purge` (`server role --help`
   etc.); the config keys are PERSISTENCE-SPEC §1.
@@ -324,8 +328,9 @@ otherwise).
   bot does (a state machine over a `Driver`, `DriverHost` so the
   server's e2e harness drives it: `tests/sim.rs`); `wire.rs` the JSON
   envelopes (`op`/`t`/`d`, README.md §2); `ws.rs` the WebSocket
-  listener and the hub (one thread per bot, tungstenite, a 25 ms read
-  slice); `voice.rs` the PCM → Opus pacer (one 20 ms frame per slot
+  listener and the hub (one thread per bot, tungstenite, asleep until
+  a frame or an event: a second thread peeks the socket and wakes it,
+  1.6.0, P1-8); `voice.rs` the PCM → Opus pacer (one 20 ms frame per slot
   whatever the bot pushes); `net.rs` the UDP loop and reconnect, woken
   by a datagram to its own socket when a command arrives; `bot.rs` the
   library face (`Bot::connect` → the same session, loop and pacer on
@@ -419,6 +424,7 @@ otherwise).
 | 1.1.8 | Windows asks not to lower other apps while in voice (AEC-SPEC E11, the vendored `wasapi`); the phones open the microphone only in a voice room and unmuted (ANDROID-SPEC D53, IOS-SPEC D51); the APK on the website, named like the desktop zips (D55); the Android release workflow on maintained actions, with *Run workflow* able to rebuild a release (D54) |
 | 1.1.9 | phones keep up with a 60 fps stream (MOB-18: only the shown picture is converted, on several cores, into reused buffers; MediaCodec's pictures paced instead of dropped; a jitter buffer that holds a keyframe interval); stream audio through the call path on phones (MOB-12); the `viewing …` / `sharing …` stream logs; Settings → Debug → *Copy log*, and a clipboard on the phones; Windows audio that recovers from a device that came back (CLI-12, CLI-9); the video ladder reading a collapsed uplink (CLI-13); a quantizer floor after AMD keyframes too large to send (CLI-15); a stream's stereo mixed to mono on the phones without cancelling out-of-phase sound (ANDROID-SPEC D60) |
 | 1.2.0 | what the stores require of a chat app (bit `SAFETY` 17; PERSISTENCE-SPEC §12 S1): block (hidden messages and DMs, no voice, DMs refused both ways; Settings → Profile lists them), report a message or a person (the admin channel at once, the panel's Reports tab, `/reports`), delete my account (everything it posted, at once), the terms linked on the connect card ("by connecting you agree"), `Authors` (a lobby poster's name, and the looks of history authors and DM partners offline), the chat's stickiness by input with an "N new messages" pill (ANDROID-SPEC D66, `tools/chat-scroll-sim`), third-party notices (Settings → Licenses, `web/licenses.html`, `scripts/licenses.py`, refreshed by CI before every build and deploy; AboutSlint in About), long press for a chat row's menu on the phones; General's **Activity** view behind a header toggle, beside clear-chat (joins, leaves, moves, shares and device notices out of the conversation; memory only, this session, 200 lines — `app/activity.rs`); Android's foreground service `microphone` in a room and `specialUse` in the lobby (ANDROID-SPEC D63); files of a deleted account's DM conversations released; `web/terms.html`, `web/delete-account.html` |
+| 1.2.1 and later | CHANGELOG.md, release by release (1.2.1 2026-10-13, 1.5.0 2026-11-12, 1.5.1 2026-11-13, 1.5.2; 1.4.0 shipped inside 1.5.0; 1.6.0 is next) |
 
 Memory-mode servers (persistence off) still use the legacy
 `ImageMessage` relay for pictures and refuse files.
@@ -942,10 +948,10 @@ Memory-mode servers (persistence off) still use the legacy
   exits 0 on errors; check its words (D37). A Linux PowerShell 7 can
   be fetched from the PowerShell GitHub releases to test `run.ps1`.
 - **The public crates move together.** `protocol`, `transport`,
-  `client`, `server`, `frontend`, `desktop`, `android` and `ios` carry
-  one version — the release's — and it is written once: `version`
-  under `[workspace.package]` in the root `Cargo.toml`, which the
-  eight inherit (`version.workspace = true`) and which the release
+  `client`, `server`, `gateway`, `frontend`, `desktop`, `android` and
+  `ios` carry one version — the release's — and it is written once:
+  `version` under `[workspace.package]` in the root `Cargo.toml`, which
+  the nine inherit (`version.workspace = true`) and which the release
   workflows, Android's Gradle script and the iOS scripts read
   (IOS-SPEC.md D25). Bump that line; `cargo test -p protocol --test
   versions` fails if a public crate sets its own. 1.1.6 bumped only
@@ -1202,18 +1208,15 @@ Memory-mode servers (persistence off) still use the legacy
   `fired` (`held` on a chat row): the finger's release comes after
   the hold's action and would run the tap's too. A nested target (a
   picture, a link, a file button in a row) checks the row's `held`.
-- **No symbol characters in what the app draws as text.** The app
-  ships no font: Windows draws with Segoe UI, Android with Roboto, and
-  Slint 1.18 does not fall back to another font for a character they
-  lack — Android shows a square (Skia's missing glyph), as Windows did
-  for the dropdowns' "▾". Roboto has none of ▾ ▼ ● ○ → ↑ ↓ ⚠ ✓
-  (checked with fontTools, 2026-10-15); Segoe UI has the WGL4 set (●
-  ○ arrows ≥) but not ▾ ⚠ ✓. Draw it instead — a Lucide icon
+- **Only characters Inter has in what the app draws as text.** The
+  app draws with Inter 4.1, embedded since 1.5 (`main.slint`), and
+  Slint 1.18 does not fall back to another font for a character Inter
+  lacks: Android shows a square (Skia's missing glyph), as Windows did
+  for the dropdowns' "▾" before 1.5. Inter has ▼ ● ○ → ↑ ↓ ⚠ ✓ and
+  Latin-1 and general punctuation (· × — … “ ”), but not ▾ (checked
+  with fontTools, 2026-12-03). Anything else: draw it — a Lucide icon
   (`IconSet.ChevronDown` for a caret), a `Rectangle` for a dot — or say
-  it in words. Latin-1 and general punctuation (· × — … “ ”) are safe.
-  To see it here: run the page simulator with a `FONTCONFIG_FILE` that
-  lists only `/usr/share/fonts/truetype/roboto` (`fonts-roboto-unhinted`):
-  a missing character then draws as nothing.
+  it in words, after checking the font's cmap.
 - **A window's `icon` is its taskbar icon too, on Windows**: Slint
   gives the one image to both `WM_SETICON` slots (title bar and
   taskbar/Alt-Tab; `i-slint-backend-winit` `set_window_icon`). The

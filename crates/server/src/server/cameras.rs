@@ -126,13 +126,10 @@ impl ChatServer {
             self.deny_camera(client, Some(target), DenyReason::NotInChannel);
             return;
         }
-        if !self.cameras.is_subscribed(client, target)
-            && self.cameras.viewer_count(target) >= self.config.limits.max_viewers_per_stream
-            && !self.has_permission(client, permissions::BYPASS_LIMITS)
-        {
-            self.deny_camera(client, Some(target), DenyReason::ViewerLimitReached);
-            return;
-        }
+        // No viewer cap: a camera's viewers are its channel, already
+        // bounded by the channel's own limit. The screen-share cap (8 on
+        // the official server) kept the ninth person of a room of ten
+        // from seeing anyone's camera (P2-7).
         self.cameras.subscribe(client, target);
         if self.cameras.allow_keyframe_request(self.now, target) {
             self.send_msg(
@@ -158,6 +155,37 @@ impl ChatServer {
                 target,
                 &ServerMessage::CameraKeyframeRequested { viewer_id: client },
             );
+        }
+    }
+
+    /// A session was sent back to the lobby without a move of its own
+    /// (`withdraw`: its channel was deleted, renamed or dropped from
+    /// the config, an admin's move, a channel kick): its camera goes
+    /// off and it stops watching the others'. The channel is gone from
+    /// `channel_of` by now, so everyone else is told (an app ignores a
+    /// camera it never knew of; `send_to` keeps it to sessions that
+    /// know cameras). The camera stayed on (1.5): its owner went on
+    /// capturing and uploading it from the lobby, and the relay went on
+    /// sending it to whoever had watched.
+    pub(super) fn cameras_off(&mut self, client: ClientId) {
+        let others: Vec<ClientId> = self
+            .roster
+            .iter()
+            .copied()
+            .filter(|p| *p != client)
+            .collect();
+        self.stop_camera(client, &others);
+        let watched: Vec<ClientId> = self
+            .cameras
+            .sharers()
+            .keys()
+            .copied()
+            .filter(|s| self.cameras.is_subscribed(client, *s))
+            .collect();
+        for sharer in watched {
+            self.cameras
+                .unsubscribe(&mut self.driver, self.now, client, sharer);
+            self.send_msg(client, &ServerMessage::CameraStopped { client_id: sharer });
         }
     }
 

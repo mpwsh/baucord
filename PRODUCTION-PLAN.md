@@ -38,9 +38,11 @@ What stands between this and "production for strangers":
    serves**, unsigned (UPD-1). Whoever gets the bucket key, the domain
    or a CI action gets code execution on every desktop that clicks
    Update.
-3. **A release does not wait for the tests** — they run on every pull
-   request and push to `main` (`pr-check.yaml`, green on GitHub since
-   1.2.1), but the release jobs do not depend on them (REL-1).
+3. **Releases wait for the tests** since 2026-10-27 (P1-4): they run
+   on every pull request and push to `main` (`pr-check.yaml`, green on
+   GitHub since 1.2.1), and the desktop, Android, iPhone and Docker
+   workflows call it as a `check` job their publishing needs (REL-1
+   has what is left).
 4. **Crashes in the field are invisible** (OPS-2).
 5. **Malicious content from other users** can freeze or exhaust a
    client: image/GIF decode bombs, oversized video, unbounded audio
@@ -257,7 +259,10 @@ What stands between this and "production for strangers":
   (`timeout_global(30 s)` covers the body, `updater.rs` ~185; the zips
   are tens of MB). Connect and idle timeouts instead, retry/resume,
   temp file + rename; the companion binary is replaced after the main
-  one, so a failure leaves a half-update.
+  one, so a failure leaves a half-update. *2026-12-03 (1.6.0):* a
+  15 s connect and a 30 s per-read timeout replace the total; the
+  download is a `.part` renamed when whole (since 2026-10). Left:
+  retry/resume, and the companion's half-update.
 - [ ] **UPD-3 [P1][S] Pre-releases reach every user**: every workflow
   fires on `release: published`, which includes pre-releases, and the
   R2 `version` file moves too (the Docker image no longer moves
@@ -411,7 +416,7 @@ was fixed on 2026-10-16 (§7), with what only a device can confirm in
   it would break the bind mount, and a changed channel list applies
   live). Also: no `HEALTHCHECK`, no
   `read_only`/`cap_drop`/`no-new-privileges`, base images not pinned
-  by digest, amd64 only. (The builder is Debian 12 like the runtime,
+  by digest, amd64 only. (The builder is Debian 13 like the runtime (1.6.0),
   and the image is started once before it is pushed: P2-28.)
 - [ ] **OPS-2 [P1][M] Crash reporting.** Release builds abort on panic
   and write the hook's lines to a local log; native crashes (Skia,
@@ -548,8 +553,7 @@ Store is not decided yet.
   ARCHITECTURE §5) and compiled on Linux only: the Windows and macOS
   backends have not met a compiler in this repository, and no camera
   has been opened. Done = DEVICE-CHECKLIST §5a's camera lines hold on
-  each desktop. A camera picker in Settings (today: the first camera)
-  belongs here too. Upstream the two nokhwa macOS fixes (the
+  each desktop. (The camera picker is in Settings → Camera since 1.5.) Upstream the two nokhwa macOS fixes (the
   vendored `set_all`, the inverted format listing) and drop
   `third_party/nokhwa-bindings-macos`.
 - [ ] **CAM-3 [P1][L] Cameras on the phones.** Per the spec's webcam

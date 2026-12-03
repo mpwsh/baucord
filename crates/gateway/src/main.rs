@@ -145,7 +145,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         invite: args.invite,
         key,
     };
-    let shutdown = net::run(&mut config, &commands, &waker, &hub);
+    let shutdown = net::run_named(&mut config, Some(&args.server), &commands, &waker, &hub);
     Ok(if shutdown {
         ExitCode::SUCCESS
     } else {

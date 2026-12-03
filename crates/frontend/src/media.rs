@@ -555,11 +555,13 @@ pub fn paste_into_chat(app: &mut AppState) {
     }
 
     // 5. A picture and no text beside it (review P2-18).
+    // Resized and PNG-encoded on a worker: a 4K screenshot held the UI
+    // thread for the whole encode (P2-58).
     if let Some((width, height, rgba)) = crate::clipboard::clipboard_pixels() {
-        match images::load_rgba(width, height, rgba, app.image_budget()) {
-            Ok(bytes) => show_preview(app, bytes),
-            Err(e) => app.show_error(&describe(&e)),
-        }
+        let budget = app.image_budget();
+        prepare_off_thread(move || {
+            images::load_rgba(width, height, rgba, budget).map_err(|e| describe(&e))
+        });
     }
 }
 

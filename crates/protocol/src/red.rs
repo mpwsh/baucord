@@ -91,10 +91,8 @@ pub fn encode(primary: &[u8], redundant: &[(u32, &[u8])], out: &mut Vec<u8>) {
             .filter(|(off, d)| !d.is_empty() && d.len() <= 0xFFFF && *off <= 0xFFFF)
             .take(MAX_BLOCKS)
     };
-    #[allow(clippy::cast_possible_truncation)] // ≤ MAX_BLOCKS
     out.push(blocks().count() as u8);
     for (off, d) in blocks() {
-        #[allow(clippy::cast_possible_truncation)] // filtered to u16 range
         {
             out.extend_from_slice(&(*off as u16).to_be_bytes());
             out.extend_from_slice(&(d.len() as u16).to_be_bytes());
@@ -149,7 +147,6 @@ pub fn decode(payload: &[u8]) -> Option<Bundle<'_>> {
         }
         let (data, tail) = body.split_at(len);
         body = tail;
-        #[allow(clippy::cast_possible_truncation)] // count ≤ MAX_BLOCKS
         let block = Block {
             ts_offset,
             seq_distance: (count - i) as u32,

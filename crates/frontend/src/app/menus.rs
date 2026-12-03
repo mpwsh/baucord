@@ -414,7 +414,6 @@ impl AppState {
         if cut {
             let (rest, caret) = composer::cut(&draft, cursor, anchor);
             s.set_draft(rest.into());
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             self.main.invoke_composer_set_cursor(caret as i32);
         }
     }

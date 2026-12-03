@@ -279,6 +279,29 @@ fn open_conversation<'local>(
     Ok(())
 }
 
+/// `BaucordActivity.launchConversation()`: the conversation of the
+/// message notification that started the app, if one did — taken, so
+/// it opens once (P3-37).
+///
+/// # Errors
+/// Any JNI failure, as text.
+#[cfg(feature = "app")]
+pub fn launch_conversation() -> Result<Option<String>, String> {
+    with_activity(|env, activity| {
+        let out = env
+            .call_method(
+                activity,
+                jni::jni_str!("launchConversation"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let out = env.cast_local::<JString>(out)?;
+        optional_string(env, &out)
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// Bind `nativeFilePicked` and `nativeOpenConversation` on the running
 /// Activity's class.
 ///
@@ -460,8 +483,37 @@ pub fn pick_file(mime: &str, max_bytes: u64) -> Result<(), String> {
 /// What `MediaStore` or the write said, or any JNI failure, as text.
 #[cfg(feature = "app")]
 pub fn save_download(name: &str, mime: &str, bytes: &[u8]) -> Result<(String, String), String> {
-    use std::fs::File;
     use std::io::Write as _;
+    save_download_with(name, mime, |file| file.write_all(bytes))
+}
+
+/// [`save_download`] for a file on disk, copied into Downloads a piece
+/// at a time: a recording read whole first was 346 MB of memory per
+/// recorded hour (P1-27).
+///
+/// # Errors
+/// As [`save_download`], and the source's read errors.
+#[cfg(feature = "app")]
+pub fn save_download_path(
+    name: &str,
+    mime: &str,
+    from: &std::path::Path,
+) -> Result<(String, String), String> {
+    let mut source = std::fs::File::open(from).map_err(|e| e.to_string())?;
+    save_download_with(name, mime, |file| {
+        std::io::copy(&mut source, file).map(|_| ())
+    })
+}
+
+/// A new Downloads row, `write` run on its file, then the row published
+/// (or removed, when `write` failed).
+#[cfg(feature = "app")]
+fn save_download_with(
+    name: &str,
+    mime: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(String, String), String> {
+    use std::fs::File;
     use std::os::fd::{FromRawFd as _, RawFd};
 
     let reply = with_activity(|env, activity| {
@@ -491,7 +543,7 @@ pub fn save_download(name: &str, mime: &str, bytes: &[u8]) -> Result<(String, St
     // SAFETY: the descriptor `beginDownload` detached for this call:
     // open, nobody else's, and closed by the `File`.
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let written = file.write_all(bytes);
+    let written = write(&mut file);
     // Closed before the row is published (or removed).
     drop(file);
     if let Err(e) = written {

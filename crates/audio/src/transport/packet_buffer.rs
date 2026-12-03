@@ -112,7 +112,6 @@ enum Refill {
 
 /// Wrapping sequence distance `a - b` as a signed value.
 #[inline]
-#[allow(clippy::cast_possible_wrap)] // the wrap IS the point
 fn seq_dist(a: u32, b: u32) -> i32 {
     a.wrapping_sub(b) as i32
 }
@@ -136,7 +135,6 @@ fn packet_has_lbrr(data: &[u8]) -> bool {
     unsafe { opusic_sys::opus_packet_has_lbrr(data.as_ptr(), len) == 1 }
 }
 
-#[allow(clippy::cast_precision_loss)] // len ≤ MAX_FRAME
 fn is_quiet(frame: &[f32]) -> bool {
     if frame.is_empty() {
         return true;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -142,33 +142,26 @@ pub struct UserSettings {
 #[allow(clippy::struct_excessive_bools)] // independent switches, kept as the file has them
 pub struct UiSettings {
     /// Multiplier on every font size in the UI (1.0 = the design size).
-    #[serde(default = "default_text_scale")]
     pub text_scale: f32,
     /// `[HH:MM]` in front of chat rows.
-    #[serde(default = "default_true")]
     pub show_timestamps: bool,
     /// Tighter chat rows.
     #[serde(default)]
     pub compact_rows: bool,
     /// Outgoing chat images are shrunk to fit this many KB; the wire
     /// cap (`protocol::MAX_CHAT_IMAGE_BYTES`) is the ceiling.
-    #[serde(default = "default_image_max_kb")]
     pub image_max_kb: u32,
     /// The sidebar's width in logical pixels (dragged at its edge).
-    #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u16,
     /// The columns a wide window shows (1.5; the rail's channel list
     /// and Chat — Channel view comes with joining a call). The 1.4
     /// `messages_collapsed` / `messages_height` keys and the 1.5 betas'
     /// `view_channels` / `view_stage` / `view_panel` an old file
     /// carries are ignored.
-    #[serde(default = "default_true")]
     pub view_list: bool,
-    #[serde(default = "default_true")]
     pub view_chat: bool,
     /// The right panel's width beside Channel view (dragged at its
     /// edge).
-    #[serde(default = "default_panel_width")]
     pub panel_width: u16,
     /// Conversations closed with their ✕ (user ids, hex): they stay
     /// out of the DMs list across logins until a new message
@@ -205,10 +198,6 @@ fn default_text_scale() -> f32 {
     1.0
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_image_max_kb() -> u32 {
     u32::try_from(protocol::MAX_CHAT_IMAGE_BYTES / 1024).unwrap_or(u32::MAX)
 }
@@ -224,10 +213,8 @@ fn default_image_max_kb() -> u32 {
 // with it (review 2026-10, P3-43).
 #[serde(default)]
 pub struct SoundSettings {
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Someone joins or leaves our channel.
-    #[serde(default = "default_true")]
     pub join_leave: bool,
     /// A message names us (the nickname as a word, or `@nickname`).
     /// Off by default.
@@ -235,18 +222,14 @@ pub struct SoundSettings {
     pub mention: bool,
     /// A direct message arrives (spec §6). On by default: it is for
     /// us, and only us.
-    #[serde(default = "default_true")]
     pub direct_message: bool,
     /// Someone in our channel starts or stops sharing their screen (the
     /// name is from before the stop had a sound; kept for saved files).
-    #[serde(default = "default_true")]
     pub share_started: bool,
     /// Someone starts watching the stream we share (a softer sound,
     /// to the sharer alone).
-    #[serde(default = "default_true")]
     pub viewer_joined: bool,
     /// We mute, unmute, deafen or undeafen ourselves: one soft note.
-    #[serde(default = "default_true")]
     pub mute_toggle: bool,
 }
 
@@ -307,11 +290,9 @@ impl SoundSettings {
 #[serde(default)]
 pub struct NotificationSettings {
     /// A direct message arrives while the app is in the background.
-    #[serde(default = "default_true")]
     pub messages: bool,
     /// Someone joins a voice channel while nobody else is in one — the
     /// call is starting. Only while the app stays connected.
-    #[serde(default = "default_true")]
     pub first_join: bool,
 }
 
@@ -339,7 +320,6 @@ pub struct StartupSettings {
     #[serde(default)]
     pub start_minimized: bool,
     /// Look for a newer release before showing the connect screen.
-    #[serde(default = "default_true")]
     pub check_updates: bool,
 }
 
@@ -405,8 +385,8 @@ pub struct ServerEntry {
     /// a typed password succeeds path-wise (we save on OK — a wrong
     /// password just re-opens the prompt). Plain text: they gate a room
     /// among people already admitted, not the server.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub channel_passwords: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_passwords: BTreeMap<String, String>,
 }
 
 impl ServerEntry {
@@ -419,7 +399,7 @@ impl ServerEntry {
             address: OFFICIAL_ADDRESS.to_string(),
             invite_code: None,
             fingerprint: None,
-            channel_passwords: HashMap::new(),
+            channel_passwords: BTreeMap::new(),
         }
     }
 
@@ -594,7 +574,6 @@ pub struct ShareSettings {
     /// Show the mouse pointer in the share (Windows draws it into the
     /// picture itself, `video/src/dxgi.rs`). A switch on the Stream
     /// tab since 1.4.0; on, unless this file says `false`.
-    #[serde(default = "default_true")]
     pub pointer: bool,
     /// Which encoder a share opens (`video::EncoderPreference::key()`:
     /// "auto", "gpu", "cpu"). A key this version does not know is
@@ -604,7 +583,6 @@ pub struct ShareSettings {
     /// encode ahead of a game's work while sharing
     /// (`video::gpu_priority`). On by default: the stream of a sharer
     /// whose game keeps the GPU full was the thing that broke.
-    #[serde(default = "default_true")]
     pub gpu_priority: bool,
 }
 
@@ -657,7 +635,7 @@ pub struct Settings {
     #[serde(default = "default_keybinds")]
     pub keybinds: Vec<KeybindEntry>,
     #[serde(default)]
-    pub peer_settings: HashMap<String, PeerAudioSettings>,
+    pub peer_settings: BTreeMap<String, PeerAudioSettings>,
     /// UI language as a BCP-47 code (e.g. "es-AR"). `None` = follow the
     /// OS locale. Which locales exist is the frontends' business.
     #[serde(default)]
@@ -709,7 +687,6 @@ impl Default for PrivacySettings {
 #[serde(default)]
 pub struct LoggingSettings {
     /// One of `error`, `warn`, `info`, `debug`, `trace`.
-    #[serde(default = "default_log_level")]
     pub level: String,
 }
 
@@ -764,7 +741,7 @@ impl Default for Settings {
             audio: AudioSettings::default(),
             window: WindowSettings::default(),
             keybinds: default_keybinds(),
-            peer_settings: HashMap::new(),
+            peer_settings: BTreeMap::new(),
             language: None,
             share: ShareSettings::default(),
             camera: CameraSettings::default(),
@@ -1236,6 +1213,36 @@ pub fn remove_old_avatar_cache() {
     }
 }
 
+/// Pictures in the avatar cache unread for this long are removed at
+/// startup; one needed again is fetched again.
+const AVATAR_CACHE_KEEP: std::time::Duration = std::time::Duration::from_hours(60 * 24);
+
+/// Remove avatar-cache files nothing has written for
+/// [`AVATAR_CACHE_KEEP`]: the folder only ever grew, a picture per
+/// person and per change of picture, for as long as the app was used
+/// (P3-32).
+pub fn prune_avatar_cache() {
+    let Ok(entries) = std::fs::read_dir(avatar_cache_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0u32;
+    for entry in entries.filter_map(Result::ok) {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age >= AVATAR_CACHE_KEEP);
+        if old && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log::info!("avatar cache: removed {removed} pictures nobody showed for 60 days");
+    }
+}
+
 /// Whether settings live next to the executable (a portable install),
 /// for the telemetry client info. Never true under a relocated
 /// config directory.
@@ -1280,10 +1287,22 @@ pub fn export_client_key(to: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("could not write {}: {e}", to.display()))
 }
 
+/// Move the current key, if any, to `identity.key.bak`, where Settings
+/// → Identity → Undo finds it. A rename keeps its permissions; an
+/// older `.bak` is replaced.
+fn keep_previous_key(key: &Path) -> Result<(), String> {
+    if !key.exists() {
+        return Ok(());
+    }
+    let bak = with_suffix(key, ".bak");
+    fs::rename(key, &bak)
+        .map_err(|e| format!("could not keep {} as {}: {e}", key.display(), bak.display()))
+}
+
 /// Replace the identity key with the file at `from` (Settings →
 /// Identity → Import). The file must be a PKCS#8 Ed25519 key; the
-/// current key, if any, is overwritten — this device becomes whoever
-/// the imported key is. Returns the new key.
+/// current key, if any, is kept as `identity.key.bak` — this device
+/// becomes whoever the imported key is. Returns the new key.
 ///
 /// # Errors
 /// Unreadable or malformed file, or the write failed.
@@ -1297,8 +1316,44 @@ pub fn import_client_key(
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
-    std::fs::write(&to, &der).map_err(|e| format!("could not write {}: {e}", to.display()))?;
+    keep_previous_key(&to)?;
+    if let Err(e) = std::fs::write(&to, &der) {
+        // The old key goes back where it was: nothing changed.
+        let _ = fs::rename(with_suffix(&to, ".bak"), &to);
+        return Err(format!("could not write {}: {e}", to.display()));
+    }
     transport::ClientKey::load_or_create(&to)
+        .map(std::sync::Arc::new)
+        .map_err(|e| e.to_string())
+}
+
+/// Put back the key the last Import or Regenerate replaced (Settings →
+/// Identity → Undo). The key it replaces becomes the `.bak` in turn, so
+/// a second Undo goes forward again.
+///
+/// # Errors
+/// There is no previous key, or a rename failed.
+pub fn restore_previous_client_key() -> Result<std::sync::Arc<transport::ClientKey>, String> {
+    restore_previous_key(&client_key_path())
+}
+
+fn restore_previous_key(key: &Path) -> Result<std::sync::Arc<transport::ClientKey>, String> {
+    let bak = with_suffix(key, ".bak");
+    if !bak.exists() {
+        return Err(format!("no previous identity at {}", bak.display()));
+    }
+    let swap = with_suffix(key, ".swap");
+    if key.exists() {
+        fs::rename(key, &swap).map_err(|e| format!("could not move {}: {e}", key.display()))?;
+    }
+    if let Err(e) = fs::rename(&bak, key) {
+        let _ = fs::rename(&swap, key);
+        return Err(format!("could not restore {}: {e}", bak.display()));
+    }
+    if swap.exists() {
+        let _ = fs::rename(&swap, &bak);
+    }
+    transport::ClientKey::load_or_create(key)
         .map(std::sync::Arc::new)
         .map_err(|e| e.to_string())
 }
@@ -1332,19 +1387,19 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Throw the identity key away and make a fresh one (Settings →
-/// Identity → Regenerate). The next connection is an unknown device
-/// that needs an invite: a new user, on purpose.
+/// Make a fresh identity key (Settings → Identity → Regenerate), the
+/// old one kept as `identity.key.bak` for Undo. The next connection is
+/// an unknown device that needs an invite: a new user, on purpose.
 ///
 /// # Errors
-/// The old file could not be removed or the new one written.
+/// The old file could not be moved aside or the new one written.
 pub fn regenerate_client_key() -> Result<std::sync::Arc<transport::ClientKey>, String> {
-    let path = client_key_path();
-    if path.exists() {
-        std::fs::remove_file(&path)
-            .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
-    }
-    transport::ClientKey::load_or_create(&path)
+    regenerate_key_at(&client_key_path())
+}
+
+fn regenerate_key_at(path: &Path) -> Result<std::sync::Arc<transport::ClientKey>, String> {
+    keep_previous_key(path)?;
+    transport::ClientKey::load_or_create(path)
         .map(std::sync::Arc::new)
         .map_err(|e| e.to_string())
 }
@@ -1371,6 +1426,20 @@ fn migrate_neighbours(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regenerate keeps the old key, Undo brings it back, and a second
+    /// Undo goes forward again.
+    #[test]
+    fn a_regenerated_identity_can_be_undone_and_redone() {
+        let key = scratch("identity-undo").join("identity.key");
+        let old = regenerate_key_at(&key).expect("a first key").user_id();
+        let new = regenerate_key_at(&key).expect("a second key").user_id();
+        assert_ne!(old, new, "regenerate kept the same key");
+        let back = restore_previous_key(&key).expect("undo").user_id();
+        assert_eq!(back, old, "undo did not bring the old key back");
+        let again = restore_previous_key(&key).expect("redo").user_id();
+        assert_eq!(again, new, "a second undo did not go forward again");
+    }
 
     /// A scratch directory for the load and save tests.
     fn scratch(tag: &str) -> PathBuf {

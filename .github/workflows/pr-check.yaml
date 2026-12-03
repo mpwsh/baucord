@@ -20,42 +20,11 @@ name: PR check
 # commit whose check never finished released untested (review
 # 2026-10-27, P1-4). Called, it checks out the caller's commit, or the
 # tag the caller was given (`ref`).
-#
-# Pull requests and pushes run it only when they touch something the
-# checks compile or read (the lists below; keep the two the same).
-# Docs, specs and the other workflows skip it. A release
-# (`workflow_call`) and a manual run are always checked in full.
 on:
   pull_request:
-    paths:
-      - "crates/**"
-      - "android/**"
-      - "ios/**"
-      - "tools/chat-scroll-sim/**"
-      - "third_party/**"
-      - "assets/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".rustfmt.toml"
-      - "clippy.toml"
-      - ".github/workflows/pr-check.yaml"
   push:
     branches:
       - "main"
-    paths:
-      - "crates/**"
-      - "android/**"
-      - "ios/**"
-      - "tools/chat-scroll-sim/**"
-      - "third_party/**"
-      - "assets/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".rustfmt.toml"
-      - "clippy.toml"
-      - ".github/workflows/pr-check.yaml"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -101,6 +70,12 @@ jobs:
   # ── Everything else ────────────────────────────────────────────────
   check:
     runs-on: ubuntu-24.04
+    env:
+      # ort's build script unpacks ONNX Runtime here, outside `target/`,
+      # and never runs again when it is gone: the cache keeps it with
+      # the build, or a run after a failed one cannot link the server
+      # (review 1.6.0, BLD-3).
+      ORT_CACHE_DIR: /opt/ort
     container: debian:13
     defaults:
       run:
@@ -143,7 +118,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: pr-check
+          # -2: drops the caches saved without ONNX Runtime's folder.
+          key: pr-check-2
+          cache-directories: /opt/ort
           # Slint and Skia dominate the build: keep the cache even when
           # a later step fails, so the next push does not pay again.
           cache-on-failure: true
@@ -170,8 +147,18 @@ jobs:
         # failing crate does not hide the others' results.
         run: >
           cargo test --locked --no-fail-fast
-          -p protocol -p transport -p server -p client
+          -p protocol -p transport -p server -p client -p gateway
           -p app-core -p audio -p video -p i18n -p keywatch
+      - name: Tests of the app's state (no window)
+        run: cargo test --locked -p frontend --lib
+      - name: Tests of the vendored Linux camera binding
+        # Outside the workspace (`exclude`), so its tests ran nowhere
+        # (P3-23); its own resolution, as BAUCORD-PATCH.md says.
+        run: cargo test --manifest-path third_party/nokhwa-bindings-linux/Cargo.toml --lib
+      - name: Tests of the zips' server (no transcripts)
+        # The release zips build the server without `transcribe`; the
+        # step above tests the Docker image's build only.
+        run: cargo test --locked --no-fail-fast -p server --no-default-features
 
   # ── The chat pane's scrolling ──────────────────────────────────────
   # The real `ChatPane` driven frame by frame (ANDROID-SPEC D66): the

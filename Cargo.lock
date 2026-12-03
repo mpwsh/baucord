@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "android"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "android_logger",
  "app-core",
@@ -1031,7 +1031,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "client"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "audio",
  "crossbeam-channel",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "client",
  "env_logger 0.11.11",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "app-core",
  "arboard",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "audioadapter-buffers",
  "clap",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "ios"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "app-core",
  "block2 0.6.2",
@@ -5595,7 +5595,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "protocol"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -5702,7 +5702,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ramble-core"
 version = "0.3.0"
-source = "git+https://github.com/mpwsh/ramble?branch=core%2Fno-capture-feat#679ada02b26a2135a9ccdacd9ec69ec0ffd9dd78"
+source = "git+https://github.com/mpwsh/ramble?rev=679ada02b26a2135a9ccdacd9ec69ec0ffd9dd78#679ada02b26a2135a9ccdacd9ec69ec0ffd9dd78"
 dependencies = [
  "dirs",
  "log",
@@ -6400,7 +6400,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "chrono",
  "clap",
@@ -6408,6 +6408,7 @@ dependencies = [
  "ctrlc",
  "env_logger 0.11.11",
  "imagesize",
+ "libc",
  "log",
  "opus",
  "protocol",
@@ -7451,7 +7452,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",

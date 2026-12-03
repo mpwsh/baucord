@@ -1367,6 +1367,58 @@ Nothing run on a device or against a real server.
   app gets the recording alone. 5 minutes later the log says the model
   was unloaded. A recording stopped by `docker compose restart` has
   no transcript [1.6.0].
+- [ ] **new** Record a channel, and while it runs make another channel
+  (or let a temporary one expire): the REC label and its stop button
+  stay on every screen, and someone who joins the recorded channel
+  after that gets the toast and the chime. A 1.5.2 app against the
+  1.6.0 server: the same [1.6.0].
+- [ ] **new** In a recording, mute for ten seconds, unmute and say a
+  sentence without pausing; do the same with push-to-talk. Stop, and
+  play the WAV: every sentence is there, where it was said; with
+  `recording.transcribe`, the transcript has them too. `log:` the
+  recorder's closing line counts nothing as too late [1.6.0].
+- [ ] **new** Start a recording, have everyone mute (or stay off
+  the push-to-talk key) for half an hour, then one person unmutes,
+  says a word, and you stop. The server's memory (`docker stats`)
+  stays flat through the word and the stop; the WAV is as long as the
+  recording. An open, quiet microphone does not show this: it still
+  sends a few packets a second [1.6.0].
+- [ ] **new** A server first installed with 1.5.x, updated to 1.6.0:
+  `server role list` shows `recorder`, and guests have no mic glyph
+  by their names. A server upgraded from before 1.5 keeps its roles as
+  they are [1.6.0].
+- [ ] **new** macOS, in a voice room: change the microphone's format in
+  Audio MIDI Setup (44.1 kHz to 48 kHz). The meter goes flat for about
+  two seconds and comes back; `log:` `Input restarted`. The same for
+  a picked output device [1.6.0].
+- [ ] **new** Phone, Messages: tap a conversation's row on its time
+  (top right). The conversation opens; it does not disappear from the
+  inbox. A deleted message in a conversation reads "Message deleted"
+  whole, on both sides [1.6.0].
+- [ ] **new** Phone held upright (360 dp wide), a picture sent by
+  someone with a long name (20 letters or more): open it. Close and
+  Save are on screen; the name ends in "…" [1.6.0].
+- [ ] **new** Admin → Channels: delete a channel. Its row goes at once
+  and the rows under it still edit and delete their own channel. With
+  a delete's question open, have someone else make a channel: the
+  question closes. With a channel's Edit dialog open, have someone
+  else delete a channel above it in the list, then Save: the channel
+  you opened is the one that changes [1.6.0].
+- [ ] **new** Settings → Camera with Preview on, then hide the window
+  to the tray (or minimize it): the camera's light goes off within two
+  seconds. With the camera on in a call it stays on [1.6.0].
+- [ ] **new** With a camera on in a channel made from the app, delete
+  that channel (or rename it): the camera's light goes off and the
+  camera button reads off [1.6.0].
+- [ ] **new** Your camera on in Channel view, beside someone else's:
+  your own tile moves as smoothly as theirs (it showed every second
+  picture: 15 a second from a 30 fps camera). Wave a hand to compare.
+  Settings → Camera's preview is as smooth. Mirror on and off still
+  flips your tile. Hide the window to the tray or minimize it for a
+  minute with the camera on, then bring it back: your tile is live at
+  once, and the others saw you the whole time. The same after opening
+  and closing Settings, and after switching to the channel list and
+  back [1.6.0].
 - [ ] **new** Channel view, someone sharing with their camera on: their
   tile shows the camera and **Live**. Click Live: their stream opens
   with their camera in a box at the top right; their tile turns to
@@ -1432,6 +1484,103 @@ Nothing run on a device or against a real server.
   weak network): after a few seconds `camera: viewers' loss …, now
   480p` (from 720p; from 1080p it passes 720p first), never lower, and
   back up some fifteen seconds after it clears.
+
+
+### 5b. The rest of the 2026-11 review **[1.6.0]**
+
+Written in the sandbox (Linux, x86_64): the Rust for Linux was built
+and its tests ran; Windows, macOS, Android and iPhone code was not
+compiled, and nothing here was run on a device.
+
+- [ ] **new** Windows, then Wayland: in a voice room with two cameras
+  on in Channel view, minimize the main window for a minute. `log:` the
+  camera subscriptions end within two seconds and no `stream summary`
+  lines come while it is down; restore: the tiles are live at once and
+  the chat is where it was. Task Manager's CPU for baucord drops while
+  minimized [1.6.0, P1-1].
+- [ ] **new** Camera on in a channel where nobody has Channel view
+  open (everyone on the channel list or in a game): after three seconds
+  `log:` `camera: nobody has watched for 3s; resting the encoder`, and
+  the upload falls to near nothing. Someone opens Channel view: your
+  tile shows for them within a second, sharp at once (a keyframe)
+  [1.6.0, P1-4].
+- [ ] **new** Watch six cameras in Channel view on a mid-range laptop:
+  the tiles are smooth and `screen-watch`'s CPU (Process Explorer,
+  `top -H`) is well under one core; each camera decodes to 640×360
+  for its tile. Open one person's stream with their camera box: the
+  box is as sharp as before [1.6.0, P1-6].
+- [ ] **new** Phone watching a streamer whose camera is on: put the app
+  in the background for two minutes. The phone's data counter barely
+  moves; back in front, the stream and the camera box come back within
+  a second [1.6.0, P1-7].
+- [ ] **new** Linux, a v4l2loopback camera turned on in a call, then its
+  source stopped (close OBS): within five seconds the camera button
+  reads off with a "stopped working" notice, and turning it on again
+  works without a restart [1.6.0, P1-22].
+- [ ] **new** Linux X11, a key bound to push-to-talk: open a game or a
+  program that grabs the keyboard (a VM window, `xdotool key --window`
+  into a full-screen game); push-to-talk still works [1.6.0, P1-25].
+- [ ] **new** Phone: open the emoji palette and a dropdown, and pan
+  inside each (scroll the emoji grid): it stays open; a tap outside
+  closes it [1.6.0, P1-26].
+- [ ] **new** Android and iPhone: save an hour-long recording from
+  Server's DM. Memory (Android Studio's profiler, Xcode's gauge) stays
+  flat while it saves; the file plays whole [1.6.0, P1-27].
+- [ ] **new** Download a long recording and press its ring's cancel
+  halfway: the ring stops, Save works again at once, and the server's
+  log shows the fetch ended [1.6.0, P1-23].
+- [ ] **new** A desktop updated from 1.5.2 with its dedicated server
+  running: Update finishes and relaunches (`log:` `dedicated-server…
+  not updated`); after stopping it, the next update replaces it, and
+  the server's first 1.6.0 start writes
+  `baucord.db.schema-8` beside the database before migrating [1.6.0,
+  P1-21].
+- [ ] **new** In a recording, mute for ten seconds and unmute on a 1.6.0
+  app against a 1.5.2 server: what you say after unmuting is in the
+  WAV (the app's own clock moves on across the mute now; the 1.6.0
+  server needs no help from it) [1.6.0, P0-2].
+- [ ] **new** Every platform, in a voice room alone and quiet for a
+  minute: the output worker sleeps (`log:` nothing new; Windows' Process
+  Explorer shows the audio thread's context switches falling from ~100
+  a second to near zero; macOS `powermetrics` wakeups likewise). Then
+  a join chime, someone speaking, and a stream's sound each play at
+  once, with nothing cut from their start. Check Windows (WASAPI, the
+  call path and the plain one), macOS (VPIO on and off), Linux,
+  Android (AAudio) and iPhone [1.6.0, P2-44].
+- [ ] **new** Same, speaking: the microphone is heard as clearly as in
+  1.5.2, with no added delay; the capture thread wakes about 50 times a
+  second, not 100 [1.6.0, P2-45].
+- [ ] **new** Linux in a voice room: plug in a USB headset. It shows in
+  Settings → Audio when you open it (the 2 s device poll no longer runs
+  where nothing can change); a headset picked there works at once
+  [1.6.0, P2-46].
+- [ ] **new** iPhone in a call for ten minutes with the screen locked:
+  no crackle or dropouts; Instruments shows the audio worker at a raised
+  priority [1.6.0, P2-26].
+- [ ] **new** Windows, a camera with several pixel formats (a C920:
+  YUY2, MJPG, NV12): Settings → Camera's Quality list offers every size
+  it has, each once; `log:` the opened format with its real rate
+  (`30 fps`, `29.97` as `30`), not the rate's denominator [1.6.0,
+  P2-21, P3-21].
+- [ ] **new** Windows, connected to a server that goes down: the log has
+  one line about it, not one per packet, and the app reconnects when
+  the server is back [1.6.0, P2-55].
+- [ ] **new** macOS and Linux X11: watch a stream, then cover its window
+  fully with another window for a minute: `log:` its decode stops;
+  uncover: the picture is live at once [1.6.0, P3-35].
+- [ ] **new** Android: close the app (swipe it away), have someone send
+  you a DM, tap the notification: the app opens on that conversation
+  [1.6.0, P3-37].
+- [ ] **new** A touch laptop or a phone watching a stream with a camera
+  box: the box's close and resize handles appear only while it is
+  touched or hovered; a tap where they hide does nothing. A new stream
+  window answers F, M, C, +, − and 0 at once, without a click first
+  [1.6.0, P3-40, P3-41].
+- [ ] **new** Phones: every button is 44 pt (iPhone) / 44 dp (Android)
+  tall and easy to hit; nothing in Settings, the connect card or the
+  admin panel overflows at 360 dp in Spanish [1.6.0].
+- [ ] **new** macOS in Spanish and Portuguese: the first camera use
+  asks for access in that language [1.6.0].
 
 ---
 

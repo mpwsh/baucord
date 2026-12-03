@@ -430,6 +430,26 @@ impl AppState {
         {
             self.channel_dialog_cancel();
         }
+        // An edit left open names its channel by an id, a place in the
+        // list that just changed: it follows the channel by the name it
+        // was opened with, as the password prompt does, and closes when
+        // that channel is gone. Left alone, its Save went to whichever
+        // channel had taken the place.
+        let open_edit = self
+            .session
+            .chat
+            .channel_dialog
+            .as_ref()
+            .filter(|d| d.editing.is_some())
+            .map(|d| d.name.clone());
+        if let Some(name) = open_edit {
+            let now = channels.iter().find(|c| c.name == name).map(|c| c.id);
+            if now.is_none() {
+                self.channel_dialog_cancel();
+            } else if let Some(dialog) = self.session.chat.channel_dialog.as_mut() {
+                dialog.editing = now;
+            }
+        }
         self.update_user_list();
     }
 
@@ -486,7 +506,6 @@ impl AppState {
         s.set_perm_create_invites(has(p::CREATE_INVITES));
         s.set_perm_manage_invites(has(p::MANAGE_INVITES));
         s.set_perm_panel(has(p::PANEL));
-        s.set_perm_dm(has(p::DM));
         s.set_server_persistent(self.session.server_persistent);
         self.sync_camera_button();
         crate::settingsui::refresh_role_line(self);
@@ -515,7 +534,6 @@ impl AppState {
 
     /// The sidebar's edge was let go: keep the width.
     pub(super) fn sidebar_resized(&mut self, width: f32) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let width = width.clamp(220.0, 480.0).round() as u16;
         if width != self.settings.ui.sidebar_width {
             self.settings.ui.sidebar_width = width;

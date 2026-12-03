@@ -149,7 +149,7 @@
 
     <main class="wrap">
       <h1>Privacy policy</h1>
-      <p class="updated">Last updated 16 October 2026</p>
+      <p class="updated">Last updated 3 December 2026</p>
 
       <p>
         baucord is a free, open-source app for voice chat, text chat and
@@ -179,7 +179,10 @@
           <li>
             Messages are stored on the server so that people can read
             them later, and are deleted automatically after 90 days.
-            Voice and screen shares are never recorded.
+            Voice is recorded only when someone with that permission
+            starts a recording in your room, and everyone in the room
+            sees a REC label and hears a chime. Screen shares and
+            cameras are never recorded.
           </li>
           <li>
             Connections are encrypted, but not end to end: the server, and
@@ -248,10 +251,28 @@
         deleted, at once.
       </p>
 
-      <h3>Voice, screen sharing and shared audio</h3>
+      <h3>Voice, cameras, screen sharing and shared audio</h3>
       <p>
-        These are passed on live to the other people in the room and are
-        <strong>never recorded or stored</strong>.
+        These are passed on live to the other people in the room.
+        Cameras, screen shares and shared audio are
+        <strong>never recorded or stored</strong>. Voice is stored only
+        in a recording.
+      </p>
+
+      <h3>Recordings of a voice room</h3>
+      <p>
+        A person the server's operator has given the recording
+        permission can record a voice room. While a recording runs,
+        everyone in the room sees a REC label on it and hears a chime
+        when it starts, when it stops and when they join it; an app too
+        old to show the label cannot be in a room that is being
+        recorded. The server stores the recording as one audio file of
+        the voices in the room. Only the people who were in the room
+        while it ran can download it, and it is deleted after 30 days.
+        If the operator has turned transcripts on, the server also
+        writes down what was said and by whom: the transcript is made
+        on that server, sent nowhere else, available to the same
+        people, and deleted with the recording.
       </p>
 
       <h3>Call-quality data</h3>
@@ -421,7 +442,11 @@
               <td>Until handled by a moderator, then 90 days</td>
             </tr>
             <tr>
-              <td>Voice, screen shares, shared audio</td>
+              <td>Recordings of a voice room, and their transcripts</td>
+              <td>30 days</td>
+            </tr>
+            <tr>
+              <td>Voice outside a recording, cameras, screen shares, shared audio</td>
               <td>Never stored</td>
             </tr>
           </tbody>

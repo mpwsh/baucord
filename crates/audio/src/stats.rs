@@ -309,7 +309,6 @@ impl AudioStats {
         if elapsed < 0.5 {
             return 0.0;
         }
-        #[allow(clippy::cast_precision_loss)]
         let bytes = self.bytes_sent.load(Ordering::Relaxed) as f32
             + self.packets_sent.load(Ordering::Relaxed) as f32 * OVERHEAD_BYTES;
         bytes * 8.0 / elapsed / 1000.0

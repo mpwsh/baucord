@@ -428,6 +428,18 @@ fn feed(
         return;
     };
     let pos = rec.pos(p.at);
+    // Nobody was heard for a while: the silence goes to the file a
+    // second at a time before the packet is placed, never through
+    // memory whole (`Mixer::silence_before`).
+    if let Some(upto) = rec.mixer.silence_before(pos) {
+        loop {
+            out.clear();
+            if !rec.mixer.drain_step(upto, out) {
+                break;
+            }
+            rec.write(out, p.rec_id, events);
+        }
+    }
     rec.mixer.push(p.sender, pos, &p.bytes);
     if rec.transcribed {
         scribe.audio(p.rec_id, rec.mixer.take_tapped());
@@ -449,6 +461,16 @@ fn close(
     transcript: Option<TranscriptOrder>,
 ) {
     let end_pos = rec.pos(end).max(rec.mixer.written());
+    // The tail a second at a time: a room that fell silent before the
+    // recording ended is not built in memory either.
+    rec.mixer.release_all();
+    loop {
+        out.clear();
+        if !rec.mixer.drain_step(end_pos, out) {
+            break;
+        }
+        rec.write(out, rec_id, events);
+    }
     out.clear();
     rec.mixer.finish(end_pos, out);
     rec.write(out, rec_id, events);

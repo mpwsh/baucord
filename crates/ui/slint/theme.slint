@@ -100,5 +100,11 @@ export global Theme {
     // What a chat message reads in (1.5: a step over the UI's body).
     out property <length> font-message: Math.round(14 * scale) * 1px;
     out property <length> font-lg:    Math.round(16 * scale) * 1px;
+    /// A page's own heading (Messages): between `font-lg` and the title.
+    out property <length> font-heading: Math.round(18 * scale) * 1px;
+    /// Inside the fixed 16 px badges (the unread count, REC): not scaled
+    /// with the text size, which would burst the badge (P3-42).
+    out property <length> font-badge: 9px;
+    out property <length> font-tag: 10px;
     out property <length> font-title: Math.round(30 * scale) * 1px;
 }

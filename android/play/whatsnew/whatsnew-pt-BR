@@ -1,6 +1,6 @@
-1.4.0
-• Um celular no lobby com a tela apagada mantém a sessão.
-• A transmissão que você assiste pausa em segundo plano e volta quando você retorna.
-• As fotos que você envia perdem os dados de câmera e localização e chegam na posição certa.
-• Ajustes cabe em telas pequenas; Voltar cancela uma edição; Limpar chat pergunta antes.
-• Uma menção toca seu próprio aviso; uma sequência de mensagens diretas faz um só som.
+1.6.0
+• Uma gravação pode vir com transcrição: quem disse o quê e quando, em texto, JSON e legendas.
+• O aviso REC continua na tela quando os canais mudam durante uma gravação.
+• O que você fala logo depois de ativar o microfone fica na gravação.
+• Uma mensagem excluída em uma conversa aparece inteira.
+• Tocar na hora de uma conversa na caixa de entrada não a fecha mais.

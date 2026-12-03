@@ -67,7 +67,7 @@ impl AppState {
 
     /// A command's output, into the conversation it was typed in.
     pub(super) fn push_command_output(&mut self, text: &str) {
-        let conv = self.command_conv;
+        let conv = self.session.command_conv;
         self.with_conversation(conv, |app| app.push_system_here(text));
     }
 
@@ -258,7 +258,6 @@ impl AppState {
         blob_id: client::protocol::BlobId,
     ) {
         let placeholder = upload.placeholder;
-        #[allow(clippy::cast_possible_truncation)] // built from a u32
         let client_ref = (u64::MAX - placeholder) as u32;
         // Uploaded: the card knows its blob now (Save works once acked)
         // and the ring goes; the muted look stays until the ack.
@@ -510,10 +509,15 @@ impl AppState {
                     .map(|(b, _)| *b);
                 if let Some(blob) = blob {
                     self.session.transfers.pending_downloads.remove(&blob);
-                    self.network
-                        .tx
-                        .send(NetworkControl::CancelFetch { blob_id: blob })
-                        .ok();
+                    // A recording comes down streamed, to a file: its
+                    // own cancel, which also frees Save (P1-23). Clearing
+                    // the ring alone let it run to the end.
+                    let control = if self.session.live.downloads.remove(&blob).is_some() {
+                        NetworkControl::CancelDownload { blob_id: blob }
+                    } else {
+                        NetworkControl::CancelFetch { blob_id: blob }
+                    };
+                    self.network.tx.send(control).ok();
                 }
                 self.set_transfer(conv, msg_id, None);
             }
@@ -742,12 +746,8 @@ impl AppState {
     /// when it refuses (the message left its ring) it says nothing.
     /// After three seconds without the echo, say so here.
     pub(super) fn arm_apply_timeout(msg_id: u64, delete: bool) {
-        let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-        let Some(weak) = weak else {
-            return;
-        };
         slint::Timer::single_shot(Duration::from_secs(3), move || {
-            with_app(&weak, |app| {
+            with_current(|app| {
                 let still = if delete {
                     app.session
                         .chat
@@ -960,13 +960,10 @@ impl AppState {
     }
 
     fn arm_gif_ticker(&mut self, after: Duration) {
-        let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-        if let Some(weak) = weak {
-            self.gif_ticker
-                .start(slint::TimerMode::SingleShot, after, move || {
-                    with_app(&weak, AppState::gif_tick);
-                });
-        }
+        self.gif_ticker
+            .start(slint::TimerMode::SingleShot, after, move || {
+                with_current(AppState::gif_tick);
+            });
     }
 
     /// One animation tick: advance every playing chat GIF and the
@@ -1005,7 +1002,6 @@ impl AppState {
             return;
         }
         let now = Instant::now();
-        #[allow(clippy::cast_precision_loss)]
         let dt_ms = self
             .gif_last_tick
             .map_or(16.0, |last| now.duration_since(last).as_secs_f64() * 1000.0);
@@ -1053,7 +1049,6 @@ impl AppState {
             .filter_map(GifPlayer::due_in_ms)
             .reduce(f64::min);
         match next {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Some(ms) => self.arm_gif_ticker(Duration::from_millis(ms.clamp(16.0, 1000.0) as u64)),
             None => self.gif_ticker.stop(),
         }

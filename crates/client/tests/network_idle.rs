@@ -153,7 +153,6 @@ fn a_quiet_connection_sleeps_and_still_hears_a_datagram_at_once() {
     thread::sleep(window);
     let passes = network::loop_passes() - passes_before;
     let watcher = network::watcher_wakes() - watcher_before;
-    #[allow(clippy::cast_precision_loss)]
     let per_second = (passes + watcher) as f64 / window.as_secs_f64();
     eprintln!(
         "network loop: {passes} wakes and {watcher} watcher wakes in {window:?} ({per_second:.1}/s)"

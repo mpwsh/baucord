@@ -312,7 +312,6 @@ impl SimNet {
             return;
         }
         let mut depart = self.now;
-        #[allow(clippy::cast_precision_loss)] // sim rates and sizes are far below 2^52
         if let Some(bw) = link.spec.bandwidth_bytes_per_sec {
             let start = link.next_free.max(self.now);
             let queued_bytes = start.saturating_duration_since(self.now).as_secs_f64() * bw as f64;

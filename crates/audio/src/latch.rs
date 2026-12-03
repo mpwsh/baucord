@@ -13,6 +13,12 @@
 //! a [`Thread::unpark`] — a futex wake or a semaphore signal, no lock on
 //! any platform we build for. Any number of [`Ring`]s (the callback,
 //! and the owner's stop), one [`Wait`] on one thread.
+//!
+//! A waiter with nothing to do may rest ([`Wait::set_resting`]): a
+//! [`Ring::gated`] ring — the device callback's — then rings nothing,
+//! and the waiter is woken by the others, which ring only while it
+//! rests ([`Ring::ring_if_resting`]). The playback worker mixed silence
+//! a hundred times a second for a room where nobody spoke (P2-44).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +36,9 @@ struct Shared {
     /// waiter's read of `rung` — and a ringer's store to `rung` and its
     /// read of this — are all `SeqCst`: one side always sees the other.
     registered: AtomicBool,
+    /// The waiter has nothing to do until something new arrives: gated
+    /// rings are silent.
+    resting: AtomicBool,
 }
 
 impl Shared {
@@ -49,28 +58,67 @@ pub(crate) fn latch() -> (Ring, Wait) {
         rings: AtomicUsize::new(1),
         waiter: OnceLock::new(),
         registered: AtomicBool::new(false),
+        resting: AtomicBool::new(false),
     });
-    (Ring(shared.clone()), Wait(shared))
+    (
+        Ring {
+            shared: shared.clone(),
+            gated: false,
+        },
+        Wait(shared),
+    )
 }
 
 /// The ringing side. Clone it for everyone who may wake the worker.
-pub(crate) struct Ring(Arc<Shared>);
+pub(crate) struct Ring {
+    shared: Arc<Shared>,
+    /// Silent while the waiter rests (the device callback's).
+    gated: bool,
+}
 
 impl Ring {
     /// Wake the waiter, now or at its next wait. Safe on a real-time
     /// thread: no lock, no allocation. Rings before the waiter looked
-    /// collapse into one.
+    /// collapse into one. A gated ring does nothing while it rests.
     pub(crate) fn ring(&self) {
-        if !self.0.rung.swap(true, Ordering::SeqCst) {
-            self.0.wake();
+        if self.gated && self.shared.resting.load(Ordering::Relaxed) {
+            return;
         }
+        if !self.shared.rung.swap(true, Ordering::SeqCst) {
+            self.shared.wake();
+        }
+    }
+
+    /// Ring only if the waiter rests: for a source that a busy waiter
+    /// picks up at its next pass anyway. Call it after publishing what
+    /// it is to find (the fence pairs with [`Wait::set_resting`]).
+    pub(crate) fn ring_if_resting(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.shared.resting.load(Ordering::SeqCst) {
+            self.ring();
+        }
+    }
+
+    /// Whether the waiter rests: an empty ring is then no underrun.
+    pub(crate) fn resting(&self) -> bool {
+        self.shared.resting.load(Ordering::Relaxed)
+    }
+
+    /// Another ring on the same latch, silent while the waiter rests.
+    pub(crate) fn gated(&self) -> Self {
+        let mut ring = self.clone();
+        ring.gated = true;
+        ring
     }
 }
 
 impl Clone for Ring {
     fn clone(&self) -> Self {
-        self.0.rings.fetch_add(1, Ordering::SeqCst);
-        Self(self.0.clone())
+        self.shared.rings.fetch_add(1, Ordering::SeqCst);
+        Self {
+            shared: self.shared.clone(),
+            gated: self.gated,
+        }
     }
 }
 
@@ -78,8 +126,8 @@ impl Drop for Ring {
     fn drop(&mut self) {
         // The last one gone: the waiter learns it now, not at its
         // timeout.
-        if self.0.rings.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.wake();
+        if self.shared.rings.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.shared.wake();
         }
     }
 }
@@ -88,6 +136,14 @@ impl Drop for Ring {
 pub(crate) struct Wait(Arc<Shared>);
 
 impl Wait {
+    /// Rest (gated rings go silent) or stop resting. After `true`, look
+    /// once more at every source an ungated ring stands for: one that
+    /// filled just before this is not rung for.
+    pub(crate) fn set_resting(&self, resting: bool) {
+        self.0.resting.store(resting, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     /// Block until the latch is rung or `timeout` passes, whichever is
     /// first.
     ///
@@ -131,6 +187,31 @@ mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn a_resting_waiter_hears_only_the_ungated_rings() {
+        let (ring, wait) = latch();
+        let callback = ring.gated();
+        wait.set_resting(true);
+        callback.ring();
+        let started = Instant::now();
+        assert!(wait.wait(Duration::from_millis(30)));
+        assert!(
+            started.elapsed() >= Duration::from_millis(30),
+            "a gated ring woke a resting waiter"
+        );
+        ring.ring_if_resting();
+        let started = Instant::now();
+        assert!(wait.wait(LONG));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the packet's ring was lost"
+        );
+        wait.set_resting(false);
+        ring.ring_if_resting();
+        callback.ring();
+        assert!(wait.wait(LONG), "a working waiter hears the callback");
+    }
 
     #[test]
     fn a_ring_before_the_wait_is_not_lost() {

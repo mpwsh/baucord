@@ -281,7 +281,6 @@ fn vtt_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-        .replace("-->", "--&gt;")
 }
 
 /// Unix milliseconds as RFC 3339, UTC.

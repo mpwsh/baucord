@@ -219,8 +219,9 @@ pub enum SendError {
     /// The peer's handshake has not finished, or it is gone.
     #[error("peer is not connected")]
     NotConnected,
-    /// A datagram-lane packet larger than the lane's budget.
-    #[error("a {0} packet of {1} bytes exceeds the datagram budget")]
+    /// A packet larger than the lane's budget (a datagram's, or a stream
+    /// frame's).
+    #[error("a {0} packet of {1} bytes exceeds the lane's budget")]
     TooLarge(Lane, usize),
     /// The stream lane's QUIC stream is not open yet (before the handshake
     /// finished) or is closed.
@@ -309,7 +310,6 @@ impl LinkStats {
             return 0.0;
         }
         let lost = self.lost_packets.saturating_sub(earlier.lost_packets);
-        #[allow(clippy::cast_precision_loss)]
         {
             lost as f64 * 100.0 / sent as f64
         }
@@ -354,8 +354,12 @@ struct OutQueue {
     /// Bytes of `pending.front()` already written.
     offset: usize,
     bytes: usize,
-    /// When the oldest pending byte was queued.
-    oldest_at: Option<Instant>,
+    /// When each of `pending` was queued, in the same order: a video
+    /// group's deadline is its oldest byte's age. One clock for the
+    /// queue restarted at every chunk that left, so a viewer draining
+    /// at any rate never tripped it, and bytes up to 2 s old still went
+    /// out on a downlink that also carries voice (P2-16).
+    queued_at: VecDeque<Instant>,
     /// Bytes handed to the transport so far.
     written: usize,
 }
@@ -365,11 +369,9 @@ impl OutQueue {
         if chunk.is_empty() {
             return;
         }
-        if self.pending.is_empty() {
-            self.oldest_at = Some(now);
-        }
         self.bytes += chunk.len();
         self.pending.push_back(chunk);
+        self.queued_at.push_back(now);
     }
 
     fn is_empty(&self) -> bool {
@@ -379,7 +381,7 @@ impl OutQueue {
     /// When the oldest queued byte reaches [`VIDEO_GROUP_DEADLINE`]
     /// (`None` while nothing is queued).
     fn due_at(&self) -> Option<Instant> {
-        self.oldest_at.map(|t| t + VIDEO_GROUP_DEADLINE)
+        self.queued_at.front().map(|t| *t + VIDEO_GROUP_DEADLINE)
     }
 
     /// A video group's byte or time bound is passed (§6.2). The same
@@ -390,14 +392,14 @@ impl OutQueue {
 
     fn clear(&mut self) {
         self.pending.clear();
+        self.queued_at.clear();
         self.offset = 0;
         self.bytes = 0;
-        self.oldest_at = None;
     }
 
     /// Write as much as the transport takes. `true` if the stream is
     /// gone (stopped by the peer / unknown) and the queue was dropped.
-    fn flush(&mut self, conn: &mut Connection, id: StreamId, now: Instant) -> bool {
+    fn flush(&mut self, conn: &mut Connection, id: StreamId) -> bool {
         while let Some(front) = self.pending.front() {
             // Handed over, not copied: the transport keeps a reference
             // to the same bytes — the ones a relay queued for every
@@ -411,8 +413,8 @@ impl OutQueue {
                     self.written += n;
                     if self.offset >= front.len() {
                         self.pending.pop_front();
+                        self.queued_at.pop_front();
                         self.offset = 0;
-                        self.oldest_at = (!self.pending.is_empty()).then_some(now);
                     }
                 }
                 Err(WriteError::Blocked) => return false,
@@ -632,7 +634,6 @@ impl Peer {
         // whose stream is blocked waits for the peer instead, as above).
         for u in &self.uploads {
             if let Some(front) = u.out.pending.front() {
-                #[allow(clippy::cast_precision_loss)]
                 let cost = (front.len() - u.out.offset) as f64;
                 at = earliest(
                     at,
@@ -925,8 +926,22 @@ impl Driver {
         let mut config = ServerConfig::with_crypto(Arc::new(quic));
         config.transport_config(budget.transport_config());
         config.migration(true);
+        // Both from the identity, the same after a restart: the reset
+        // key signs the "this connection is gone" answer, and the
+        // connection-id key lets a restarted server recognise ids it
+        // handed out and answer them at all (a random one per start
+        // dropped them as invalid: P2-14).
+        let key = identity.reset_key();
+        let mut endpoint_config = EndpointConfig::new(Arc::new(ring::hmac::Key::new(
+            ring::hmac::HMAC_SHA256,
+            &key,
+        )));
+        let cid_key = u64::from_le_bytes(key[..8].try_into().expect("eight bytes"));
+        endpoint_config.cid_generator(move || {
+            Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key))
+        });
         let endpoint = Endpoint::new(
-            Arc::new(EndpointConfig::default()),
+            Arc::new(endpoint_config),
             Some(Arc::new(config)),
             true,
             None,
@@ -1412,6 +1427,11 @@ impl Driver {
         }
         let result = match lane {
             Lane::Voice | Lane::SystemAudio => send_datagram(p, lane, bytes, &mut self.events),
+            // Over the lane's frame budget, the peer's decoder would
+            // refuse it and the stream with it: refused here (P3-11).
+            Lane::Control | Lane::Signal if bytes.len() > lane.max_frame_bytes() => {
+                Err(SendError::TooLarge(lane, bytes.len()))
+            }
             Lane::Control | Lane::Signal => {
                 let frame = frame::encode(bytes);
                 let bidi = p.bidi_mut(lane).ok_or(SendError::NoStream(lane))?;
@@ -1449,6 +1469,9 @@ impl Driver {
         let result = match lane {
             Lane::Voice | Lane::SystemAudio => {
                 send_datagram_wire(p, lane, shared.wire.clone(), shared.len, &mut self.events)
+            }
+            Lane::Control | Lane::Signal if shared.len > lane.max_frame_bytes() => {
+                Err(SendError::TooLarge(lane, shared.len))
             }
             Lane::Control | Lane::Signal => {
                 let bidi = p.bidi_mut(lane).ok_or(SendError::NoStream(lane))?;
@@ -2059,7 +2082,7 @@ fn video_send(p: &mut Peer, track: Track, frame: Bytes, now: Instant) {
     // queued here is what the peer is behind by, and the bounds above
     // and the "newer keyframe" rule are measured on it. (A stream that
     // is gone is found by the pass's flush.)
-    let _ = group.out.flush(&mut p.conn, group.stream, now);
+    let _ = group.out.flush(&mut p.conn, group.stream);
 }
 
 /// Finish the track's current outgoing group, or reset it for `cause`.
@@ -2073,7 +2096,7 @@ fn video_close_current(p: &mut Peer, track: Track, now: Instant, cause: Option<R
     if cause.is_none() {
         // A last try: only bytes the transport will not take count as
         // unsent.
-        let _ = group.out.flush(&mut p.conn, group.stream, now);
+        let _ = group.out.flush(&mut p.conn, group.stream);
     }
     let cause = match cause {
         Some(c) => Some(c),
@@ -2116,7 +2139,6 @@ fn flush_peer(p: &mut Peer, now: Instant, media_pace: usize) {
 
     // Media: paced. Token bucket refilled from the wall clock we are
     // given; burst capped (`media_burst`).
-    #[allow(clippy::cast_precision_loss)]
     {
         let dt = now
             .saturating_duration_since(p.media_last_refill)
@@ -2130,13 +2152,12 @@ fn flush_peer(p: &mut Peer, now: Instant, media_pace: usize) {
         // Write whole pending chunks while tokens allow.
         let mut gone = false;
         while let Some(front) = u.out.pending.front() {
-            #[allow(clippy::cast_precision_loss)]
             let cost = (front.len() - u.out.offset) as f64;
             if p.media_tokens < cost {
                 break;
             }
             let before = u.out.pending.len();
-            gone = u.out.flush_one(&mut p.conn, u.stream, now);
+            gone = u.out.flush_one(&mut p.conn, u.stream);
             if gone {
                 break;
             }
@@ -2168,16 +2189,16 @@ fn flush_peer(p: &mut Peer, now: Instant, media_pace: usize) {
 /// video deadlines. `true` when a group was reset.
 fn flush_lanes(p: &mut Peer, now: Instant) -> bool {
     if let Some(l) = p.signal.as_mut() {
-        l.out.flush(&mut p.conn, l.stream, now);
+        l.out.flush(&mut p.conn, l.stream);
     }
     if let Some(l) = p.control.as_mut() {
-        l.out.flush(&mut p.conn, l.stream, now);
+        l.out.flush(&mut p.conn, l.stream);
     }
     // Current video groups: flush, then apply the deadline to what is
     // still waiting (a group can fall behind between sends).
     let mut reset_tracks = Vec::new();
     for (track, g) in &mut p.video_out {
-        let gone = g.out.flush(&mut p.conn, g.stream, now);
+        let gone = g.out.flush(&mut p.conn, g.stream);
         if gone || (!g.out.is_empty() && g.out.overdue(now)) {
             reset_tracks.push(*track);
         }
@@ -2219,7 +2240,6 @@ pub fn frame_media(payloads: impl IntoIterator<Item = Bytes>) -> Vec<Bytes> {
 /// The media bucket's cap: two frames, so an idle bucket cannot blast a
 /// backlog we were pacing to avoid.
 fn media_burst() -> f64 {
-    #[allow(clippy::cast_precision_loss)]
     {
         2.0 * (protocol::IMAGE_CHUNK_BYTES + frame::PREFIX_BYTES) as f64
     }
@@ -2232,7 +2252,6 @@ fn media_refill_at(tokens: f64, last_refill: Instant, cost: f64, pace: usize) ->
     if tokens >= cost || pace == 0 || cost > media_burst() {
         return None;
     }
-    #[allow(clippy::cast_precision_loss)]
     let wait = Duration::from_secs_f64((cost - tokens) / pace as f64);
     // A microsecond over, so float rounding never wakes the loop a hair
     // early to find the bucket still short.
@@ -2249,7 +2268,7 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 
 impl OutQueue {
     /// Flush at most the front chunk. `true` if the stream is gone.
-    fn flush_one(&mut self, conn: &mut Connection, id: StreamId, now: Instant) -> bool {
+    fn flush_one(&mut self, conn: &mut Connection, id: StreamId) -> bool {
         let Some(front) = self.pending.front() else {
             return false;
         };
@@ -2264,8 +2283,8 @@ impl OutQueue {
                 self.written += n;
                 if self.offset >= front.len() {
                     self.pending.pop_front();
+                    self.queued_at.pop_front();
                     self.offset = 0;
-                    self.oldest_at = (!self.pending.is_empty()).then_some(now);
                 }
                 false
             }

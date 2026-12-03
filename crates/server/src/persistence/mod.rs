@@ -106,6 +106,12 @@ pub enum PersistError {
          a newer baucord wrote it — refusing to start rather than guess"
     )]
     Downgrade { found: u32, supported: u32 },
+    #[error(
+        "database schema is version {found}, and this build reads version {wanted}: \
+         start this version's server once to migrate it (it keeps a copy first), \
+         then run this again"
+    )]
+    Outdated { found: u32, wanted: u32 },
     #[error("no database at {0} — is persistence enabled, and has the server run once?")]
     Missing(PathBuf),
     #[error("persistence is disabled (persistence.enabled: false); nothing to operate on")]
@@ -202,19 +208,17 @@ pub struct TelemetryRow {
 }
 
 impl TelemetryRow {
-    /// Pull the queryable columns out of a sample. `None` if the sample
-    /// does not serialize (it always does; the codec is infallible for
-    /// these types).
+    /// Pull the queryable columns out of a sample.
     #[must_use]
     pub fn from_sample(
         ts: WallMs,
         user_id: UserId,
         key_hash: UserId,
         sample: &TelemetrySample,
-    ) -> Option<Self> {
+    ) -> Self {
         let audio = sample.audio.as_ref();
         let sharing = sample.sharing.as_ref();
-        Some(Self {
+        Self {
             ts,
             user_id,
             key_hash,
@@ -225,7 +229,7 @@ impl TelemetryRow {
             rung: sharing.map(|s| s.rung_pct),
             input_device: audio.map(|a| a.input_device.clone()),
             output_device: audio.map(|a| a.output_device.clone()),
-        })
+        }
     }
 }
 
@@ -374,7 +378,6 @@ pub enum Command {
     },
     /// Bytes to `blobs/<hex>` and a row in `blobs` (spec §7).
     StoreBlob(Box<BlobRecord>),
-    /// How many profiles point at a blob.
     /// Remove a blob outright (spec §7: eviction at the cap, an admin's
     /// delete): the row and the bytes.
     DeleteBlob {
@@ -498,7 +501,11 @@ impl Command {
             | Command::DeleteRole { .. }
             | Command::BlobRefs { .. }
             | Command::InsertBlock { .. }
-            | Command::DeleteBlock { .. } => true,
+            | Command::DeleteBlock { .. }
+            // Both write `blobs` (the finished WAV, the transcript's
+            // files), which the policy reads (P2-3).
+            | Command::FinishRecording(_)
+            | Command::AddRecordingFiles { .. } => true,
             Command::InsertMessage(_)
             | Command::Telemetry(_)
             | Command::TelemetryEvent(_)
@@ -510,10 +517,8 @@ impl Command {
             | Command::ResolveReport { .. }
             | Command::InsertRecording(_)
             | Command::GrantRecording { .. }
-            | Command::FinishRecording(_)
             | Command::RemoveRecordingAccess { .. }
-            | Command::RecordingsSeen { .. }
-            | Command::AddRecordingFiles { .. } => false,
+            | Command::RecordingsSeen { .. } => false,
             Command::Together(parts) => parts.iter().any(Command::changes_policy),
         }
     }

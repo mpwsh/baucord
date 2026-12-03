@@ -22,7 +22,6 @@ export struct AdminUserRow {
     roles: string,          // "member, streamer"
     online: bool,
     last-seen: string,
-    keys: int,
     role-index: int,        // their highest role's index in role-names; -1 = none
 }
 
@@ -109,7 +108,6 @@ export global AdminState {
     in property <string> confirm-title;
     in property <string> confirm-text;
     in property <string> confirm-label;     // the accepting button
-    in property <bool> confirm-danger: true;
     in property <bool> confirm-asks-reason: false;
     in-out property <string> confirm-reason;
     // Roles
@@ -524,6 +522,8 @@ component RoleEditor inherits VerticalLayout {
                 height: glyphs.tile;
                 border-radius: Theme.radius-sm;
                 background: AdminState.role-edit-icon == "" ? Theme.accent : Theme.bg-tertiary;
+                border-width: AdminState.role-edit-icon == "" ? 2px : 0px;
+                border-color: Theme.text-primary;
                 Text { text: "—"; color: Theme.text-secondary; font-size: Theme.font-sm; }
                 TouchArea { mouse-cursor: pointer; clicked => { AdminState.role-edit-icon = ""; } }
             }
@@ -534,6 +534,10 @@ component RoleEditor inherits VerticalLayout {
                 height: glyphs.tile;
                 border-radius: Theme.radius-sm;
                 background: AdminState.role-edit-icon == icon ? Theme.accent : Theme.bg-tertiary;
+                // The pick is not told by fill alone (2.19:1 from an
+                // unpicked glyph): a ring, as the swatches have.
+                border-width: AdminState.role-edit-icon == icon ? 2px : 0px;
+                border-color: Theme.text-primary;
                 animate background { duration: 100ms; }
                 RoleGlyph {
                     name: icon;
@@ -649,76 +653,103 @@ component RolesTab inherits VerticalLayout {
 
 component RestrictionsTab inherits VerticalLayout {
     in property <bool> compact;
+    /// As `UsersTab`'s: the list's own right edge, and how far short
+    /// of it its rows and head stop. A list of its own, building only
+    /// the rows on screen: the whole page built every row (P2-61).
+    in property <length> pad;
+    in property <length> edge;
+    in property <length> inset;
+    padding: root.pad;
+    padding-right: root.edge;
     spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-restrictions; lead: Tr.admin-restrictions-lead; tab: 2; }
+    TabHead { title: Tr.admin-restrictions; lead: Tr.admin-restrictions-lead; tab: 2; padding-right: root.inset; }
     if AdminState.restrictions.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    VerticalLayout {
-        for r in AdminState.restrictions : Row {
-            // The reason wraps instead of being cut: it is what the
-            // person was told (up to 500 bytes).
-            row-height: Math.max(52px, lift-body.preferred-height);
-            HorizontalLayout {
-                padding-left: Theme.gap-xs;
-                padding-right: Theme.gap-xs;
-                spacing: Theme.gap-sm;
-                lift-body := VerticalLayout {
-                    alignment: center;
-                    padding-top: Theme.gap-sm;
-                    padding-bottom: Theme.gap-sm;
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    // What and for how long are never the part that
-                    // gets cut; narrow, the person has a line of their
-                    // own (a name can be 32 characters).
-                    if !root.compact : HorizontalLayout {
-                        spacing: Theme.gap-xs;
-                        Cell { text: r.kind; font-weight: 600; horizontal-stretch: 0; min-width: self.preferred-width; }
-                        Cell { text: r.who; horizontal-stretch: 0; }
-                        Muted { text: "· " + r.until; horizontal-stretch: 1; min-width: self.preferred-width; }
+    ListView {
+        vertical-stretch: 1;
+        mouse-drag-pan-enabled: State.touch-host;
+        for r in AdminState.restrictions : HorizontalLayout {
+            padding-right: root.inset;
+            Row {
+                // The reason wraps instead of being cut: it is what the
+                // person was told (up to 500 bytes).
+                row-height: Math.max(52px, lift-body.preferred-height);
+                HorizontalLayout {
+                    padding-left: Theme.gap-xs;
+                    padding-right: Theme.gap-xs;
+                    spacing: Theme.gap-sm;
+                    lift-body := VerticalLayout {
+                        alignment: center;
+                        padding-top: Theme.gap-sm;
+                        padding-bottom: Theme.gap-sm;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        // What and for how long are never the part that
+                        // gets cut; narrow, the person has a line of their
+                        // own (a name can be 32 characters).
+                        if !root.compact : HorizontalLayout {
+                            spacing: Theme.gap-xs;
+                            Cell { text: r.kind; font-weight: 600; horizontal-stretch: 0; min-width: self.preferred-width; }
+                            Cell { text: r.who; horizontal-stretch: 0; }
+                            Muted { text: "· " + r.until; horizontal-stretch: 1; min-width: self.preferred-width; }
+                        }
+                        if root.compact : HorizontalLayout {
+                            spacing: Theme.gap-xs;
+                            Cell { text: r.kind; font-weight: 600; horizontal-stretch: 0; }
+                            Muted { text: "· " + r.until; horizontal-stretch: 1; }
+                        }
+                        if root.compact : Cell { text: r.who; wrap: word-wrap; }
+                        Muted {
+                            text: r.reason + " — " + r.by;
+                            wrap: word-wrap;
+                        }
                     }
-                    if root.compact : HorizontalLayout {
-                        spacing: Theme.gap-xs;
-                        Cell { text: r.kind; font-weight: 600; horizontal-stretch: 0; }
-                        Muted { text: "· " + r.until; horizontal-stretch: 1; }
-                    }
-                    if root.compact : Cell { text: r.who; wrap: word-wrap; }
-                    Muted {
-                        text: r.reason + " — " + r.by;
-                        wrap: word-wrap;
-                    }
+                    Chip { text: Tr.admin-lift; clicked => { AdminLogic.restriction-lift(r.id); } }
                 }
-                Chip { text: Tr.admin-lift; clicked => { AdminLogic.restriction-lift(r.id); } }
             }
         }
     }
 }
 
 component InvitesTab inherits VerticalLayout {
+    /// As `UsersTab`'s: the list's own right edge, and how far short
+    /// of it its rows and head stop. A list of its own, building only
+    /// the rows on screen: the whole page built every row (P2-61).
+    in property <length> pad;
+    in property <length> edge;
+    in property <length> inset;
+    padding: root.pad;
+    padding-right: root.edge;
     spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-invites; lead: Tr.admin-invites-lead; tab: 3; }
+    TabHead { title: Tr.admin-invites; lead: Tr.admin-invites-lead; tab: 3; padding-right: root.inset; }
     HorizontalLayout {
+        padding-right: root.inset;
         Btn { text: Tr.invite-create; clicked => { AdminLogic.invite-new(); } }
         Rectangle { }
     }
     if AdminState.invites.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    VerticalLayout {
-        for i in AdminState.invites : Row {
-            row-height: 48px;
-            HorizontalLayout {
-                padding-left: Theme.gap-xs;
-                padding-right: Theme.gap-xs;
-                spacing: Theme.gap-sm;
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    Cell { text: i.code; font-family: "monospace"; font-weight: 600;
-                        color: i.revoked ? Theme.text-muted : Theme.text-primary; }
-                    Muted { text: i.role + " · " + i.expiry + " · " + i.uses; }
+    ListView {
+        vertical-stretch: 1;
+        mouse-drag-pan-enabled: State.touch-host;
+        for i in AdminState.invites : HorizontalLayout {
+            padding-right: root.inset;
+            Row {
+                row-height: 48px;
+                HorizontalLayout {
+                    padding-left: Theme.gap-xs;
+                    padding-right: Theme.gap-xs;
+                    spacing: Theme.gap-sm;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Cell { text: i.code; font-family: "monospace"; font-weight: 600;
+                            color: i.revoked ? Theme.text-muted : Theme.text-primary; }
+                        Muted { text: i.role + " · " + i.expiry + " · " + i.uses; }
+                    }
+                    if i.revoked : Muted { text: Tr.admin-revoked; }
+                    if !i.revoked : Chip { text: Tr.admin-revoke; danger: true;
+                        clicked => { AdminLogic.invite-revoke(i.code); } }
                 }
-                if i.revoked : Muted { text: Tr.admin-revoked; }
-                if !i.revoked : Chip { text: Tr.admin-revoke; danger: true;
-                    clicked => { AdminLogic.invite-revoke(i.code); } }
             }
         }
     }
@@ -751,9 +782,20 @@ component ChannelsTab inherits VerticalLayout {
 }
 
 component FilesTab inherits VerticalLayout {
+    /// As `UsersTab`'s: the list's own right edge, and how far short
+    /// of it its rows and head stop. A list of its own, building only
+    /// the rows on screen: the whole page built every row (P2-61).
+    in property <length> pad;
+    in property <length> edge;
+    in property <length> inset;
+    padding: root.pad;
+    padding-right: root.edge;
     spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-files; lead: Tr.admin-files-lead; tab: 5; }
+    TabHead { title: Tr.admin-files; lead: Tr.admin-files-lead; tab: 5; padding-right: root.inset; }
     VerticalLayout {
+        // Its own height: the list below takes the rest.
+        vertical-stretch: 0;
+        padding-right: root.inset;
         spacing: Theme.gap-xs;
         HorizontalLayout {
             Cell { text: AdminState.storage-line; horizontal-stretch: 1; }
@@ -772,32 +814,45 @@ component FilesTab inherits VerticalLayout {
         }
     }
     if AdminState.blobs.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    VerticalLayout {
-        for b in AdminState.blobs : Row {
-            row-height: 48px;
-            HorizontalLayout {
-                padding-left: Theme.gap-xs;
-                padding-right: Theme.gap-xs;
-                spacing: Theme.gap-sm;
-                Rectangle {
-                    width: 40px;
+    ListView {
+        vertical-stretch: 1;
+        mouse-drag-pan-enabled: State.touch-host;
+        for b in AdminState.blobs : HorizontalLayout {
+            padding-right: root.inset;
+            Row {
+                // The whole name, wrapped: on a phone one line showed
+                // "Screenshot 2026-12-03 at 10.42…" and no way to the rest.
+                row-height: Math.max(48px, file-body.preferred-height);
+                file-body := HorizontalLayout {
+                    padding-left: Theme.gap-xs;
+                    padding-right: Theme.gap-xs;
+                    padding-top: Theme.gap-xs;
+                    padding-bottom: Theme.gap-xs;
+                    spacing: Theme.gap-sm;
                     Rectangle {
-                        width: 36px;
-                        height: 24px;
-                        border-radius: Theme.radius-sm;
-                        background: Theme.bg-tertiary;
-                        Text { text: b.kind; color: Theme.text-secondary; font-size: Theme.font-xs; font-weight: 700; }
+                        width: 40px;
+                        Rectangle {
+                            width: 36px;
+                            height: 24px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.bg-tertiary;
+                            Text { text: b.kind; color: Theme.text-secondary; font-size: Theme.font-xs; font-weight: 700; }
+                        }
                     }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Cell {
+                            text: b.name;
+                            font-weight: 600;
+                            wrap: char-wrap;
+                        }
+                        Muted { text: b.size + " · " + b.by + " · " + b.when + " · " + b.refs + " " + Tr.admin-refs; }
+                    }
+                    Chip { text: Tr.admin-delete; danger: true;
+                        clicked => { AdminLogic.blob-delete(b.blob-hex); } }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    Cell { text: b.name; font-weight: 600; }
-                    Muted { text: b.size + " · " + b.by + " · " + b.when + " · " + b.refs + " " + Tr.admin-refs; }
-                }
-                Chip { text: Tr.admin-delete; danger: true;
-                    clicked => { AdminLogic.blob-delete(b.blob-hex); } }
             }
         }
     }
@@ -885,7 +940,8 @@ component AuditTab inherits VerticalLayout {
             for e in AdminState.audit : HorizontalLayout {
                 padding-right: root.inset;
                 Row {
-                    row-height: 44px;
+                    // As tall as the details need: they are the record.
+                    row-height: Math.max(44px, detail.preferred-height + 2 * Theme.gap-xs);
                     HorizontalLayout {
                         padding-left: Theme.gap-xs;
                         padding-right: Theme.gap-xs;
@@ -894,14 +950,13 @@ component AuditTab inherits VerticalLayout {
                         Cell { text: e.actor; font-weight: 600; width: 96px; }
                         Cell { text: e.action; color: Theme.accent-text; width: 132px; }
                         Cell { text: e.target; color: Theme.text-secondary; width: 116px; }
-                        // Two lines when it needs them, elided past that.
-                        Text {
+                        // In full, on as many lines as it takes.
+                        detail := Text {
                             text: e.detail;
                             color: Theme.text-secondary;
                             font-size: Theme.font-xs;
                             vertical-alignment: center;
                             wrap: word-wrap;
-                            overflow: elide;
                             horizontal-stretch: 1;
                         }
                     }
@@ -917,73 +972,82 @@ component AuditTab inherits VerticalLayout {
 
 component ReportsTab inherits VerticalLayout {
     in property <bool> compact;
+    /// As `UsersTab`'s: the list's own right edge, and how far short
+    /// of it its rows and head stop. A list of its own, building only
+    /// the rows on screen: the whole page built every row (P2-61).
+    in property <length> pad;
+    in property <length> edge;
+    in property <length> inset;
+    padding: root.pad;
+    padding-right: root.edge;
     spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-reports; lead: Tr.admin-reports-lead; tab: 8; }
-    CheckRow {
-        text: Tr.admin-reports-show-resolved;
-        checked <=> AdminState.reports-resolved;
-        toggled(on) => { AdminLogic.refresh(8); }
+    TabHead { title: Tr.admin-reports; lead: Tr.admin-reports-lead; tab: 8; padding-right: root.inset; }
+    HorizontalLayout {
+        padding-right: root.inset;
+        CheckRow {
+            text: Tr.admin-reports-show-resolved;
+            checked <=> AdminState.reports-resolved;
+            toggled(on) => { AdminLogic.refresh(8); }
+        }
     }
     if AdminState.reports.length == 0 && !AdminState.busy : Empty {
         text: AdminState.reports-resolved ? Tr.admin-none : Tr.admin-reports-none;
     }
-    VerticalLayout {
-        for r in AdminState.reports : Row {
-            // Narrow: who and when on one line, why and what on the
-            // next, and the reported message in full.
-            row-height: root.compact ? report-body.preferred-height
-                : r.excerpt != "" ? 118px : 84px;
-            report-body := VerticalLayout {
-                padding-left: Theme.gap-xs;
-                padding-right: Theme.gap-xs;
-                padding-top: root.compact ? Theme.gap-sm : Theme.gap-xs;
-                padding-bottom: root.compact ? Theme.gap-sm : Theme.gap-xs;
-                spacing: root.compact ? Theme.gap-xs : 2px;
-                if !root.compact : HorizontalLayout {
-                    spacing: Theme.gap-sm;
-                    Cell { text: r.target; font-weight: 600; horizontal-stretch: 0; }
-                    Cell { text: r.reason; color: Theme.danger-text; horizontal-stretch: 0; }
-                    Muted { text: r.what; horizontal-stretch: 1; }
-                    Muted { text: r.when; horizontal-stretch: 0; }
-                }
-                if root.compact : HorizontalLayout {
-                    spacing: Theme.gap-sm;
-                    Cell { text: r.target; font-weight: 600; horizontal-stretch: 1; }
-                    Muted { text: r.when; horizontal-stretch: 0; }
-                }
-                if root.compact : HorizontalLayout {
-                    spacing: Theme.gap-sm;
-                    Cell { text: r.reason; color: Theme.danger-text; horizontal-stretch: 0; }
-                    Muted { text: r.what; horizontal-stretch: 1; }
-                }
-                if r.excerpt != "" && !root.compact : Text {
-                    text: "“" + r.excerpt + "”";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    wrap: word-wrap;
-                    overflow: elide;
-                    height: 36px;
-                }
-                if r.excerpt != "" && root.compact : Text {
-                    text: "“" + r.excerpt + "”";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    wrap: word-wrap;
-                }
-                Muted {
-                    text: (r.reporter == "" ? Tr.admin-reports-by-gone : Tr.admin-reports-by + " " + r.reporter)
-                        + (r.note == "" ? "" : " — " + r.note);
-                    wrap: root.compact ? TextWrap.word-wrap : TextWrap.no-wrap;
-                }
-                HorizontalLayout {
-                    spacing: Theme.gap-xs;
-                    if !r.resolved : Chip { text: Tr.admin-reports-resolve;
-                        clicked => { AdminLogic.report-resolve(r.id); } }
-                    if r.msg-deletable : Chip { text: Tr.admin-reports-delete-message; danger: true;
-                        clicked => { AdminLogic.report-delete-message(r.id); } }
-                    if r.target-id != "" : Chip { text: Tr.admin-ban; danger: true;
-                        clicked => { AdminLogic.report-ban(r.id); } }
-                    Rectangle { }
+    ListView {
+        vertical-stretch: 1;
+        mouse-drag-pan-enabled: State.touch-host;
+        for r in AdminState.reports : HorizontalLayout {
+            padding-right: root.inset;
+            Row {
+                // Narrow: who and when on one line, why and what on the
+                // next. The reported message in full on every width: it is
+                // the evidence (P2-38).
+                row-height: report-body.preferred-height;
+                report-body := VerticalLayout {
+                    padding-left: Theme.gap-xs;
+                    padding-right: Theme.gap-xs;
+                    padding-top: root.compact ? Theme.gap-sm : Theme.gap-xs;
+                    padding-bottom: root.compact ? Theme.gap-sm : Theme.gap-xs;
+                    spacing: root.compact ? Theme.gap-xs : 2px;
+                    if !root.compact : HorizontalLayout {
+                        spacing: Theme.gap-sm;
+                        Cell { text: r.target; font-weight: 600; horizontal-stretch: 0; }
+                        Cell { text: r.reason; color: Theme.danger-text; horizontal-stretch: 0; }
+                        Muted { text: r.what; horizontal-stretch: 1; }
+                        Muted { text: r.when; horizontal-stretch: 0; }
+                    }
+                    if root.compact : HorizontalLayout {
+                        spacing: Theme.gap-sm;
+                        Cell { text: r.target; font-weight: 600; horizontal-stretch: 1; }
+                        Muted { text: r.when; horizontal-stretch: 0; }
+                    }
+                    if root.compact : HorizontalLayout {
+                        spacing: Theme.gap-sm;
+                        Cell { text: r.reason; color: Theme.danger-text; horizontal-stretch: 0; }
+                        Muted { text: r.what; horizontal-stretch: 1; }
+                    }
+                    if r.excerpt != "" : Text {
+                        text: "“" + r.excerpt + "”";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        wrap: word-wrap;
+                    }
+                    Muted {
+                        text: (r.reporter == "" ? Tr.admin-reports-by-gone : Tr.admin-reports-by + " " + r.reporter)
+                            + (r.note == "" ? "" : " — " + r.note);
+                        // The reporter's note is evidence too: whole, wrapped.
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.gap-xs;
+                        if !r.resolved : Chip { text: Tr.admin-reports-resolve;
+                            clicked => { AdminLogic.report-resolve(r.id); } }
+                        if r.msg-deletable : Chip { text: Tr.admin-reports-delete-message; danger: true;
+                            clicked => { AdminLogic.report-delete-message(r.id); } }
+                        if r.target-id != "" : Chip { text: Tr.admin-ban; danger: true;
+                            clicked => { AdminLogic.report-ban(r.id); } }
+                        Rectangle { }
+                    }
                 }
             }
         }
@@ -1066,7 +1130,11 @@ component AdminContent inherits Rectangle {
     vertical-stretch: 1;
     if root.tab == 0 : UsersTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
     if root.tab == 6 : AuditTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab != 0 && root.tab != 6 : ScrollView {
+    if root.tab == 2 : RestrictionsTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
+    if root.tab == 3 : InvitesTab { pad: root.pad; edge: root.edge; inset: root.inset; }
+    if root.tab == 5 : FilesTab { pad: root.pad; edge: root.edge; inset: root.inset; }
+    if root.tab == 8 : ReportsTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
+    if root.tab == 1 || root.tab == 4 || root.tab == 7 : ScrollView {
         width: 100%;
         height: 100%;
         // The roles' list and its editor swap in place: each starts at
@@ -1081,12 +1149,8 @@ component AdminContent inherits Rectangle {
             padding-right: root.edge + root.inset;
             alignment: start;
             if root.tab == 1 : RolesTab { compact: root.compact; top-bar: root.top-bar; }
-            if root.tab == 2 : RestrictionsTab { compact: root.compact; }
-            if root.tab == 3 : InvitesTab { }
             if root.tab == 4 : ChannelsTab { }
-            if root.tab == 5 : FilesTab { }
             if root.tab == 7 : ServerTab { compact: root.compact; }
-            if root.tab == 8 : ReportsTab { compact: root.compact; }
         }
     }
 }
@@ -1253,8 +1317,8 @@ export component AdminPanel inherits Rectangle {
             Btn { text: Tr.cancel; clicked => { AdminLogic.confirm-cancel(); } }
             Btn {
                 text: AdminState.confirm-label;
-                danger: AdminState.confirm-danger;
-                accent: !AdminState.confirm-danger;
+                // Every action asked takes something away.
+                danger: true;
                 clicked => { AdminLogic.confirm-accept(); }
             }
         }

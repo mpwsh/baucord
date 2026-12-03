@@ -49,31 +49,73 @@ pub fn app_bundle_download_url(version: &str) -> String {
     format!("{DOWNLOAD_BASE}/baucord-v{version}-macos.zip")
 }
 
-/// Is `remote` a newer version than `local`? Dotted-numeric compare,
-/// missing components read as 0; any non-numeric component makes the
-/// versions incomparable (→ false, don't nag the user).
+/// Is `remote` a newer version than `local`? Semantic-version order:
+/// the dotted numbers first (missing ones read as 0), then a release is
+/// newer than its pre-releases (`1.6.0` over `1.6.0-rc.2`), and
+/// pre-releases compare by their dotted parts. A `+build` suffix is
+/// ignored. A version that does not read as one is never newer (don't
+/// nag the user). A pre-release build was never offered anything, its
+/// `-rc.1` read as garbage (P2-25).
 #[must_use]
 pub fn is_newer(remote: &str, local: &str) -> bool {
-    let parse = |v: &str| -> Option<Vec<u64>> {
-        v.trim()
-            .trim_start_matches('v')
+    match (Version::parse(remote), Version::parse(local)) {
+        (Some(r), Some(l)) => r.order(&l) == std::cmp::Ordering::Greater,
+        _ => false,
+    }
+}
+
+struct Version<'a> {
+    core: Vec<u64>,
+    pre: Option<Vec<&'a str>>,
+}
+
+impl<'a> Version<'a> {
+    fn parse(v: &'a str) -> Option<Self> {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split_once('+').map_or(v, |(v, _)| v);
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.split('.').collect())),
+            Some(_) => return None,
+            None => (v, None),
+        };
+        let core = core
             .split('.')
             .map(|c| c.parse::<u64>().ok())
-            .collect()
-    };
-    match (parse(remote), parse(local)) {
-        (Some(r), Some(l)) => {
-            let len = r.len().max(l.len());
-            for i in 0..len {
-                let rv = r.get(i).copied().unwrap_or(0);
-                let lv = l.get(i).copied().unwrap_or(0);
-                if rv != lv {
-                    return rv > lv;
-                }
+            .collect::<Option<Vec<u64>>>()?;
+        Some(Self { core, pre })
+    }
+
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let len = self.core.len().max(other.core.len());
+        for i in 0..len {
+            let (a, b) = (
+                self.core.get(i).copied().unwrap_or(0),
+                other.core.get(i).copied().unwrap_or(0),
+            );
+            if a != b {
+                return a.cmp(&b);
             }
-            false
         }
-        _ => false,
+        match (&self.pre, &other.pre) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(a), Some(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                        (Ok(x), Ok(y)) => x.cmp(&y),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        (Err(_), Err(_)) => x.cmp(y),
+                    };
+                    if order != Ordering::Equal {
+                        return order;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+        }
     }
 }
 
@@ -103,6 +145,25 @@ mod tests {
         assert_eq!(
             app_bundle_download_url("1.4.0"),
             "https://baucord.com/baucord-v1.4.0-macos.zip"
+        );
+    }
+
+    #[test]
+    fn a_release_is_newer_than_its_pre_releases_and_those_go_in_order() {
+        assert!(
+            is_newer("1.6.0", "1.6.0-rc.1"),
+            "the release over its candidate"
+        );
+        assert!(is_newer("1.6.0-rc.2", "1.6.0-rc.1"));
+        assert!(is_newer("1.6.0-rc.10", "1.6.0-rc.9"), "numbers as numbers");
+        assert!(is_newer("1.6.1-rc.1", "1.6.0"));
+        assert!(
+            !is_newer("1.6.0-rc.1", "1.6.0"),
+            "a candidate is not offered over the release"
+        );
+        assert!(
+            !is_newer("1.6.0+abc", "1.6.0"),
+            "build metadata is not a version"
         );
     }
 

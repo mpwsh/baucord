@@ -218,9 +218,7 @@ mod tests {
             let chunk: Vec<f32> = (0..n)
                 .map(|_| {
                     fed += 1;
-                    #[allow(clippy::cast_precision_loss)] // < 2^24
-                    let v = fed as f32 * STEP;
-                    v
+                    fed as f32 * STEP
                 })
                 .collect();
             source.push(&chunk);
