@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_file_references.sql"),
     include_str!("migrations/0007_drop_unused.sql"),
     include_str!("migrations/0008_recordings.sql"),
+    include_str!("migrations/0009_transcripts.sql"),
 ];
 
 /// The schema version this build produces.
@@ -411,7 +412,9 @@ impl Sqlite {
                           + (SELECT COUNT(*) FROM users u
                              WHERE u.avatar_blob = b.blob_id)
                           + (SELECT COUNT(*) FROM recordings r
-                             WHERE r.blob_id = b.blob_id) AS live
+                             WHERE r.blob_id = b.blob_id)
+                          + (SELECT COUNT(*) FROM recording_files f
+                             WHERE f.blob_id = b.blob_id) AS live
                      FROM blobs b)
                  WHERE refs != live",
             )?;
@@ -437,7 +440,8 @@ impl Sqlite {
             "SELECT (SELECT COUNT(*) FROM messages
                      WHERE blob_id = ?1 AND deleted_at IS NULL)
                   + (SELECT COUNT(*) FROM users WHERE avatar_blob = ?1)
-                  + (SELECT COUNT(*) FROM recordings WHERE blob_id = ?1)",
+                  + (SELECT COUNT(*) FROM recordings WHERE blob_id = ?1)
+                  + (SELECT COUNT(*) FROM recording_files WHERE blob_id = ?1)",
             params![blob_id],
             |r| r.get(0),
         )
@@ -785,9 +789,16 @@ impl Sqlite {
     /// # Errors
     /// `SQLite` failure.
     pub fn prune_recordings(&self, cutoff: WallMs) -> Result<Vec<[u8; 32]>, rusqlite::Error> {
+        // The WAVs and the transcripts' files (1.6.0), which go with
+        // their rows (ON DELETE CASCADE) and give their references up.
         let blobs: Vec<[u8; 32]> = {
             let mut stmt = self.conn.prepare(
-                "SELECT blob_id FROM recordings WHERE started_at < ?1 AND blob_id IS NOT NULL",
+                "SELECT blob_id FROM recordings WHERE started_at < ?1 AND blob_id IS NOT NULL
+                   AND stop_reason IS NOT NULL
+                 UNION ALL
+                 SELECT f.blob_id FROM recording_files f
+                   JOIN recordings r ON r.rec_id = f.rec_id
+                 WHERE r.started_at < ?1 AND r.stop_reason IS NOT NULL",
             )?;
             stmt.query_map(params![ordered(cutoff)], |r| r.get(0))?
                 .collect::<Result<_, _>>()?
@@ -2922,6 +2933,8 @@ pub struct RecordingState {
     pub access: HashMap<[u8; 32], std::collections::HashSet<UserId>>,
     /// Each finished recording's file.
     pub blob_of: HashMap<u64, [u8; 32]>,
+    /// Each transcribed recording's transcript files (1.6.0).
+    pub files_of: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,
 }
 
 /// Where recordings are spooled while they run: `recordings/` beside
@@ -3018,6 +3031,51 @@ impl Sqlite {
                 end.file.as_ref().map(|f| f.blob_id)
             ],
         )?;
+        tx.commit()
+    }
+
+    /// A recording's transcript (1.6.0): its files join the blob store,
+    /// one reference each, the row here.
+    ///
+    /// # Errors
+    /// `SQLite` failure.
+    pub fn add_recording_files(
+        &self,
+        rec_id: u64,
+        files: &[protocol::recording::TranscriptFile],
+        created_at: WallMs,
+    ) -> Result<(), rusqlite::Error> {
+        let tx = self.scope()?;
+        for file in files {
+            let size = i64::try_from(file.size).unwrap_or(i64::MAX);
+            // A row already there holds its reference already.
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO recording_files (rec_id, blob_id, name, mime, size)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    ordered(rec_id),
+                    file.blob_id,
+                    file.file_name,
+                    file.mime,
+                    size
+                ],
+            )?;
+            if added == 0 {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO blobs (blob_id, mime, size, name, created_by, created_at, refs)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, 1)
+                 ON CONFLICT(blob_id) DO UPDATE SET refs = refs + 1",
+                params![
+                    file.blob_id,
+                    file.mime,
+                    size,
+                    file.file_name,
+                    ordered(created_at)
+                ],
+            )?;
+        }
         tx.commit()
     }
 
@@ -3122,10 +3180,36 @@ impl Sqlite {
                 state.access.entry(blob).or_default();
             }
         }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT rec_id, blob_id, name, mime, size FROM recording_files
+                 ORDER BY rec_id, name",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    unordered(r.get(0)?),
+                    protocol::recording::TranscriptFile {
+                        blob_id: r.get(1)?,
+                        file_name: r.get(2)?,
+                        mime: r.get(3)?,
+                        size: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    },
+                ))
+            })? {
+                let (rec, file) = row?;
+                state.access.entry(file.blob_id).or_default();
+                state.files_of.entry(rec).or_default().push(file);
+            }
+        }
+        // Who may fetch: a recording's people, for its WAV and for its
+        // transcript's files.
         let mut stmt = self.conn.prepare(
             "SELECT r.blob_id, a.user_id FROM recording_access a
              JOIN recordings r ON r.rec_id = a.rec_id
-             WHERE r.blob_id IS NOT NULL",
+             WHERE r.blob_id IS NOT NULL
+             UNION ALL
+             SELECT f.blob_id, a.user_id FROM recording_access a
+             JOIN recording_files f ON f.rec_id = a.rec_id",
         )?;
         for row in stmt.query_map([], |r| {
             Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, UserId>(1)?))
@@ -3623,6 +3707,78 @@ mod tests {
             )
             .expect("prune");
         assert_eq!(removed, 0);
+    }
+
+    /// A transcript's files (1.6.0) are the recording's: its people may
+    /// fetch them, they count as references, and they go with it.
+    #[test]
+    fn a_transcript_belongs_to_its_recording() {
+        let db = memory();
+        let (ana, bo) = ([3u8; 32], [4u8; 32]);
+        for (user, name) in [(ana, "ana"), (bo, "bo")] {
+            db.conn
+                .execute(
+                    "INSERT INTO users (user_id, name, created_at, last_seen) VALUES (?1, ?2, 0, 0)",
+                    params![user, name],
+                )
+                .expect("user");
+        }
+        db.insert_recording(&RecordingRow {
+            rec_id: 9,
+            channel: "Faceit".into(),
+            started_at: 1_000,
+            started_by: Some(ana),
+            starter: "ana".into(),
+            sample_rate: 48_000,
+        })
+        .expect("recording");
+        db.grant_recording(9, &[ana, bo]).expect("grant");
+        let wav = [0xAA; 32];
+        db.finish_recording(&RecordingEnd {
+            rec_id: 9,
+            duration_ms: 60_000,
+            stopped_by: Some(ana),
+            reason: protocol::recording::RecordingStopReason::Stopped,
+            file: Some(RecordingFile {
+                blob_id: wav,
+                size: 100,
+                name: "Faceit.wav".into(),
+                created_at: 2_000,
+            }),
+        })
+        .expect("finish");
+        let files: Vec<protocol::recording::TranscriptFile> = [(0xB1, "txt"), (0xB2, "json")]
+            .iter()
+            .map(|(b, ext)| protocol::recording::TranscriptFile {
+                blob_id: [*b; 32],
+                file_name: format!("Faceit.{ext}"),
+                mime: "text/plain".into(),
+                size: 10,
+            })
+            .collect();
+        db.add_recording_files(9, &files, 3_000).expect("files");
+        // Twice is once.
+        db.add_recording_files(9, &files[..1], 3_000)
+            .expect("again");
+
+        let state = db.recording_state().expect("state");
+        assert_eq!(state.files_of[&9].len(), 2);
+        for f in &files {
+            assert_eq!(state.access[&f.blob_id], [ana, bo].into_iter().collect());
+            assert_eq!(db.count_blob_refs(&f.blob_id).expect("count"), 1);
+        }
+        assert_eq!(
+            db.recount_blob_refs().expect("recount"),
+            0,
+            "every count right"
+        );
+
+        // Past retention, the recording and its transcript go together.
+        let gone = db.prune_recordings(10_000).expect("prune");
+        assert_eq!(gone.len(), 3, "{gone:?}");
+        let state = db.recording_state().expect("state");
+        assert!(state.files_of.is_empty());
+        assert!(state.access.is_empty());
     }
 
     #[test]

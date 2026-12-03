@@ -1,4 +1,4 @@
-//! A recording's transcript (1.5.2): what each speaker said and when,
+//! A recording's transcript (1.6.0): what each speaker said and when,
 //! made into turns, and written as JSON (everything, for programs and
 //! LLMs), plain text (one line per turn) and `WebVTT` (captions to play
 //! against the recording).

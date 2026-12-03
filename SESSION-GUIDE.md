@@ -65,7 +65,7 @@ options are nightly-only (a stable `cargo fmt` applies the rest).
   `cargo test -p protocol -p transport -p server` (86, 45 and 51 + 88
   e2e on 2026-10-09, all green), plus `-p audio`, `-p client`,
   `-p app-core`, `-p i18n` as touched.
-- **The server's transcription (1.5.2, feature `transcribe`)** pulls in
+- **The server's transcription (1.6.0, feature `transcribe`)** pulls in
   ONNX Runtime through `ort`, whose build script downloads a prebuilt
   library from `cdn.pyke.io` — which the sandbox's proxy refuses. Here:
   `pip download --no-deps onnxruntime==1.24.2` (the version ort

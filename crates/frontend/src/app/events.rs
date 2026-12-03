@@ -1205,6 +1205,9 @@ impl AppState {
             NetworkMessage::RecordingDenied { reason, .. } => self.take_recording_denied(reason),
             NetworkMessage::RecordingReady { item } => self.take_recording_ready(&item),
             NetworkMessage::Recordings { items, more } => self.take_recordings(&items, more),
+            NetworkMessage::RecordingTranscript { rec_id, files } => {
+                self.take_recording_transcript(rec_id, files);
+            }
             NetworkMessage::DownloadProgress { blob_id, pct } => {
                 self.download_progress(blob_id, pct);
             }

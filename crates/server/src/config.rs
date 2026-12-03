@@ -50,7 +50,7 @@ pub struct RecordingSettings {
     /// Files are deleted this many days after recording; 0 keeps them
     /// forever.
     pub retain_days: u32,
-    /// Also write a transcript of each recording (1.5.2): what each
+    /// Also write a transcript of each recording (1.6.0): what each
     /// person said and when, with who talked over whom, as JSON, text
     /// and `WebVTT` in `transcripts/` beside `blobs/`, kept as long as the
     /// recordings. Speech to text runs on this server (Parakeet, about

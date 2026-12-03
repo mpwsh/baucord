@@ -255,6 +255,8 @@ const SERVER_MESSAGE: &[Row] = &[
     ("CameraKeyframeRequested", 2, Some((2, 0xd812_33f1))),
     ("CameraHealth", 10, Some((10, 0x4a61_4542))),
     ("ConversationPreviews", 2, Some((37, 0x8faf_55f6))),
+    // 1.6.0
+    ("RecordingTranscript", 3, Some((40, 0x4ffe_3a0b))),
 ];
 
 #[rustfmt::skip]
@@ -604,6 +606,8 @@ const RECORDING_DENY_REASON: &[Row] = &[
 const RECORDING_ITEM: Row = ("RecordingItem", 42, Some((45, 0x81cf_76f5)));
 #[rustfmt::skip]
 const DM_PREVIEW: Row = ("DmPreview", 34, Some((35, 0x7d26_6829)));
+#[rustfmt::skip]
+const TRANSCRIPT_FILE: Row = ("TranscriptFile", 35, Some((37, 0x38e1_a24e)));
 
 #[test]
 fn every_wire_struct_keeps_its_layout() {
@@ -639,6 +643,8 @@ fn every_wire_struct_keeps_its_layout() {
     // 1.5, kept apart from the shipped table.
     check_struct::<RecordingItem>(&RECORDING_ITEM);
     check_struct::<DmPreview>(&DM_PREVIEW);
+    // 1.6.0
+    check_struct::<TranscriptFile>(&TRANSCRIPT_FILE);
 }
 
 /// The server sends a message only to a session that announced the

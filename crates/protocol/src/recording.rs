@@ -119,6 +119,22 @@ impl RecordingDenyReason {
     }
 }
 
+/// One file of a recording's transcript (1.6.0): the JSON (every word's
+/// time, for programs and LLMs), the text (one line per turn) or the
+/// `WebVTT` captions. A blob only the recording's recipients may fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptFile {
+    /// The file.
+    pub blob_id: BlobId,
+    /// `General_2026-11-12_21-04-33Z_1h05m00s.txt`: the recording's
+    /// name with the file's extension.
+    pub file_name: String,
+    /// `application/json`, `text/plain; charset=utf-8` or `text/vtt`.
+    pub mime: String,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
 /// One recording as its recipient sees it: a card in their "Server"
 /// conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

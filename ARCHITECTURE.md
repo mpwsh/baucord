@@ -486,29 +486,36 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   general file retention never takes them; `recording.retain_days`
   prunes the rows (0 keeps them for good). A recording's bytes are
   served to its participants alone (`may_fetch`, also on `FetchBlob`).
-- **Transcripts** (1.5.2, `recording.transcribe`, cargo feature
+- **Transcripts** (1.6.0, `recording.transcribe`, cargo feature
   `transcribe`, on by default; `recorder/transcribe.rs`,
-  `recorder/transcript.rs`). A transcribed recording's mixer keeps each
-  speaker's decoded audio apart as it places it (`Mixer::tap`); the
-  recorder thread hands it, with its timeline position, to the
-  `transcriber` thread on an unbounded queue (late, never incomplete).
-  That thread uses ramble-core (`default-features = false, features =
-  ["stt"]`: no microphone, no cpal): per speaker a 16 kHz resampler and
-  a Silero segmenter (cut at 12 s), one Parakeet `Transcriber` for every
-  speaker and recording (word timestamps). A gap in a speaker's audio
-  (they send nothing while silent) is fed as up to 1.2 s of silence,
-  enough to close the segment, and a longer one is skipped and noted
+  `recorder/transcript.rs`, bit `TRANSCRIPTS`, migration 9). A
+  transcribed recording's mixer keeps each speaker's decoded audio
+  apart as it places it (`Mixer::tap`); the recorder thread hands it,
+  with its timeline position, to the `transcriber` thread on an
+  unbounded queue (late, never incomplete). That thread uses
+  ramble-core (`default-features = false, features = ["stt"]`: no
+  microphone, no cpal): per speaker a 16 kHz resampler and a Silero
+  segmenter (cut at 12 s), one Parakeet `Transcriber` for every speaker
+  and recording (word timestamps). A gap in a speaker's audio (they
+  send nothing while silent) is fed as up to 1.2 s of silence, enough
+  to close the segment, and a longer one is skipped and noted
   (`Voice::jumps`), so word times map back to the recording's clock.
-  At the end the tick sends the speakers' names and the file stem
-  (`TranscriptOrder`); the pieces become turns (a speaker's pause under
-  1 s or no one else starting keeps a turn), overlaps are computed, and
-  `transcripts/<rec_id>-<channel_date_length>.{json,txt,vtt}` are
-  written beside `recordings/`; the same thread deletes those older
-  than `recording.retain_days`. Models load with the first transcribed
-  recording (`models::ensure`, into `RAMBLE_MODELS_DIR`, the image sets
+  At the end the tick sends the speakers' names (`TranscriptOrder`);
+  the pieces become turns (a speaker's pause under 1 s, with no one
+  else starting, keeps a turn), overlaps are computed, and the `.txt`,
+  `.json` and `.vtt` (named as the WAV) are written to the spool and
+  moved into the blob store; `RecEvent::Transcript` tells the tick,
+  which stores them (`recording_files`, one reference each), lets the
+  recording's people alone fetch them (`recording_access`), and sends
+  `RecordingTranscript` to those online — after `RecordingReady`, held
+  back if the transcript was first. A listed recording's transcript is
+  sent just before the `Recordings` page, so the app shows its three
+  cards under the recording's card; "Remove from my list" on any of
+  them removes the recording and its transcript. Retention deletes them
+  with the recording. Models load with the first transcribed recording
+  (`models::ensure`, into `RAMBLE_MODELS_DIR`, the image sets
   `/app/data/models`) and unload 5 minutes after the last. A parked
-  recording (shutdown) has no transcript. Nothing goes to clients yet:
-  no protocol change.
+  recording (shutdown) or one where nobody was heard has no transcript.
 - **Streamed downloads** (`server/downloads.rs`, bit `LARGE_BLOBS`):
   `FetchBlobFrom { blob_id, offset }` answers with `BlobPart`s of one
   256 KiB piece at a time, read by the persistence thread

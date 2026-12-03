@@ -1356,11 +1356,17 @@ Nothing run on a device or against a real server.
   not green or pink [CAM-1, 1.5.2].
 - [ ] **new** Server image (Debian 13) with `recording.transcribe: true`:
   it starts; the first transcribed recording logs the model download
-  and `transcriber: speech model ready`; when it stops,
-  `transcripts/` beside `recordings/` holds its `.json`, `.txt` and
-  `.vtt`, with each person's lines under their name and crosstalk as
-  `(over …)`; 5 minutes later the log says the model was unloaded.
-  A recording stopped by `docker compose restart` has none [1.5.2].
+  and `transcriber: speech model ready`; when it stops, everyone who
+  was in it gets the recording from Server and, a little later, three
+  cards under it — `.txt`, `.json`, `.vtt`, named as the WAV — with a
+  toast. Each saves; the text has each person's lines under their name
+  and crosstalk as `(over …)`; the captions play with the WAV in VLC.
+  Someone who wasn't in it cannot fetch them. Reopen the app: the
+  three cards are under their recording again. "Remove from my list"
+  on any of them removes the recording and its transcript. A 1.5.1
+  app gets the recording alone. 5 minutes later the log says the model
+  was unloaded. A recording stopped by `docker compose restart` has
+  no transcript [1.6.0].
 - [ ] **new** Channel view, someone sharing with their camera on: their
   tile shows the camera and **Live**. Click Live: their stream opens
   with their camera in a box at the top right; their tile turns to

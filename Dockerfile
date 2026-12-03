@@ -5,7 +5,7 @@
 ARG RUST_VERSION=1.95
 # Debian 13 (trixie), like the runtime image below: builder and runtime
 # share one glibc (2.41), so nothing built here asks for more than the
-# runtime has (review 2026-10, P2-28). Debian 13 since 1.5.2: ONNX
+# runtime has (review 2026-10, P2-28). Debian 13 since 1.6.0: ONNX
 # Runtime, linked in for transcripts, needs glibc 2.38 (its
 # `__isoc23_strtol` family), which Debian 12's 2.36 lacks. The builder
 # also needs OpenSSL's headers: ort's build script downloads ONNX
@@ -60,7 +60,7 @@ FROM gcr.io/distroless/cc-debian13
 COPY --from=builder --chown=10000:10000 /app/target/deploy/server /app/server
 WORKDIR /app
 USER 10000
-# Transcripts (recording.transcribe, 1.5.2): the speech models are
+# Transcripts (recording.transcribe, 1.6.0): the speech models are
 # downloaded here the first time (about 670 MB), into the mounted data
 # folder, so they survive an update. ONNX Runtime is linked into the
 # binary; the build downloads it (ort's prebuilt library).

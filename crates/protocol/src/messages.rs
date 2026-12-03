@@ -1470,6 +1470,16 @@ pub enum ServerMessage {
     /// Right after `Conversations`: the newest line of each, for the
     /// inbox's second line.
     ConversationPreviews { previews: Vec<DmPreview> },
+
+    // ── 1.6.0: transcripts (feature bit `TRANSCRIPTS`) ──────────────
+    /// A recording's transcript, from Server: when it is written (after
+    /// `RecordingReady`, maybe long after), and for each recording
+    /// listed in `Recordings` that has one, right after it. Only to the
+    /// recording's people, who alone may fetch these files.
+    RecordingTranscript {
+        rec_id: u64,
+        files: Vec<crate::recording::TranscriptFile>,
+    },
 }
 
 /// Why a DM was not sent (spec §6).
@@ -1822,7 +1832,8 @@ impl ServerMessage {
             | ServerMessage::CameraStarted { .. }
             | ServerMessage::CameraStopped { .. }
             | ServerMessage::CameraDenied { .. }
-            | ServerMessage::ConversationPreviews { .. } => Lane::Control,
+            | ServerMessage::ConversationPreviews { .. }
+            | ServerMessage::RecordingTranscript { .. } => Lane::Control,
         }
     }
 
@@ -1923,6 +1934,7 @@ impl ServerMessage {
             | ServerMessage::CameraKeyframeRequested { .. }
             | ServerMessage::CameraHealth { .. } => features::CAMERA,
             ServerMessage::ConversationPreviews { .. } => features::DM_PREVIEW,
+            ServerMessage::RecordingTranscript { .. } => features::TRANSCRIPTS,
         }
     }
 }

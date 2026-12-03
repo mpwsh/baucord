@@ -374,6 +374,10 @@ pub struct ChatServer {
     recording_access: HashMap<protocol::BlobId, HashSet<UserId>>,
     /// Each finished recording's file.
     recording_blob_of: HashMap<u64, protocol::BlobId>,
+    /// Each transcribed recording's transcript files (1.6.0).
+    recording_files: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,
+    /// Transcripts done before their recording's WAV: handed out with it.
+    early_transcripts: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,
     next_rec_id: u64,
     /// The channels being recorded, by wire id: the voice relay's tap.
     tapped: HashSet<u16>,
@@ -546,6 +550,8 @@ impl ChatServer {
             finishing: HashMap::new(),
             recording_access: startup.recordings.access,
             recording_blob_of: startup.recordings.blob_of,
+            recording_files: startup.recordings.files_of,
+            early_transcripts: HashMap::new(),
             next_rec_id: startup.recordings.next_rec_id,
             tapped: HashSet::new(),
             blobs_dir: startup.blobs_dir,

@@ -85,6 +85,9 @@ pub const CAMERA: u64 = 1 << 23;
 /// The newest line of each DM with the conversation list (1.5):
 /// `ConversationPreviews`, for the Messages inbox.
 pub const DM_PREVIEW: u64 = 1 << 24;
+/// A recording's transcript (1.6.0, [`crate::recording::TranscriptFile`]):
+/// `RecordingTranscript`, its files delivered by Server after the WAV.
+pub const TRANSCRIPTS: u64 = 1 << 25;
 
 /// What a 1.0 client can do.
 pub const CLIENT_1_0: u64 = TELEMETRY | IDENTITY;
@@ -113,7 +116,8 @@ pub const CLIENT_1_1: u64 = CLIENT_1_0
     | RECORDING
     | LARGE_BLOBS
     | CAMERA
-    | DM_PREVIEW;
+    | DM_PREVIEW
+    | TRANSCRIPTS;
 /// What a 1.1 server offers: keys are the login, invites the door,
 /// roles decide what a session may do, and it keeps history.
 pub const SERVER_1_1: u64 = TELEMETRY
@@ -139,7 +143,8 @@ pub const SERVER_1_1: u64 = TELEMETRY
     | RECORDING
     | LARGE_BLOBS
     | CAMERA
-    | DM_PREVIEW;
+    | DM_PREVIEW
+    | TRANSCRIPTS;
 
 /// Bits both sides announced.
 #[must_use]

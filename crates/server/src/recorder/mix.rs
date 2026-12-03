@@ -16,7 +16,7 @@
 //! handed out [`HOLD`] behind the newest arrival, so memory stays
 //! constant however long the recording runs.
 //!
-//! With [`Mixer::tap`] on (a transcribed recording, 1.5.2), each
+//! With [`Mixer::tap`] on (a transcribed recording, 1.6.0), each
 //! speaker's decoded audio is also kept apart, where it was placed, for
 //! [`Mixer::take_tapped`] to hand to the transcriber.
 
@@ -423,8 +423,9 @@ fn limit(v: i32) -> i16 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use protocol::pack_voice_with_flags;
+
+    use super::*;
 
     const RATE: u32 = 48_000;
     const FRAME: usize = 960;

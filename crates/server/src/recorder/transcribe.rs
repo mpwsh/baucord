@@ -1,4 +1,4 @@
-//! The transcriber (1.5.2, feature `transcribe`): a recording's voices,
+//! The transcriber (1.6.0, feature `transcribe`): a recording's voices,
 //! one speaker at a time, through ramble-core into a transcript.
 //!
 //! The recorder thread's mixer already decodes every speaker apart
@@ -11,8 +11,9 @@
 //! goes through Parakeet ([`Transcriber`], one model for every speaker
 //! and recording, `&mut`, so one at a time) and comes back with each
 //! word's time. When the recording closes, its pieces become a
-//! [`Transcript`] written beside the others as `.json`, `.txt` and
-//! `.vtt`.
+//! [`Transcript`], written as `.json`, `.txt` and `.vtt` into the blob
+//! store; the tick hears of them ([`RecEvent::Transcript`]), records
+//! them and hands them to the recording's people.
 //!
 //! A speaker sends nothing while silent (the client stops at the end of
 //! a talk spurt), so a gap in their audio is silence: up to
@@ -30,16 +31,18 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use log::{info, warn};
+use protocol::recording::TranscriptFile;
 use protocol::ClientId;
 use ramble_core::segmenter::{best_vad, smoothed, Segment, Segmenter, To16k, RATE as STT_RATE};
 use ramble_core::{models, Transcriber};
 
 use super::transcript::{About, Piece, Speaker, Transcript};
+use super::RecEvent;
 
 /// A speaker who never pauses is cut here: short enough for a line to
 /// come every few seconds, long enough for Parakeet to have context.
@@ -58,12 +61,12 @@ pub const MODEL: &str = "parakeet-tdt-0.6b-v3 int8 (ramble-core)";
 pub struct Closing {
     pub about: About,
     pub speakers: Vec<Speaker>,
-    /// Where the files go.
-    pub dir: PathBuf,
-    /// Their name, without the extension.
+    /// The blob store the files go into.
+    pub blobs: PathBuf,
+    /// Where they are written first (the recordings' spool).
+    pub spool: PathBuf,
+    /// Their name, without the extension: the recording's.
     pub stem: String,
-    /// Files there older than this many days are deleted (0: kept).
-    pub retain_days: u32,
 }
 
 enum Job {
@@ -90,14 +93,20 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Start the thread.
+    /// Start the thread; what it finishes is said on `events`.
     #[must_use]
-    pub fn start() -> Option<Self> {
+    pub fn start(events: Sender<RecEvent>) -> Option<Self> {
         let (tx, rx) = unbounded();
         match std::thread::Builder::new()
             .name("transcriber".into())
-            .spawn(move || Worker::default().run(&rx))
-        {
+            .spawn(move || {
+                Worker {
+                    model: None,
+                    recs: HashMap::new(),
+                    events,
+                }
+                .run(&rx);
+            }) {
             Ok(_) => Some(Self { tx }),
             Err(e) => {
                 warn!("the transcriber thread did not start: {e}");
@@ -220,10 +229,10 @@ struct Rec {
     busy: Duration,
 }
 
-#[derive(Default)]
 struct Worker {
     model: Option<Transcriber>,
     recs: HashMap<u64, Rec>,
+    events: Sender<RecEvent>,
 }
 
 impl Worker {
@@ -412,68 +421,51 @@ impl Worker {
             return;
         }
         let transcript = Transcript::build(&closing.about, &closing.speakers, rec.pieces);
-        match write_files(&closing, &transcript) {
-            Ok(path) => info!(
-                "transcriber: recording {rec_id}: {} turns from {} segments ({} failed), \
-                 {:.0} s of speech in {:.1?}; written to {}",
-                transcript.turns.len(),
-                rec.segments,
-                rec.errors,
-                rec.speech_secs,
-                rec.busy,
-                path.display()
-            ),
-            Err(e) => warn!("transcriber: recording {rec_id}: could not write the transcript: {e}"),
+        info!(
+            "transcriber: recording {rec_id}: {} turns from {} segments ({} failed), \
+             {:.0} s of speech in {:.1?}",
+            transcript.turns.len(),
+            rec.segments,
+            rec.errors,
+            rec.speech_secs,
+            rec.busy,
+        );
+        if transcript.turns.is_empty() {
+            info!("transcriber: recording {rec_id}: nobody was heard; no transcript");
+            return;
         }
-        if closing.retain_days > 0 {
-            sweep(
-                &closing.dir,
-                Duration::from_secs(u64::from(closing.retain_days) * 86_400),
-            );
+        match store_files(&closing, &transcript) {
+            Ok(files) => {
+                let _ = self.events.send(RecEvent::Transcript { rec_id, files });
+            }
+            Err(e) => warn!("transcriber: recording {rec_id}: could not store the transcript: {e}"),
         }
     }
 }
 
-/// The transcript's three files; the JSON's path.
-fn write_files(closing: &Closing, transcript: &Transcript) -> std::io::Result<PathBuf> {
-    fs::create_dir_all(&closing.dir)?;
-    let mut json = PathBuf::new();
-    for (ext, body) in [
-        ("json", transcript.to_json()),
-        ("txt", transcript.to_text()),
-        ("vtt", transcript.to_vtt()),
+/// The transcript's three files, written to the spool and moved into
+/// the blob store under their hash.
+fn store_files(closing: &Closing, transcript: &Transcript) -> std::io::Result<Vec<TranscriptFile>> {
+    fs::create_dir_all(&closing.spool)?;
+    let mut files = Vec::new();
+    for (ext, mime, body) in [
+        ("txt", "text/plain; charset=utf-8", transcript.to_text()),
+        ("json", "application/json", transcript.to_json()),
+        ("vtt", "text/vtt", transcript.to_vtt()),
     ] {
-        let path = closing.dir.join(format!("{}.{ext}", closing.stem));
-        let part = closing.dir.join(format!("{}.{ext}.part", closing.stem));
+        let part = closing
+            .spool
+            .join(format!("{}-transcript.{ext}.part", closing.about.rec_id));
         fs::write(&part, body)?;
-        fs::rename(&part, &path)?;
-        if ext == "json" {
-            json = path;
-        }
+        let (blob_id, size) = super::wav::move_to_blobs(&part, &closing.blobs)?;
+        files.push(TranscriptFile {
+            blob_id,
+            file_name: format!("{}.{ext}", closing.stem),
+            mime: mime.to_string(),
+            size,
+        });
     }
-    Ok(json)
-}
-
-/// Transcripts older than `keep` go, as their recordings do.
-fn sweep(dir: &Path, keep: Duration) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > keep);
-        if old && fs::remove_file(entry.path()).is_ok() {
-            info!(
-                "transcriber: deleted {} (past retention)",
-                entry.path().display()
-            );
-        }
-    }
+    Ok(files)
 }
 
 #[cfg(test)]

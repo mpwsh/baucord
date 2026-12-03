@@ -34,7 +34,7 @@ rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
 opus = "0.4"
 # `server backup` archives the database snapshot and the blobs directory.
 tar = "0.4.46"
-# Transcripts of recordings (1.5.2, feature `transcribe`): voice
+# Transcripts of recordings (1.6.0, feature `transcribe`): voice
 # activity, the 16 kHz resampler and Parakeet speech to text, without
 # ramble's microphone (no cpal, no audio-device library). ONNX Runtime
 # comes in through `ort`, which downloads its prebuilt library while

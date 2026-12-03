@@ -12,11 +12,17 @@
 //! streamed download written to disk as it comes, not a blob held in
 //! memory — an hour is a third of a gigabyte.
 //!
+//! A transcribed recording's transcript (1.6.0) follows as three more
+//! cards under it — text, JSON and captions — saved the same way. The
+//! server sends a listed recording's transcript before the list, so its
+//! cards land right under their recording; a live one, written after
+//! the WAV, lands at the end.
+//!
 //! A child of `app`: everything private to `AppState` is in reach
 //! through `super::*`, so these are the same methods, only filed.
 
 use client::protocol::recording::{
-    clock_label, RecordingDenyReason, RecordingItem, RecordingStopReason,
+    clock_label, RecordingDenyReason, RecordingItem, RecordingStopReason, TranscriptFile,
 };
 
 #[allow(clippy::wildcard_imports)]
@@ -24,6 +30,12 @@ use super::*;
 
 /// The "Server" conversation's key: no account has it.
 pub(crate) const SERVER_CONV_KEY: client::UserId = [0xFE; 32];
+
+/// A transcript card's id in the "Server" conversation: apart from the
+/// recordings' own ids (their `rec_id`).
+fn transcript_card_id(rec_id: u64, index: usize) -> u64 {
+    (1 << 62) | (rec_id << 2) | (index as u64 & 3)
+}
 
 /// A recording running in a channel, as this session knows it.
 #[derive(Debug, Clone)]
@@ -45,6 +57,11 @@ pub(crate) struct Live {
     pub more: bool,
     /// Streamed downloads in progress: the file and where its card is.
     pub downloads: HashMap<[u8; 32], (String, u64)>,
+    /// Transcript files shown, by their blob: their recording, name and
+    /// size (1.6.0).
+    pub transcript_files: HashMap<[u8; 32], (u64, String, u64)>,
+    /// Transcripts that came before their recording's card.
+    pub waiting_transcripts: HashMap<u64, Vec<TranscriptFile>>,
 }
 
 fn since(elapsed_ms: u64) -> Instant {
@@ -342,6 +359,81 @@ impl AppState {
             app.push_system_here(&line);
             app.push_file_here(&meta, file);
         });
+        if let Some(files) = self.session.live.waiting_transcripts.remove(&item.rec_id) {
+            self.push_transcript_cards(item, &files);
+        }
+    }
+
+    /// A recording's transcript files, as cards under a line saying
+    /// what they are.
+    fn push_transcript_cards(&mut self, item: &RecordingItem, files: &[TranscriptFile]) {
+        let fresh: Vec<&TranscriptFile> = files
+            .iter()
+            .filter(|f| !self.session.live.transcript_files.contains_key(&f.blob_id))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        for f in &fresh {
+            self.session
+                .live
+                .transcript_files
+                .insert(f.blob_id, (item.rec_id, f.file_name.clone(), f.size));
+        }
+        let rec_id = item.rec_id;
+        let started_at = item.started_at;
+        let channel = item.channel.clone();
+        self.with_conversation(Some(SERVER_CONV_KEY), |app| {
+            app.push_system_here(&t!(
+                "recording-transcript-card",
+                "channel" => channel.as_str()
+            ));
+            for (i, f) in fresh.iter().enumerate() {
+                let meta = Meta {
+                    id: transcript_card_id(rec_id, i),
+                    ts: format_wall_time(started_at),
+                    ts_ms: started_at,
+                    day: local_day(started_at),
+                    user: t!("server-conv"),
+                    author: None,
+                    own: false,
+                    pending: false,
+                };
+                app.push_file_here(
+                    &meta,
+                    app_core::chat::FileMeta {
+                        blob: f.blob_id,
+                        name: f.file_name.clone(),
+                        mime: f.mime.clone(),
+                        size: u32::try_from(f.size).unwrap_or(u32::MAX),
+                    },
+                );
+            }
+        });
+    }
+
+    /// A recording's transcript (1.6.0): under its card, or kept until
+    /// the card comes (a listed recording's is sent before the list).
+    pub(super) fn take_recording_transcript(&mut self, rec_id: u64, files: Vec<TranscriptFile>) {
+        let item = self
+            .session
+            .live
+            .items
+            .values()
+            .find(|i| i.rec_id == rec_id)
+            .cloned();
+        let Some(item) = item else {
+            self.session.live.waiting_transcripts.insert(rec_id, files);
+            return;
+        };
+        let known = files
+            .iter()
+            .all(|f| self.session.live.transcript_files.contains_key(&f.blob_id));
+        self.push_transcript_cards(&item, &files);
+        if !known {
+            let notice = t!("recording-transcript-ready", "channel" => item.channel.as_str());
+            self.show_toast(ToastKind::Success, &notice);
+        }
     }
 
     fn note_unseen(&mut self, items: &[RecordingItem]) {
@@ -393,11 +485,49 @@ impl AppState {
             .ok();
     }
 
-    /// "Remove from my list" on a recording's card.
+    /// "Remove from my list" on a recording's card, or on one of its
+    /// transcript's: the recording and its transcript go together.
     pub(super) fn remove_recording(&mut self, blob: [u8; 32]) {
+        let blob = match self.session.live.transcript_files.get(&blob) {
+            Some(&(rec_id, _, _)) => {
+                let Some(wav) = self
+                    .session
+                    .live
+                    .items
+                    .values()
+                    .find(|i| i.rec_id == rec_id)
+                    .map(|i| i.blob_id)
+                else {
+                    return;
+                };
+                wav
+            }
+            None => blob,
+        };
         let Some(item) = self.session.live.items.remove(&blob) else {
             return;
         };
+        let transcript: Vec<[u8; 32]> = self
+            .session
+            .live
+            .transcript_files
+            .iter()
+            .filter(|(_, (rec, _, _))| *rec == item.rec_id)
+            .map(|(b, _)| *b)
+            .collect();
+        for b in &transcript {
+            self.session.live.transcript_files.remove(b);
+        }
+        let card_ids: Vec<u64> = (0..transcript.len())
+            .map(|i| transcript_card_id(item.rec_id, i))
+            .collect();
+        self.with_conversation(Some(SERVER_CONV_KEY), |app| {
+            for id in card_ids {
+                if let Some(delta) = app.history.delete_message(id) {
+                    app.sync_range(&delta);
+                }
+            }
+        });
         self.network
             .tx
             .send(NetworkControl::Send(ClientMessage::RemoveRecording {
@@ -421,10 +551,11 @@ impl AppState {
         self.history.file_at(index).map(|f| f.blob)
     }
 
-    /// Whether `blob` is one of our recordings (its card saves through
-    /// a streamed download).
+    /// Whether `blob` is one of our recordings or one of their
+    /// transcripts' files (its card saves through a streamed download).
     pub(super) fn is_recording(&self, blob: &[u8; 32]) -> bool {
         self.session.live.items.contains_key(blob)
+            || self.session.live.transcript_files.contains_key(blob)
     }
 
     // ── Streamed saves ──────────────────────────────────────────────
@@ -443,6 +574,13 @@ impl AppState {
             .items
             .get(&blob)
             .map(|i| (i.file_name.clone(), i.size))
+            .or_else(|| {
+                self.session
+                    .live
+                    .transcript_files
+                    .get(&blob)
+                    .map(|(_, name, size)| (name.clone(), *size))
+            })
         else {
             return;
         };

@@ -10,7 +10,7 @@
 //! never wakes. A full packet queue drops and counts — voice is never
 //! delayed for a recording.
 //!
-//! A recording opened with `transcribe` (1.5.2, feature `transcribe`)
+//! A recording opened with `transcribe` (1.6.0, feature `transcribe`)
 //! also hands each speaker's decoded audio to the transcriber thread
 //! ([`transcribe`]), which this thread starts with the first one; its
 //! queue is unbounded, so a transcript is late rather than incomplete.
@@ -39,15 +39,17 @@ pub fn spool_path(spool: &Path, rec_id: u64) -> PathBuf {
     spool.join(format!("{rec_id}.wav.part"))
 }
 
-/// What a transcript needs from the tick at the end (1.5.2): who was
+/// What a transcript needs from the tick at the end (1.6.0): who was
 /// there by name, and where its files go.
 #[derive(Debug, Clone)]
 pub struct TranscriptOrder {
     pub about: transcript::About,
     pub speakers: Vec<transcript::Speaker>,
-    pub dir: PathBuf,
+    /// The blob store, and the spool the files are written in first.
+    pub blobs: PathBuf,
+    pub spool: PathBuf,
+    /// The files' name without the extension: the recording's.
     pub stem: String,
-    pub retain_days: u32,
 }
 
 enum Control {
@@ -93,6 +95,11 @@ pub enum RecEvent {
     WriteFailed { rec_id: u64, error: String },
     /// Nothing could be made of it.
     Failed { rec_id: u64, error: String },
+    /// Its transcript is in the blob store (1.6.0).
+    Transcript {
+        rec_id: u64,
+        files: Vec<protocol::recording::TranscriptFile>,
+    },
 }
 
 /// The tick's handle. Every method returns at once.
@@ -297,13 +304,14 @@ struct Scribe {
 }
 
 impl Scribe {
-    /// A recording to transcribe; whether it will be.
+    /// A recording to transcribe; whether it will be. What the
+    /// transcriber finishes is said on `events`.
     #[cfg_attr(not(feature = "transcribe"), allow(clippy::unused_self))]
-    fn open(&mut self, rec_id: u64, rate: u32) -> bool {
+    fn open(&mut self, rec_id: u64, rate: u32, events: &Sender<RecEvent>) -> bool {
         #[cfg(feature = "transcribe")]
         {
             if self.handle.is_none() {
-                self.handle = transcribe::Handle::start();
+                self.handle = transcribe::Handle::start(events.clone());
             }
             if let Some(h) = &self.handle {
                 h.open(rec_id, rate);
@@ -313,7 +321,7 @@ impl Scribe {
         }
         #[cfg(not(feature = "transcribe"))]
         {
-            let _ = (rec_id, rate);
+            let _ = (rec_id, rate, events);
             warn!("recording {rec_id}: no transcript: this server was built without transcription");
             false
         }
@@ -340,9 +348,9 @@ impl Scribe {
                 order.map(|o| transcribe::Closing {
                     about: o.about,
                     speakers: o.speakers,
-                    dir: o.dir,
+                    blobs: o.blobs,
+                    spool: o.spool,
                     stem: o.stem,
-                    retain_days: o.retain_days,
                 }),
             );
         }
@@ -367,7 +375,7 @@ fn run(control: &Receiver<Control>, packets: &Receiver<Packet>, events: &Sender<
                         }
                     };
                     if writer.is_some() {
-                        let transcribed = transcribe && scribe.open(rec_id, rate);
+                        let transcribed = transcribe && scribe.open(rec_id, rate, events);
                         let mixer = mix::Mixer::new(rate);
                         open.insert(rec_id, Open {
                             mixer: if transcribed { mixer.tap() } else { mixer },

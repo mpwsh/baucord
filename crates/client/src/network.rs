@@ -731,6 +731,11 @@ pub enum NetworkMessage {
         items: Vec<protocol::recording::RecordingItem>,
         more: bool,
     },
+    /// A recording's transcript files (1.6.0).
+    RecordingTranscript {
+        rec_id: u64,
+        files: Vec<protocol::recording::TranscriptFile>,
+    },
     /// A streamed download moved (`DownloadBlob`), 0–100.
     DownloadProgress {
         blob_id: protocol::BlobId,
@@ -2425,6 +2430,10 @@ impl NetworkClient {
             ServerMessage::Recordings { items, more } => {
                 self.message_queue
                     .push(NetworkMessage::Recordings { items, more });
+            }
+            ServerMessage::RecordingTranscript { rec_id, files } => {
+                self.message_queue
+                    .push(NetworkMessage::RecordingTranscript { rec_id, files });
             }
             ServerMessage::BlobPart {
                 blob_id,

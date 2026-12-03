@@ -443,6 +443,13 @@ pub enum Command {
         user: UserId,
         up_to: u64,
     },
+    // ── 1.6.0: transcripts (migration 9) ─────────────────────────────
+    /// A recording's transcript files are in the blob store.
+    AddRecordingFiles {
+        rec_id: u64,
+        files: Vec<protocol::recording::TranscriptFile>,
+        created_at: WallMs,
+    },
     /// Several writes that are one event — a first visit is the user,
     /// their key, their role, the invite's use and the audit line —
     /// in one transaction: all of it lands or none of it, and in one
@@ -505,7 +512,8 @@ impl Command {
             | Command::GrantRecording { .. }
             | Command::FinishRecording(_)
             | Command::RemoveRecordingAccess { .. }
-            | Command::RecordingsSeen { .. } => false,
+            | Command::RecordingsSeen { .. }
+            | Command::AddRecordingFiles { .. } => false,
             Command::Together(parts) => parts.iter().any(Command::changes_policy),
         }
     }
@@ -1502,6 +1510,11 @@ impl Worker {
             Command::InsertRecording(row) => db.insert_recording(row),
             Command::GrantRecording { rec_id, users } => db.grant_recording(*rec_id, users),
             Command::FinishRecording(end) => db.finish_recording(end),
+            Command::AddRecordingFiles {
+                rec_id,
+                files,
+                created_at,
+            } => db.add_recording_files(*rec_id, files, *created_at),
             Command::RemoveRecordingAccess { rec_id, user } => {
                 db.remove_recording_access(*rec_id, user)
             }

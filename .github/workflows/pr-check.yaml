@@ -94,7 +94,7 @@ jobs:
             libwayland-dev libegl-dev libgbm-dev \
             libudev-dev libfontconfig1-dev libfreetype-dev \
             libssl-dev
-          # libssl-dev (1.5.2): ort's build script downloads ONNX
+          # libssl-dev (1.6.0): ort's build script downloads ONNX
           # Runtime for the server's transcripts over native TLS.
 
       - uses: actions/checkout@v7
