@@ -41,6 +41,25 @@ Fixes to 1.5.1, and a streamer's camera in their stream.
 
 ### New
 
+- **Transcripts of recordings, on the server** (`recording.transcribe`,
+  off by default). Each recording also gets a transcript: what each
+  person said and when, as turns, with who talked over whom and for how
+  long. It is made from each speaker's own audio (the recorder already
+  decodes them apart), so crosstalk never garbles it and every line has
+  the right name. Speech to text runs on the server with Parakeet
+  through ramble-core; nothing leaves the server. Written to
+  `transcripts/` beside the files as JSON (every word's time, for
+  programs and LLMs), plain text and WebVTT captions, and deleted with
+  the recordings. Never incomplete: a busy server makes transcripts
+  later, not shorter; a server stopped mid-recording has none for it.
+  The first transcribed recording downloads the speech model (about
+  670 MB) into `models/` in the data folder (`RAMBLE_MODELS_DIR`). The
+  apps don't show transcripts yet. Servers built with
+  `--no-default-features` leave transcription out, as the server in
+  the desktop zips is (ONNX Runtime needs glibc 2.38, past the Linux
+  zip's 2.35 floor): transcripts come with the Docker image.
+- **The server image is Debian 13** (builder and distroless runtime),
+  for ONNX Runtime's glibc 2.38. Nothing to do on the host.
 - **A streamer's camera in their stream.** In Channel view, the Live
   badge on someone's tile opens their stream. If their camera is on,
   it shows in the stream's window as a small box over the picture, the

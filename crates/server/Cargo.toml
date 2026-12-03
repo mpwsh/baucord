@@ -34,6 +34,21 @@ rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
 opus = "0.4"
 # `server backup` archives the database snapshot and the blobs directory.
 tar = "0.4.46"
+# Transcripts of recordings (1.5.2, feature `transcribe`): voice
+# activity, the 16 kHz resampler and Parakeet speech to text, without
+# ramble's microphone (no cpal, no audio-device library). ONNX Runtime
+# comes in through `ort`, which downloads its prebuilt library while
+# building. Pinned to the branch until ramble-core 0.3.0 is tagged;
+# then `tag = "core-v0.3.0"`.
+ramble-core = { git = "https://github.com/mpwsh/ramble", branch = "core/no-capture-feat", default-features = false, features = ["stt"], optional = true }
+# The transcript's JSON.
+serde_json.workspace = true
+
+[features]
+default = ["transcribe"]
+## Recordings can carry a transcript (`recording.transcribe`). Off, the
+## server builds without ONNX Runtime and ignores that setting.
+transcribe = ["dep:ramble-core"]
 
 [dev-dependencies]
 transport = { path = "../transport", features = ["sim"] }

@@ -1354,6 +1354,13 @@ Nothing run on a device or against a real server.
   listed with its sizes (`v4l2-ctl --list-formats-ext -d /dev/videoN`
   shows what it offers) and turns on; a YU12 one shows correct colours,
   not green or pink [CAM-1, 1.5.2].
+- [ ] **new** Server image (Debian 13) with `recording.transcribe: true`:
+  it starts; the first transcribed recording logs the model download
+  and `transcriber: speech model ready`; when it stops,
+  `transcripts/` beside `recordings/` holds its `.json`, `.txt` and
+  `.vtt`, with each person's lines under their name and crosstalk as
+  `(over …)`; 5 minutes later the log says the model was unloaded.
+  A recording stopped by `docker compose restart` has none [1.5.2].
 - [ ] **new** Channel view, someone sharing with their camera on: their
   tile shows the camera and **Live**. Click Live: their stream opens
   with their camera in a box at the top right; their tile turns to

@@ -1,0 +1,530 @@
+//! The transcriber (1.5.2, feature `transcribe`): a recording's voices,
+//! one speaker at a time, through ramble-core into a transcript.
+//!
+//! The recorder thread's mixer already decodes every speaker apart
+//! (with RED/FEC repair and arrival-time placement); with the tap on it
+//! hands each speaker's audio, where it was placed on the recording's
+//! timeline, to this thread on an unbounded queue: nothing is ever
+//! dropped, a busy evening only makes transcripts later. Here, per
+//! speaker: 16 kHz ([`To16k`]), voice activity (Silero, smoothed), and
+//! segments closed at a pause or at [`MAX_SEGMENT_SECS`]; each segment
+//! goes through Parakeet ([`Transcriber`], one model for every speaker
+//! and recording, `&mut`, so one at a time) and comes back with each
+//! word's time. When the recording closes, its pieces become a
+//! [`Transcript`] written beside the others as `.json`, `.txt` and
+//! `.vtt`.
+//!
+//! A speaker sends nothing while silent (the client stops at the end of
+//! a talk spurt), so a gap in their audio is silence: up to
+//! [`PAD_MS`] of it is fed as zeros (enough for the voice detector's
+//! hangover to close the segment), and a longer one is skipped, noted as
+//! a jump in the speaker's clock ([`Voice::jumps`]). Every time is
+//! mapped back through those jumps, word by word, so a word's time is
+//! where it was said whatever the padding.
+//!
+//! The models load with the first transcribed recording (downloaded
+//! into `RAMBLE_MODELS_DIR` the first time, about 670 MB) and go
+//! [`UNLOAD_AFTER`] after the last one closes. A recording parked at
+//! shutdown, or open when the server stops, has no transcript.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use log::{info, warn};
+use protocol::ClientId;
+use ramble_core::segmenter::{best_vad, smoothed, Segment, Segmenter, To16k, RATE as STT_RATE};
+use ramble_core::{models, Transcriber};
+
+use super::transcript::{About, Piece, Speaker, Transcript};
+
+/// A speaker who never pauses is cut here: short enough for a line to
+/// come every few seconds, long enough for Parakeet to have context.
+pub const MAX_SEGMENT_SECS: f32 = 12.0;
+/// The longest gap in a speaker's audio fed as silence; past it the
+/// rest is skipped. Over the voice detector's 0.75 s hangover, so the
+/// open segment closes first.
+pub const PAD_MS: u64 = 1_200;
+/// The models go this long after the last transcribed recording.
+pub const UNLOAD_AFTER: Duration = Duration::from_mins(5);
+/// What the transcript says made it.
+pub const MODEL: &str = "parakeet-tdt-0.6b-v3 int8 (ramble-core)";
+
+/// What a transcript needs that only the tick knows, at the end.
+#[derive(Debug, Clone)]
+pub struct Closing {
+    pub about: About,
+    pub speakers: Vec<Speaker>,
+    /// Where the files go.
+    pub dir: PathBuf,
+    /// Their name, without the extension.
+    pub stem: String,
+    /// Files there older than this many days are deleted (0: kept).
+    pub retain_days: u32,
+}
+
+enum Job {
+    Open {
+        rec_id: u64,
+        rate: u32,
+    },
+    Audio {
+        rec_id: u64,
+        speaker: ClientId,
+        pos: u64,
+        samples: Vec<i16>,
+    },
+    /// The end; `None`: drop it (a shutdown).
+    Close {
+        rec_id: u64,
+        closing: Option<Box<Closing>>,
+    },
+}
+
+/// The recorder thread's handle. Every method returns at once.
+pub struct Handle {
+    tx: Sender<Job>,
+}
+
+impl Handle {
+    /// Start the thread.
+    #[must_use]
+    pub fn start() -> Option<Self> {
+        let (tx, rx) = unbounded();
+        match std::thread::Builder::new()
+            .name("transcriber".into())
+            .spawn(move || Worker::default().run(&rx))
+        {
+            Ok(_) => Some(Self { tx }),
+            Err(e) => {
+                warn!("the transcriber thread did not start: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn open(&self, rec_id: u64, rate: u32) {
+        let _ = self.tx.send(Job::Open { rec_id, rate });
+    }
+
+    pub fn audio(&self, rec_id: u64, speaker: ClientId, pos: u64, samples: Vec<i16>) {
+        let _ = self.tx.send(Job::Audio {
+            rec_id,
+            speaker,
+            pos,
+            samples,
+        });
+    }
+
+    pub fn close(&self, rec_id: u64, closing: Option<Closing>) {
+        let _ = self.tx.send(Job::Close {
+            rec_id,
+            closing: closing.map(Box::new),
+        });
+    }
+}
+
+/// One speaker of one recording.
+struct Voice {
+    seg: Segmenter,
+    to16: To16k,
+    /// 16 kHz samples given to `seg` so far.
+    fed: u64,
+    /// The recording's timeline position the next audio continues from.
+    next: u64,
+    /// `(16 kHz sample, timeline position)`: from that sample on, the
+    /// speaker's clock reads from that position. One at the start and
+    /// one after each skipped gap.
+    jumps: Vec<(u64, u64)>,
+}
+
+impl Voice {
+    fn new(rate: u32, pos: u64) -> Option<Self> {
+        let to16 = To16k::new(rate)
+            .map_err(|e| warn!("transcriber: no resampler from {rate} Hz: {e}"))
+            .ok()?;
+        Some(Self {
+            seg: Segmenter::new(smoothed(best_vad())).max_segment_secs(MAX_SEGMENT_SECS),
+            to16,
+            fed: 0,
+            next: pos,
+            jumps: vec![(0, pos)],
+        })
+    }
+
+    /// Recording-rate audio through to the segmenter.
+    fn push(&mut self, samples: &[f32]) -> Vec<Segment> {
+        let out = self.to16.push(samples);
+        self.fed += out.len() as u64;
+        self.seg.push(out)
+    }
+
+    /// The timeline position of 16 kHz sample `at`.
+    fn place(&self, at: u64, rate: u32) -> u64 {
+        let i = self.jumps.partition_point(|(s, _)| *s <= at).max(1) - 1;
+        let (s, pos) = self.jumps[i];
+        pos + (at - s.min(at)) * u64::from(rate) / u64::from(STT_RATE)
+    }
+
+    /// Audio placed at `pos`; what closed.
+    fn feed(&mut self, rate: u32, pos: u64, samples: &[i16]) -> Vec<Segment> {
+        let end = pos + samples.len() as u64;
+        if end <= self.next {
+            return Vec::new();
+        }
+        let mut closed = Vec::new();
+        if pos > self.next {
+            let gap = pos - self.next;
+            let pad = gap.min(PAD_MS * u64::from(rate) / 1000);
+            closed.extend(self.push(&vec![0.0; usize::try_from(pad).unwrap_or(0)]));
+            if gap > pad {
+                self.jumps.push((self.fed, pos));
+            }
+            self.next = pos;
+        }
+        let skip = usize::try_from(self.next - pos).unwrap_or(usize::MAX);
+        let audio: Vec<f32> = samples
+            .iter()
+            .skip(skip)
+            .map(|s| f32::from(*s) / 32_768.0)
+            .collect();
+        closed.extend(self.push(&audio));
+        self.next = end;
+        closed
+    }
+
+    /// The end: what is left.
+    fn finish(&mut self) -> Vec<Segment> {
+        let rest = self.to16.flush();
+        self.fed += rest.len() as u64;
+        let mut closed = self.seg.push(&rest);
+        closed.extend(self.seg.finish());
+        closed
+    }
+}
+
+/// One recording being transcribed.
+struct Rec {
+    rate: u32,
+    voices: HashMap<ClientId, Voice>,
+    pieces: Vec<Piece>,
+    /// The models did not load: its audio is let go.
+    failed: bool,
+    segments: u64,
+    errors: u64,
+    /// Seconds of speech transcribed, and the time it took.
+    speech_secs: f64,
+    busy: Duration,
+}
+
+#[derive(Default)]
+struct Worker {
+    model: Option<Transcriber>,
+    recs: HashMap<u64, Rec>,
+}
+
+impl Worker {
+    fn run(mut self, rx: &Receiver<Job>) {
+        loop {
+            let job = if self.recs.is_empty() && self.model.is_some() {
+                match rx.recv_timeout(UNLOAD_AFTER) {
+                    Ok(job) => job,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.model = None;
+                        info!("transcriber: speech model unloaded (idle)");
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                }
+            };
+            match job {
+                Job::Open { rec_id, rate } => {
+                    let failed = !self.load();
+                    self.recs.insert(
+                        rec_id,
+                        Rec {
+                            rate,
+                            voices: HashMap::new(),
+                            pieces: Vec::new(),
+                            failed,
+                            segments: 0,
+                            errors: 0,
+                            speech_secs: 0.0,
+                            busy: Duration::ZERO,
+                        },
+                    );
+                }
+                Job::Audio {
+                    rec_id,
+                    speaker,
+                    pos,
+                    samples,
+                } => self.audio(rec_id, speaker, pos, &samples),
+                Job::Close { rec_id, closing } => self.close(rec_id, closing.map(|c| *c)),
+            }
+        }
+    }
+
+    /// The models, downloaded if they are not on disk yet, and loaded.
+    fn load(&mut self) -> bool {
+        if self.model.is_some() {
+            return true;
+        }
+        let started = Instant::now();
+        let shown = Cell::new(u64::MAX);
+        let progress = |what: &str, done: u64, total: u64| {
+            let tenth = (done * 10).checked_div(total).unwrap_or(0);
+            if shown.replace(tenth) != tenth {
+                info!("transcriber: {what}: {}%", tenth * 10);
+            }
+        };
+        let loaded = models::ensure_vad(&progress)
+            .and_then(|()| models::ensure(&progress))
+            .and_then(|()| Transcriber::load(&models::parakeet_dir()));
+        match loaded {
+            Ok(model) => {
+                info!(
+                    "transcriber: speech model ready in {:.1?} (from {})",
+                    started.elapsed(),
+                    models::models_dir().display()
+                );
+                self.model = Some(model);
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "transcriber: the speech model is not available ({e}); this recording \
+                     will have no transcript"
+                );
+                false
+            }
+        }
+    }
+
+    fn audio(&mut self, rec_id: u64, speaker: ClientId, pos: u64, samples: &[i16]) {
+        let Some(rec) = self.recs.get_mut(&rec_id) else {
+            return;
+        };
+        if rec.failed {
+            return;
+        }
+        let rate = rec.rate;
+        let voice = match rec.voices.entry(speaker) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let Some(voice) = Voice::new(rate, pos) else {
+                    return;
+                };
+                v.insert(voice)
+            }
+        };
+        let closed = voice.feed(rate, pos, samples);
+        self.transcribe(rec_id, speaker, closed);
+    }
+
+    /// Each closed segment through Parakeet, into its recording's pieces.
+    fn transcribe(&mut self, rec_id: u64, speaker: ClientId, closed: Vec<Segment>) {
+        let (Some(model), Some(rec)) = (self.model.as_mut(), self.recs.get_mut(&rec_id)) else {
+            return;
+        };
+        let Some(voice) = rec.voices.get(&speaker) else {
+            return;
+        };
+        let rate = rec.rate;
+        let ms = |pos: u64| pos * 1000 / u64::from(rate.max(1));
+        for seg in closed {
+            rec.segments += 1;
+            let started = Instant::now();
+            let heard = match model.transcribe(&seg.samples) {
+                Ok(t) => t,
+                Err(e) => {
+                    rec.errors += 1;
+                    warn!("transcriber: recording {rec_id}: {e}");
+                    continue;
+                }
+            };
+            rec.busy += started.elapsed();
+            rec.speech_secs += seg.samples.len() as f64 / f64::from(STT_RATE);
+            if heard.text.is_empty() {
+                continue;
+            }
+            let sample_of = |word_ms: u32| seg.start_sample + u64::from(word_ms) * 16;
+            let words: Vec<(String, u64, u64)> = heard
+                .words
+                .iter()
+                .map(|w| {
+                    (
+                        w.text.clone(),
+                        ms(voice.place(sample_of(w.start_ms), rate)),
+                        ms(voice.place(sample_of(w.end_ms), rate)),
+                    )
+                })
+                .collect();
+            let seg_end = seg.start_sample + seg.samples.len() as u64;
+            let (start_ms, end_ms) = match (words.first(), words.last()) {
+                (Some(first), Some(last)) => (first.1, last.2.max(first.1)),
+                _ => (
+                    ms(voice.place(seg.start_sample, rate)),
+                    ms(voice.place(seg_end, rate)),
+                ),
+            };
+            rec.pieces.push(Piece {
+                speaker,
+                start_ms,
+                end_ms,
+                text: heard.text,
+                words,
+            });
+        }
+    }
+
+    fn close(&mut self, rec_id: u64, closing: Option<Closing>) {
+        let Some(closing) = closing else {
+            self.recs.remove(&rec_id);
+            return;
+        };
+        let speakers: Vec<ClientId> = self
+            .recs
+            .get(&rec_id)
+            .map(|r| r.voices.keys().copied().collect())
+            .unwrap_or_default();
+        for speaker in speakers {
+            let closed = self
+                .recs
+                .get_mut(&rec_id)
+                .and_then(|r| r.voices.get_mut(&speaker))
+                .map(Voice::finish)
+                .unwrap_or_default();
+            self.transcribe(rec_id, speaker, closed);
+        }
+        let Some(rec) = self.recs.remove(&rec_id) else {
+            return;
+        };
+        if rec.failed {
+            return;
+        }
+        let transcript = Transcript::build(&closing.about, &closing.speakers, rec.pieces);
+        match write_files(&closing, &transcript) {
+            Ok(path) => info!(
+                "transcriber: recording {rec_id}: {} turns from {} segments ({} failed), \
+                 {:.0} s of speech in {:.1?}; written to {}",
+                transcript.turns.len(),
+                rec.segments,
+                rec.errors,
+                rec.speech_secs,
+                rec.busy,
+                path.display()
+            ),
+            Err(e) => warn!("transcriber: recording {rec_id}: could not write the transcript: {e}"),
+        }
+        if closing.retain_days > 0 {
+            sweep(
+                &closing.dir,
+                Duration::from_secs(u64::from(closing.retain_days) * 86_400),
+            );
+        }
+    }
+}
+
+/// The transcript's three files; the JSON's path.
+fn write_files(closing: &Closing, transcript: &Transcript) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(&closing.dir)?;
+    let mut json = PathBuf::new();
+    for (ext, body) in [
+        ("json", transcript.to_json()),
+        ("txt", transcript.to_text()),
+        ("vtt", transcript.to_vtt()),
+    ] {
+        let path = closing.dir.join(format!("{}.{ext}", closing.stem));
+        let part = closing.dir.join(format!("{}.{ext}.part", closing.stem));
+        fs::write(&part, body)?;
+        fs::rename(&part, &path)?;
+        if ext == "json" {
+            json = path;
+        }
+    }
+    Ok(json)
+}
+
+/// Transcripts older than `keep` go, as their recordings do.
+fn sweep(dir: &Path, keep: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > keep);
+        if old && fs::remove_file(entry.path()).is_ok() {
+            info!(
+                "transcriber: deleted {} (past retention)",
+                entry.path().display()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A voice whose clock jumped: 16 kHz sample 16 000 is timeline
+    /// 48 000 (1 s at 48 kHz); a jump at sample 32 000 to 480 000 (10 s).
+    fn jumped() -> Voice {
+        let mut v = Voice::new(48_000, 48_000).unwrap();
+        v.jumps = vec![(0, 48_000), (32_000, 480_000)];
+        v
+    }
+
+    #[test]
+    fn times_map_back_through_skipped_gaps() {
+        let v = jumped();
+        assert_eq!(v.place(0, 48_000), 48_000);
+        assert_eq!(v.place(16_000, 48_000), 96_000);
+        assert_eq!(v.place(31_999, 48_000), 48_000 + 31_999 * 3);
+        assert_eq!(v.place(32_000, 48_000), 480_000);
+        assert_eq!(v.place(48_000, 48_000), 528_000);
+    }
+
+    #[test]
+    fn a_long_gap_is_padded_then_skipped_and_noted() {
+        let mut v = Voice::new(48_000, 0).unwrap();
+        v.feed(48_000, 0, &[0; 960]);
+        assert_eq!(v.next, 960);
+        // 0.5 s later: padded with silence, no jump.
+        v.feed(48_000, 960 + 24_000, &[0; 960]);
+        assert_eq!(v.jumps.len(), 1);
+        // 10 s later: 1.2 s of padding, then a jump to where it resumed.
+        let at = v.next + 480_000;
+        v.feed(48_000, at, &[0; 960]);
+        assert_eq!(v.jumps.len(), 2);
+        assert_eq!(v.jumps[1].1, at);
+        assert_eq!(v.next, at + 960);
+    }
+
+    #[test]
+    fn audio_placed_twice_is_fed_once() {
+        let mut v = Voice::new(48_000, 0).unwrap();
+        v.feed(48_000, 0, &[0; 960]);
+        let fed = v.fed;
+        // Wholly before what was fed: nothing.
+        v.feed(48_000, 0, &[0; 960]);
+        assert_eq!(v.fed, fed);
+        // Half over it: only the new half (the resampler may hold some
+        // back, so count what went in through `next`).
+        v.feed(48_000, 480, &[0; 960]);
+        assert_eq!(v.next, 1_440);
+    }
+}

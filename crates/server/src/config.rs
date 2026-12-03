@@ -50,6 +50,14 @@ pub struct RecordingSettings {
     /// Files are deleted this many days after recording; 0 keeps them
     /// forever.
     pub retain_days: u32,
+    /// Also write a transcript of each recording (1.5.2): what each
+    /// person said and when, with who talked over whom, as JSON, text
+    /// and `WebVTT` in `transcripts/` beside `blobs/`, kept as long as the
+    /// recordings. Speech to text runs on this server (Parakeet, about
+    /// 670 MB downloaded into `RAMBLE_MODELS_DIR` the first time, and
+    /// about as much memory while transcribing). Needs a server built
+    /// with the `transcribe` feature (the default).
+    pub transcribe: bool,
 }
 
 impl Default for RecordingSettings {
@@ -61,6 +69,7 @@ impl Default for RecordingSettings {
             max_concurrent: 2,
             total_cap_gb: 10,
             retain_days: 30,
+            transcribe: false,
         }
     }
 }

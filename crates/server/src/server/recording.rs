@@ -11,7 +11,7 @@
 //! bytes are served to its participants alone
 //! ([`ChatServer::may_fetch`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
@@ -39,6 +39,10 @@ pub(super) struct ActiveRecording {
     pub by: UserId,
     pub by_name: String,
     pub participants: HashSet<UserId>,
+    /// Every session placed in it, by name, for its transcript.
+    pub voices: HashMap<ClientId, (String, UserId)>,
+    /// It is being transcribed (`recording.transcribe`).
+    pub transcribed: bool,
 }
 
 /// A recording that ended and waits for its file.
@@ -166,6 +170,11 @@ impl ChatServer {
             .iter()
             .filter_map(|m| self.user_of.get(m).copied())
             .collect();
+        let voices: HashMap<ClientId, (String, UserId)> = members
+            .iter()
+            .filter_map(|m| Some((*m, (self.username_of(*m), *self.user_of.get(m)?))))
+            .collect();
+        let transcribed = cfg.transcribe;
         self.persist.begin_group();
         self.persist.send(Command::InsertRecording(RecordingRow {
             rec_id,
@@ -185,11 +194,13 @@ impl ChatServer {
             crate::recorder::spool_path(&spool, rec_id),
             cfg.sample_rate_hz,
             self.now,
+            transcribed,
         );
         info!(
-            "{by_name} ({client:#x}) started recording '{channel}' (#{rec_id}, {} Hz, {} people)",
+            "{by_name} ({client:#x}) started recording '{channel}' (#{rec_id}, {} Hz, {} people{})",
             cfg.sample_rate_hz,
-            participants.len()
+            participants.len(),
+            if transcribed { ", transcribed" } else { "" }
         );
         self.recordings.insert(
             rec_id,
@@ -201,6 +212,8 @@ impl ChatServer {
                 by,
                 by_name: by_name.clone(),
                 participants,
+                voices,
+                transcribed,
             },
         );
         self.refresh_recording_tap();
@@ -253,6 +266,9 @@ impl ChatServer {
         let duration_ms =
             u64::try_from(self.now.duration_since(rec.started).as_millis()).unwrap_or(u64::MAX);
         let parking = reason == RecordingStopReason::ServerRestart;
+        let transcript = (rec.transcribed && !parking)
+            .then(|| self.transcript_order(&rec, duration_ms))
+            .flatten();
         self.recorder.close(
             rec_id,
             self.now,
@@ -261,6 +277,7 @@ impl ChatServer {
             } else {
                 self.blobs_dir.clone()
             },
+            transcript,
         );
         info!(
             "recording #{rec_id} of '{}' ended after {} ({}{})",
@@ -326,9 +343,11 @@ impl ChatServer {
         let Some(name) = self.channel_name_of(channel_id) else {
             return;
         };
+        let speaker = self.username_of(client);
         let Some(rec) = self.recordings.values_mut().find(|r| r.channel == name) else {
             return;
         };
+        rec.voices.entry(client).or_insert((speaker, user));
         if rec.participants.insert(user) {
             let rec_id = rec.rec_id;
             self.persist.send(Command::GrantRecording {
@@ -336,6 +355,53 @@ impl ChatServer {
                 users: vec![user],
             });
         }
+    }
+
+    /// What the transcriber needs to write `rec`'s transcript: its
+    /// speakers by name and where the files go (`transcripts/` beside
+    /// the recordings' spool). `None` without a spool folder.
+    fn transcript_order(
+        &self,
+        rec: &ActiveRecording,
+        duration_ms: u64,
+    ) -> Option<crate::recorder::TranscriptOrder> {
+        use crate::recorder::transcript::{About, Speaker};
+        let spool = self.spool_dir.as_ref()?;
+        let dir = match spool.file_name().and_then(|n| n.to_str()) {
+            Some("recordings") => spool.with_file_name("transcripts"),
+            Some(name) => spool.with_file_name(format!("{name}-transcripts")),
+            None => spool.join("transcripts"),
+        };
+        let file = protocol::recording::file_name(&rec.channel, rec.started_wall, duration_ms);
+        let stem = format!(
+            "{}-{}",
+            rec.rec_id,
+            file.strip_suffix(".wav").unwrap_or(&file)
+        );
+        let mut speakers: Vec<Speaker> = rec
+            .voices
+            .iter()
+            .map(|(client, (name, user_id))| Speaker {
+                client: *client,
+                name: name.clone(),
+                user_id: *user_id,
+            })
+            .collect();
+        speakers.sort_by_key(|s| s.name.to_lowercase());
+        Some(crate::recorder::TranscriptOrder {
+            about: About {
+                rec_id: rec.rec_id,
+                server: self.config.server.name.clone(),
+                channel: rec.channel.clone(),
+                started_at: rec.started_wall,
+                duration_ms,
+                model: transcript_model().to_string(),
+            },
+            speakers,
+            dir,
+            stem,
+            retain_days: self.config.recording.retain_days,
+        })
     }
 
     /// Whether a session may join a channel that is recording: only a
@@ -598,5 +664,17 @@ impl ChatServer {
         for rec_id in ids {
             self.end_recording(rec_id, RecordingStopReason::ServerRestart, None);
         }
+    }
+}
+
+/// What made a transcript, for its JSON.
+fn transcript_model() -> &'static str {
+    #[cfg(feature = "transcribe")]
+    {
+        crate::recorder::transcribe::MODEL
+    }
+    #[cfg(not(feature = "transcribe"))]
+    {
+        "none"
     }
 }

@@ -371,7 +371,13 @@ jobs:
         # `baucord` — both landed on the same path and the zip got
         # whichever linked last (review P0-5).
         # --locked: Cargo.lock decides, as in pr-check and the image.
-        run: cargo build --locked --profile deploy --target ${{ matrix.target }} -p desktop -p server --features desktop/tray
+        # The zips' server is built without transcripts (1.5.2): ONNX
+        # Runtime needs glibc 2.38, past the Linux build's 2.35 floor
+        # (ubuntu:22.04), and a few hundred MB of model is a server
+        # image's business. The Docker image has them.
+        run: |
+          cargo build --locked --profile deploy --target ${{ matrix.target }} -p desktop --features desktop/tray
+          cargo build --locked --profile deploy --target ${{ matrix.target }} -p server --no-default-features
 
       - name: Verify FFmpeg statically linked + glibc floor (Linux)
         if: runner.os == 'Linux'

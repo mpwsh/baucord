@@ -513,6 +513,7 @@ recording:                             # voice channel recording (1.5)
   max_minutes: 240                     # a recording ends itself here
   total_cap_gb: 10                     # a start is refused past this on disk
   retain_days: 30                      # 0 = keep recordings forever
+  transcribe: false                    # also a transcript, made on this server (1.5.2)
 channels:
   - name: General
   - name: Gaming
@@ -537,6 +538,20 @@ channels:
           and to nobody else. Running recordings are written to
           <code>recordings/</code> beside the files; the server image
           builds libopus to decode the voice.
+        </li>
+        <li>
+          <strong>Transcripts</strong> (<code>transcribe: true</code>):
+          each recording also gets a transcript of who said what and
+          when, including who talked over whom, written to
+          <code>transcripts/</code> beside the files as JSON, plain text
+          and WebVTT captions, and deleted with the recordings. The
+          speech is turned into text on your server (Parakeet, through
+          ramble): nothing leaves it. The first transcribed recording
+          downloads the speech model, about 670 MB, into
+          <code>models/</code> in the data folder, and transcribing uses
+          about as much memory, plus CPU while people talk. Transcripts
+          stay on the server for now; the apps do not show them yet.
+          Tell the people on your server before you turn this on.
         </li>
         <li>
           A missing file is written with the defaults; a file that does

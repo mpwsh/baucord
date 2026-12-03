@@ -92,7 +92,10 @@ jobs:
             libxcb1-dev libxrandr-dev libx11-dev libxext-dev libxcursor-dev \
             libxfixes-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libegl-dev libgbm-dev \
-            libudev-dev libfontconfig1-dev libfreetype-dev
+            libudev-dev libfontconfig1-dev libfreetype-dev \
+            libssl-dev
+          # libssl-dev (1.5.2): ort's build script downloads ONNX
+          # Runtime for the server's transcripts over native TLS.
 
       - uses: actions/checkout@v7
         with:
@@ -321,7 +324,11 @@ jobs:
           echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=/usr/x86_64-w64-mingw32 -I/usr/x86_64-w64-mingw32/include" >> "$GITHUB_ENV"
       - name: Type-check and lint for Windows
         # The frontend is not here: Skia has no prebuilt for windows-gnu.
-        run: >
-          cargo clippy --locked --target x86_64-pc-windows-gnu
-          -p protocol -p transport -p server -p client
-          -p app-core -p audio -p video -p keywatch
+        # The server without transcripts: ONNX Runtime has no prebuilt
+        # library for windows-gnu (the release builds it for MSVC).
+        run: |
+          cargo clippy --locked --target x86_64-pc-windows-gnu \
+            -p protocol -p transport -p client \
+            -p app-core -p audio -p video -p keywatch
+          cargo clippy --locked --target x86_64-pc-windows-gnu \
+            -p server --no-default-features

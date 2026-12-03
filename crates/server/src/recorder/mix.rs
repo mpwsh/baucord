@@ -15,6 +15,10 @@
 //! time (a bot that never pauses). Speakers are summed, limited, and
 //! handed out [`HOLD`] behind the newest arrival, so memory stays
 //! constant however long the recording runs.
+//!
+//! With [`Mixer::tap`] on (a transcribed recording, 1.5.2), each
+//! speaker's decoded audio is also kept apart, where it was placed, for
+//! [`Mixer::take_tapped`] to hand to the transcriber.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -86,6 +90,8 @@ pub struct Mixer {
     buf_start: u64,
     newest: u64,
     scratch: Vec<i16>,
+    /// Each speaker's audio as placed: `(speaker, position, samples)`.
+    tapped: Option<Vec<(ClientId, u64, Vec<i16>)>>,
     pub stats: MixStats,
 }
 
@@ -102,8 +108,23 @@ impl Mixer {
             newest: 0,
             // 120 ms, the longest Opus frame.
             scratch: vec![0; rate as usize * 120 / 1000],
+            tapped: None,
             stats: MixStats::default(),
         }
+    }
+
+    /// Keep each speaker's audio apart too, for
+    /// [`take_tapped`](Self::take_tapped).
+    #[must_use]
+    pub fn tap(mut self) -> Self {
+        self.tapped = Some(Vec::new());
+        self
+    }
+
+    /// Each speaker's audio placed since the last call, in the order it
+    /// was placed: `(speaker, timeline position, samples)`.
+    pub fn take_tapped(&mut self) -> Vec<(ClientId, u64, Vec<i16>)> {
+        self.tapped.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Milliseconds as timeline samples.
@@ -311,9 +332,15 @@ impl Mixer {
         }
         for (at, samples) in repaired {
             self.add(at, &samples);
+            if let Some(t) = self.tapped.as_mut() {
+                t.push((sender, at, samples));
+            }
         }
         if let Some(samples) = decoded {
             self.add(pos, &samples);
+            if let Some(t) = self.tapped.as_mut() {
+                t.push((sender, pos, samples));
+            }
         }
     }
 
@@ -396,9 +423,8 @@ fn limit(v: i32) -> i16 {
 
 #[cfg(test)]
 mod tests {
-    use protocol::pack_voice_with_flags;
-
     use super::*;
+    use protocol::pack_voice_with_flags;
 
     const RATE: u32 = 48_000;
     const FRAME: usize = 960;
@@ -480,6 +506,37 @@ mod tests {
         assert!(sec(1) < 1e3, "silence between");
         assert!(sec(2) > 1e5, "B in the third second");
         assert!(sec(3) < 1e3, "silence after");
+    }
+
+    #[test]
+    fn the_tap_keeps_each_speaker_apart_where_they_were_placed() {
+        let mut mix = Mixer::new(RATE).tap();
+        let mut a = Talker::new(440.0);
+        let mut b = Talker::new(660.0);
+        // Both at once from 0.5 s.
+        for i in 0..10u64 {
+            mix.push(1, 24_000 + i * FRAME as u64, &a.next());
+            mix.push(2, 24_000 + i * FRAME as u64, &b.next());
+        }
+        let mut out = Vec::new();
+        mix.finish(48_000, &mut out);
+        let tapped = mix.take_tapped();
+        for who in [1, 2] {
+            let theirs: Vec<&(ClientId, u64, Vec<i16>)> =
+                tapped.iter().filter(|t| t.0 == who).collect();
+            assert_eq!(theirs.len(), 10, "speaker {who}");
+            assert_eq!(theirs[0].1, 24_000);
+            // Back to back, a frame each.
+            for w in theirs.windows(2) {
+                assert_eq!(w[1].1, w[0].1 + FRAME as u64);
+            }
+            assert!(theirs.iter().all(|t| t.2.len() == FRAME));
+        }
+        assert!(mix.take_tapped().is_empty(), "handed out once");
+        // Off by default.
+        let mut plain = Mixer::new(RATE);
+        plain.push(1, 0, &a.next());
+        assert!(plain.take_tapped().is_empty());
     }
 
     #[test]

@@ -40,8 +40,9 @@ opus = "0.4"
 
 [dev-dependencies]
 # The gateway's session against a real `ChatServer` on the in-process
-# network (the server's own e2e harness).
-server = { path = "../server" }
+# network (the server's own e2e harness). Without transcription: its
+# tests never record, and it would build ONNX Runtime for nothing.
+server = { path = "../server", default-features = false }
 transport = { path = "../transport", features = ["sim"] }
 # `examples/music.rs`, the code-only music bot: files and URLs decoded
 # in-process (symphonia is pure Rust: mp3, aac/m4a, flac, ogg/vorbis,
