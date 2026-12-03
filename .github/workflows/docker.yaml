@@ -1,6 +1,7 @@
 # Builds the server image and pushes it to Docker Hub on release.
 # Manual run with a tag rebuilds that release using this branch's Dockerfile;
-# without a tag it only builds.
+# without a tag it only builds, unless `push` is set: then the branch's
+# build goes out as :sha-<sha> and :branch-<name> (never :latest).
 # Needs: variable DOCKERHUB_USER, secret DOCKERHUB_TOKEN.
 name: docker
 
@@ -13,6 +14,10 @@ on:
         description: "Release tag to rebuild and push (e.g. v1.2.0); empty = build only"
         type: string
         default: ""
+      push:
+        description: "No tag: push anyway as :sha-<sha> and :branch-<name> (never :latest). Ignored with a tag."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,9 +32,9 @@ env:
 jobs:
   # The checks (format, lints, tests) on the commit being imaged: no
   # image is pushed from one that failed them (review 2026-10-27,
-  # P1-4). A build-only run (no tag) pushes nothing and skips them.
+  # P1-4). Only a build-only run (no tag, no push) skips them.
   check:
-    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
+    if: ${{ github.event_name == 'release' || inputs.tag != '' || inputs.push }}
     uses: ./.github/workflows/pr-check.yaml
     with:
       ref: ${{ inputs.tag || '' }}
@@ -42,6 +47,7 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       PRERELEASE: ${{ github.event.release.prerelease == true }}
+      PUSH_UNTAGGED: ${{ inputs.push == true }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -66,9 +72,24 @@ jobs:
           set -euo pipefail
           SHA=$(git rev-parse --short=7 HEAD)
           if [ -z "$TAG" ]; then
-            echo "push=false" >> "$GITHUB_OUTPUT"
-            echo "tags=" >> "$GITHUB_OUTPUT"
-            echo "Build only: ${GITHUB_REF_NAME} (${SHA})"
+            if [ "$PUSH_UNTAGGED" != "true" ]; then
+              echo "push=false" >> "$GITHUB_OUTPUT"
+              echo "tags=" >> "$GITHUB_OUTPUT"
+              echo "Build only: ${GITHUB_REF_NAME} (${SHA})"
+              exit 0
+            fi
+            # Prefixed so a branch build can never land on :latest or a
+            # version tag (P2-27); '/' and other characters Docker tags
+            # refuse become '-'.
+            BRANCH=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-100)
+            {
+              echo "push=true"
+              echo "tags<<EOF"
+              echo "${DOCKERHUB_REPO}:sha-${SHA}"
+              echo "${DOCKERHUB_REPO}:branch-${BRANCH}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "Untagged push: ${GITHUB_REF_NAME} (${SHA})"
             exit 0
           fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
