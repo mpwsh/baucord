@@ -1,7 +1,8 @@
 # Builds the server image and pushes it to Docker Hub on release.
-# Manual run with a tag rebuilds that release using this branch's Dockerfile;
-# without a tag it only builds, unless `push` is set: then the branch's
-# build goes out as :sha-<sha> and :branch-<name> (never :latest).
+# A manual run builds the chosen branch, or with a tag that release
+# (using this branch's Dockerfile). It pushes only when `push` is ticked:
+# a release as :X.Y.Z and :<sha> (plus :latest if newest), a branch as
+# :sha-<sha> and :branch-<name>.
 # Needs: variable DOCKERHUB_USER, secret DOCKERHUB_TOKEN.
 name: docker
 
@@ -11,11 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to rebuild and push (e.g. v1.2.0); empty = build only"
+        description: "Build a release tag instead (optional, e.g. v1.2.0)"
         type: string
         default: ""
       push:
-        description: "No tag: push anyway as :sha-<sha> and :branch-<name> (never :latest). Ignored with a tag."
+        description: "Push to Docker Hub"
         type: boolean
         default: false
 
@@ -32,9 +33,9 @@ env:
 jobs:
   # The checks (format, lints, tests) on the commit being imaged: no
   # image is pushed from one that failed them (review 2026-10-27,
-  # P1-4). Only a build-only run (no tag, no push) skips them.
+  # P1-4). A run that pushes nothing skips them.
   check:
-    if: ${{ github.event_name == 'release' || inputs.tag != '' || inputs.push }}
+    if: ${{ github.event_name == 'release' || inputs.push }}
     uses: ./.github/workflows/pr-check.yaml
     with:
       ref: ${{ inputs.tag || '' }}
@@ -47,7 +48,7 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       PRERELEASE: ${{ github.event.release.prerelease == true }}
-      PUSH_UNTAGGED: ${{ inputs.push == true }}
+      PUSH: ${{ github.event_name == 'release' || inputs.push == true }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -72,7 +73,7 @@ jobs:
           set -euo pipefail
           SHA=$(git rev-parse --short=7 HEAD)
           if [ -z "$TAG" ]; then
-            if [ "$PUSH_UNTAGGED" != "true" ]; then
+            if [ "$PUSH" != "true" ]; then
               echo "push=false" >> "$GITHUB_OUTPUT"
               echo "tags=" >> "$GITHUB_OUTPUT"
               echo "Build only: ${GITHUB_REF_NAME} (${SHA})"
@@ -101,6 +102,12 @@ jobs:
           if [ "$CRATE" != "$VERSION" ]; then
             echo "::error::$TAG does not match the version in Cargo.toml ($CRATE)"
             exit 1
+          fi
+          if [ "$PUSH" != "true" ]; then
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "tags=" >> "$GITHUB_OUTPUT"
+            echo "Build only: $TAG (${SHA})"
+            exit 0
           fi
           # `latest` only for the newest release: rebuilding an older
           # tag, or a backport, moved it backwards, and a host pulling
