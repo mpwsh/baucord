@@ -29,7 +29,7 @@ import { Tr } from "tr.slint";
 import { State, Logic, UserRow } from "globals.slint";
 import { Btn, AvatarTile, RoleGlyph, Tip, LongPress } from "widgets.slint";
 import { RecChip } from "views.slint";
-import { MicBtn, DeafenBtn, ShareBtn, CameraBtn, HangUpBtn } from "controls.slint";
+import { MicBtn, DeafenBtn, ShareBtn, CameraBtn, RecordBtn, RecordGate, HangUpBtn } from "controls.slint";
 
 component UserRowView inherits Rectangle {
     in property <UserRow> user;
@@ -423,6 +423,12 @@ export component Sidebar inherits Rectangle {
     /// line, Disconnect as a button in the control bar (ANDROID-SPEC.md D42, IOS-SPEC.md
     /// D35). The full stack needs about 600 px.
     property <bool> compact: root.height < 600px;
+    // The control bar's buttons before Record, and whether Record fits
+    // beside them (the sidebar can be dragged to 220 px).
+    property <int> bar-buttons: 2 + (State.touch-host ? 0 : 1) + (State.camera-available ? 1 : 0)
+        + (root.compact ? 1 : 0);
+    property <bool> record-fits: root.width - 2 * (root.compact ? Theme.gap-sm : Theme.gap-md)
+        - 2 * (root.compact ? 2px : 6px) >= (root.bar-buttons + 1) * 40px + root.bar-buttons * Theme.gap-xs;
     background: Theme.bg-secondary;
 
     // The header's chips keep their words while the server's name
@@ -562,7 +568,9 @@ export component Sidebar inherits Rectangle {
             }
         }
 
-        // ── Control bar: mic / headphones / screen / camera ────────
+        // ── Control bar: mic / headphones / screen / camera / record ─
+        // Record only where it fits beside the others (`record-fits`);
+        // Channel view's bar always has it.
         Rectangle {
             height: root.compact ? 44px : 52px;
             border-radius: Theme.radius-md;
@@ -577,6 +585,7 @@ export component Sidebar inherits Rectangle {
                 // no button that could only fail.
                 if !State.touch-host : ShareBtn { }
                 if State.camera-available : CameraBtn { }
+                if RecordGate.shown && root.record-fits : RecordBtn { }
                 // Compact: Disconnect joins the bar.
                 if root.compact : HangUpBtn { }
             }

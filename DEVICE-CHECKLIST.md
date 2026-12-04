@@ -1582,6 +1582,22 @@ compiled, and nothing here was run on a device.
 - [ ] **new** macOS in Spanish and Portuguese: the first camera use
   asks for access in that language [1.6.0].
 
+- [ ] **new** Desktop and phone, in a channel you may record: Channel
+  view's bar has Record after the camera. It starts a recording at once
+  (the REC label comes up for everyone); pressed again it asks, then
+  stops. Someone without the permission, the lobby and the AFK channel
+  show no Record. The channel list's bar has it too when the sidebar
+  is wide; dragged to 220 px it goes and nothing overlaps [1.6.0].
+- [ ] **new** Channel view on a wide window: the usage isle sits left of
+  the bar, its numbers the same as the channel list's status block and
+  changing every 2 s; share your screen: "Your stream · N watching"
+  appears and counts a viewer within two seconds of them opening it.
+  Narrow the window: the isle moves above the bar, nothing overlaps.
+  Phone, Channel view: the isle is above the bar [1.6.0].
+- [ ] **new** A server built with transcripts: talk without a pause for
+  15 seconds and stop; the transcript has the last words (ramble-core
+  0.3.1). A transcript's .txt card shows TXT in its tile [1.6.0].
+
 ---
 
 ## 6. When a line fails

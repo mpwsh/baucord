@@ -1339,6 +1339,13 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             }
         });
     });
+    logic.on_channel_start_recording(move |channel| {
+        with_current(|app| {
+            if let Ok(channel) = u16::try_from(channel) {
+                app.start_recording(channel);
+            }
+        });
+    });
     logic.on_toggle_camera(move || with_current(AppState::toggle_camera));
     logic.on_file_open(move |row_id| with_current(|app| app.file_open(row_id)));
     logic.on_file_cancel(move |row_id| with_current(|app| app.file_cancel(row_id)));

@@ -160,6 +160,7 @@ tile-watch-tip = Watch the stream
 tile-watching-tip = Open the stream
 stream-stats-quality = { $quality } · { $viewers } watching
 stream-stats-frame = { $kb }KB · { $ms }ms enc
+stream-watching = Your stream · { $count } watching
 stream-stats-degraded = { $fps }% fps · loss { $loss }%
 latency-line = Audio: { $audio } | Net: { $network }
 latency-net-loss = { $rtt }ms · { $loss }% loss

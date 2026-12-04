@@ -53,10 +53,12 @@ pub struct RecordingSettings {
     /// Also write a transcript of each recording (1.6.0): what each
     /// person said and when, with who talked over whom, as JSON, text
     /// and `WebVTT`, written to the recordings' spool and moved into
-    /// `blobs/` beside the recording, kept as long as the recordings. Speech to text runs on this server (Parakeet, about
-    /// 670 MB downloaded into `RAMBLE_MODELS_DIR` the first time, and
-    /// about as much memory while transcribing). Needs a server built
-    /// with the `transcribe` feature (the default).
+    /// `blobs/` beside the recording, kept as long as the recordings.
+    /// Speech to text runs on this server (Parakeet, about 670 MB
+    /// downloaded the first time into `RAMBLE_MODELS_DIR`, by default
+    /// `models/` in `identity.dir`, and about as much memory while
+    /// transcribing). Needs a server built with the `transcribe`
+    /// feature (the default).
     pub transcribe: bool,
 }
 

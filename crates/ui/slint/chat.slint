@@ -430,6 +430,10 @@ component FileRow inherits RowFrame {
                 border-radius: Theme.radius-sm;
                 background: Theme.bg-tertiary;
                 Text {
+                    // Inside the tile, whatever the word.
+                    width: parent.width - 4px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                     text: root.data.file-kind;
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;

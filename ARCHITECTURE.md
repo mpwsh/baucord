@@ -510,8 +510,9 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   apart as it places it (`Mixer::tap`); the recorder thread hands it,
   with its timeline position, to the `transcriber` thread on an
   unbounded queue (late, never incomplete). That thread uses
-  ramble-core (`default-features = false, features = ["stt"]`: no
-  microphone, no cpal): per speaker a 16 kHz resampler and a Silero
+  ramble-core 0.3.1, from `main` by commit
+  (`default-features = false, features = ["stt"]`: no microphone, no
+  cpal): per speaker a 16 kHz resampler and a Silero
   segmenter (cut at 12 s), one Parakeet `Transcriber` for every speaker
   and recording (word timestamps). A gap in a speaker's audio (they
   send nothing while silent) is fed as up to 1.2 s of silence, enough
@@ -1018,7 +1019,15 @@ through `close_viewer`. A minimized viewer stops decoding the camera
 with the stream. The call's
 buttons are one set (`controls.slint`) that the channel list's control
 bar, Channel view's bar (ending in Leave call) and the inbox's call
-bar are built from. **Leave call** moves us to the lobby
+bar are built from; since 1.6.0 Record (`RecordBtn`, shown by
+`RecordGate`: `State.stage-can-record` or, while recording,
+`stage-can-stop`, from `refresh_stage_header`) follows the camera in
+Channel view's bar, and in the list's where the sidebar is wide enough
+(`record-fits`). Channel view's `UsageIsle` repeats the sidebar's
+status block — `status-color`, `latency-line`, `resource-line` — and
+`stream-watching` while we share, from the same 2 s `NetworkStats`
+sample and the share's stats timer; it sits left of the bar where it
+fits (`isle-beside`), above it otherwise. **Leave call** moves us to the lobby
 (`hang_up`: a `JoinChannel` for the lobby's id), still connected and
 unseen; from the lobby the button is Disconnect. The sidebar's old
 Messages section and the "Admin logs" conversation are gone, and the

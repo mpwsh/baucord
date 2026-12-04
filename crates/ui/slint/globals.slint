@@ -290,6 +290,9 @@ export global State {
     in property <string> latency-down: "--";
     in property <string> resource-line;
     in property <string> stream-stats;     // "" hides the block
+    /// Channel view's line for our own share: "Your stream · 3
+    /// watching"; "" while we share nothing.
+    in property <string> stream-watching;
     in property <bool> stream-degraded;
 
     // Chat
@@ -481,6 +484,8 @@ export global State {
     in property <string> stage-timer;
     in property <bool> stage-recording;
     in property <bool> stage-can-stop;
+    /// We may start a recording of our channel now (the Record button).
+    in property <bool> stage-can-record;
     in property <string> stage-rec-tip;
     in property <int> stage-channel: -1;
     /// Our camera is on (1.5); `camera-available` hides the button
@@ -607,6 +612,8 @@ export global Logic {
     // ── 1.5 ─────────────────────────────────────────────────────────
     /// The REC label as a stop: asked first.
     callback channel-stop-recording(channel-id: int);
+    /// The Record button: a recording of that channel, at once.
+    callback channel-start-recording(channel-id: int);
     /// A rail button: 0 the channel list, 1 Channel view (either one
     /// as the main column), 2 Chat (shown or hidden), 3 Messages (in or
     /// back out; the inbox's back arrow too).

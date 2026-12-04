@@ -38,11 +38,12 @@ tar = "0.4.46"
 # activity, the 16 kHz resampler and Parakeet speech to text, without
 # ramble's microphone (no cpal, no audio-device library). ONNX Runtime
 # comes in through `ort`, which downloads its prebuilt library while
-# building. Pinned to a commit of the `core/no-capture-feat` branch
-# until ramble-core 0.3.0 is tagged; then `tag = "core-v0.3.0"`. Not to
-# the branch itself: a `cargo update` (Dependabot's weekly run is one)
-# would move the speech-to-text code to the branch's head.
-ramble-core = { git = "https://github.com/mpwsh/ramble", rev = "679ada02b26a2135a9ccdacd9ec69ec0ffd9dd78", default-features = false, features = ["stt"], optional = true }
+# building. Pinned to `main` at ramble-core 0.3.1 (the merge of
+# `core/no-capture-feat`, 2026-12-03), by commit until `core-v0.3.1` is
+# tagged; then `tag = "core-v0.3.1"`. Not to the branch itself: a
+# `cargo update` (Dependabot's weekly run is one) would move the
+# speech-to-text code to the branch's head.
+ramble-core = { git = "https://github.com/mpwsh/ramble", rev = "a12acd2599b343b47ab3bd1ee9e006c31e1841c8", default-features = false, features = ["stt"], optional = true }
 # The transcript's JSON.
 serde_json.workspace = true
 

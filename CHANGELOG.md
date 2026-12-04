@@ -33,6 +33,16 @@ back it up before you update the server (`server backup FILE.tar`).
   zip's 2.35 floor): transcripts come with the Docker image.
 - **The server image is Debian 13** (builder and distroless runtime),
   for ONNX Runtime's glibc 2.38. Nothing to do on the host.
+- **Record from the call's controls.** A Record button sits after the
+  camera in Channel view's bar, and in the channel list's control bar
+  where the sidebar is wide enough, for whoever may record a channel
+  that may be recorded. It starts at once; while recording it is the
+  stop, which asks first, as the REC label's does.
+- **Channel view shows how the call is going.** A small isle left of
+  its bar (above it when the window is narrow) has the link's health,
+  the audio and network latency, the app's CPU and memory, and while
+  you share, how many watch your stream: what the channel list's
+  status block and stream line say, which Channel view did not show.
 
 ### Fixed
 
@@ -173,6 +183,13 @@ back it up before you update the server (`server backup FILE.tar`).
   than 30 seconds always failed; now only a link that stalls for 30
   seconds does. A 1.5.2 desktop updating while its dedicated server
   runs finishes the update and leaves that server for the next one.
+
+- **A transcript's text file shows TXT on its card**, not the end of
+  `text/plain; charset=utf-8` spilling out of the tile. A file's card
+  names its type by its extension, at most five letters.
+- **Transcripts keep the end of a long sentence.** Someone who talked
+  for more than 12 seconds and stopped just after the transcriber cut
+  the stretch lost the words after the cut (ramble-core 0.3.1).
 
 ### For server hosts
 

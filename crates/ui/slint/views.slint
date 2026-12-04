@@ -13,7 +13,7 @@ import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic, StageTile } from "globals.slint";
 import { IconBtn, AvatarTile, Tip, RoleGlyph, Field } from "widgets.slint";
-import { StageControls, MicBtn, DeafenBtn, HangUpBtn, SettingsBtn, AdminBtn } from "controls.slint";
+import { StageControls, RecordGate, MicBtn, DeafenBtn, HangUpBtn, SettingsBtn, AdminBtn } from "controls.slint";
 
 /// A count on a corner, cobalt.
 component CornerCount inherits Rectangle {
@@ -679,6 +679,66 @@ component Tile inherits Rectangle {
 /// name, REC and timer — a grid of its people, nearly square tiles
 /// sharing the stage evenly in the column count that makes them
 /// biggest, and the call's bar under them.
+/// Channel view's usage isle (1.6.0): how the call is going and what
+/// the app costs — the sidebar's status block, which Channel view does
+/// not show — and, while we share, how many watch.
+component UsageIsle inherits Rectangle {
+    width: col.preferred-width;
+    height: col.preferred-height;
+    border-radius: Theme.radius-md;
+    background: Theme.bg-secondary;
+    border-width: 1px;
+    border-color: Theme.border;
+    col := VerticalLayout {
+        padding-left: Theme.gap-sm + 2px;
+        padding-right: Theme.gap-sm + 2px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 6px;
+            // The link's health, as the sidebar's dot says it.
+            Rectangle {
+                width: 8px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: State.status-color;
+                }
+            }
+            Text {
+                text: State.latency-line;
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+        }
+        if State.resource-line != "" && State.resource-line != " " : Text {
+            text: State.resource-line;
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+        }
+        if State.stream-watching != "" : HorizontalLayout {
+            spacing: 6px;
+            Rectangle {
+                width: 12px;
+                IconDisplay {
+                    icon: IconSet.Eye;
+                    size: 12px;
+                    stroke: State.stream-degraded ? Theme.warning : Theme.text-secondary;
+                }
+            }
+            Text {
+                text: State.stream-watching;
+                color: State.stream-degraded ? Theme.warning : Theme.text-secondary;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
 export component Stage inherits Rectangle {
     in property <bool> narrow: false;
     background: Theme.bg-primary;
@@ -795,11 +855,29 @@ export component Stage inherits Rectangle {
                 horizontal-alignment: center;
             }
         }
-        HorizontalLayout {
-            alignment: center;
+        // The usage isle sits left of the bar where it fits beside it,
+        // the bar staying centred; else on a line of its own above it.
+        if !root.isle-beside : HorizontalLayout {
+            alignment: start;
+            UsageIsle { }
+        }
+        bar := Rectangle {
+            height: controls.height;
             // Leave call loses its words when the whole bar would not
-            // fit (a narrow desktop window: five buttons and the words).
-            StageControls { compact: root.width < 440px; }
+            // fit (a narrow desktop window: five buttons, Record, and
+            // the words; 440 px before Record).
+            controls := StageControls {
+                x: (parent.width - self.width) / 2;
+                compact: root.width < (RecordGate.shown ? 490px : 440px);
+            }
+            isle-probe := UsageIsle {
+                visible: false;
+            }
+            if root.isle-beside : UsageIsle {
+                x: 0;
+                y: parent.height - self.height;
+            }
         }
     }
+    property <bool> isle-beside: (bar.width - controls.width) / 2 >= isle-probe.width + root.gap;
 }

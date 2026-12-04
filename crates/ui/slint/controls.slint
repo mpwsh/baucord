@@ -51,6 +51,28 @@ export component CameraBtn inherits IconBtn {
     clicked => { Logic.toggle-camera(); }
 }
 
+/// Record our channel, or stop its recording (the stop asks first, as
+/// the REC label's does). Put it behind `RecordBtn.shown`'s condition:
+/// someone who may record, in a channel that may be recorded.
+export component RecordBtn inherits IconBtn {
+    icon: State.stage-recording ? IconSet.CircleStop : IconSet.CircleDot;
+    active: State.stage-recording;
+    active-danger: true;
+    tooltip: State.stage-recording ? Tr.recording-stop : Tr.recording-start;
+    clicked => {
+        if (State.stage-recording) {
+            Logic.channel-stop-recording(State.stage-channel);
+        } else {
+            Logic.channel-start-recording(State.stage-channel);
+        }
+    }
+}
+
+/// Whether the Record button belongs in a bar now.
+export global RecordGate {
+    out property <bool> shown: State.stage-recording ? State.stage-can-stop : State.stage-can-record;
+}
+
 export component SettingsBtn inherits IconBtn {
     icon: IconSet.Settings;
     tooltip: Tr.settings;
@@ -141,6 +163,7 @@ export component StageControls inherits Rectangle {
         DeafenBtn { size: root.btn; }
         if !State.touch-host : ShareBtn { size: root.btn; }
         if State.camera-available : CameraBtn { size: root.btn; }
+        if RecordGate.shown : RecordBtn { size: root.btn; }
         LeaveCallBtn {
             size: root.btn;
             compact: root.compact;

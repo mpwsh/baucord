@@ -412,6 +412,7 @@ impl AppState {
             s.set_stage_timer("".into());
             s.set_stage_recording(false);
             s.set_stage_can_stop(false);
+            s.set_stage_can_record(false);
             s.set_stage_rec_tip("".into());
             return;
         };
@@ -422,6 +423,7 @@ impl AppState {
         s.set_stage_timer(row.timer_label);
         s.set_stage_recording(row.recording);
         s.set_stage_can_stop(row.can_stop_recording);
+        s.set_stage_can_record(row.can_record);
         s.set_stage_rec_tip(row.rec_tip);
     }
 

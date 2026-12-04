@@ -46,7 +46,9 @@ impl AppState {
     pub(super) fn stop_stream_stats(&mut self) {
         self.stream_stats_timer.stop();
         self.stream_viewers_seen = 0;
-        self.main.global::<State>().set_stream_stats("".into());
+        let s = self.main.global::<State>();
+        s.set_stream_stats("".into());
+        s.set_stream_watching("".into());
     }
 
     pub(super) fn update_stream_stats(&mut self) {
@@ -97,6 +99,8 @@ impl AppState {
         let s = self.main.global::<State>();
         s.set_stream_stats(format!("{line1}\n{line2}").into());
         s.set_stream_degraded(degraded);
+        // Channel view's usage isle: how many watch, without the rest.
+        s.set_stream_watching(t!("stream-watching", "count" => viewers).into());
     }
 
     /// Whether the main screen is actually being rendered: false on the
