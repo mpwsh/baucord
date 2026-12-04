@@ -19,9 +19,13 @@
 //! a talk spurt), so a gap in their audio is silence: up to
 //! [`PAD_MS`] of it is fed as zeros (enough for the voice detector's
 //! hangover to close the segment), and a longer one is skipped, noted as
-//! a jump in the speaker's clock ([`Voice::jumps`]). Every time is
-//! mapped back through those jumps, word by word, so a word's time is
-//! where it was said whatever the padding.
+//! a jump in the speaker's clock ([`Voice::jumps`]). Audio laid over
+//! the end of what came before (the mixer moved the speaker's clock
+//! back a frame, or a talk spurt arrived sooner than the last one) is
+//! fed whole and noted as a jump back: the speaker's audio is one
+//! stream, and none of it is left out of their transcript. Every time
+//! is mapped back through those jumps, word by word, so a word's time
+//! is where it was said whatever the padding.
 //!
 //! The models load with the first transcribed recording (downloaded
 //! into `RAMBLE_MODELS_DIR` the first time, about 670 MB) and go
@@ -35,7 +39,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
-use log::{info, warn};
+use log::{debug, info, warn};
 use protocol::recording::TranscriptFile;
 use protocol::ClientId;
 use ramble_core::segmenter::{best_vad, smoothed, Segment, Segmenter, To16k, RATE as STT_RATE};
@@ -44,9 +48,13 @@ use ramble_core::{models, Transcriber};
 use super::transcript::{About, Piece, Speaker, Transcript};
 use super::RecEvent;
 
-/// A speaker who never pauses is cut here: short enough for a line to
-/// come every few seconds, long enough for Parakeet to have context.
-pub const MAX_SEGMENT_SECS: f32 = 12.0;
+/// A speaker who never pauses for the voice detector's 0.75 s is cut
+/// here, as Ramble's own app cuts (ramble-core's default). It was 12 s,
+/// for lines that came every few seconds, but nothing reads them until
+/// the recording ends; every cut is a word Parakeet may hear in halves,
+/// and someone reading with only breaths between sentences was cut
+/// every 12 s.
+pub const MAX_SEGMENT_SECS: f32 = 30.0;
 /// The longest gap in a speaker's audio fed as silence; past it the
 /// rest is skipped. Over the voice detector's 0.75 s hangover, so the
 /// open segment closes first.
@@ -151,8 +159,9 @@ impl Handle {
 struct Voice {
     seg: Segmenter,
     to16: To16k,
-    /// 16 kHz samples given to `seg` so far.
-    fed: u64,
+    /// Recording-rate samples given to the resampler so far: where, in
+    /// 16 kHz samples (`× 16 000 / rate`), a jump in the clock starts.
+    taken: u64,
     /// The recording's timeline position the next audio continues from.
     next: u64,
     /// `(16 kHz sample, timeline position)`: from that sample on, the
@@ -169,7 +178,7 @@ impl Voice {
         Some(Self {
             seg: Segmenter::new(smoothed(best_vad())).max_segment_secs(MAX_SEGMENT_SECS),
             to16,
-            fed: 0,
+            taken: 0,
             next: pos,
             jumps: vec![(0, pos)],
         })
@@ -177,9 +186,14 @@ impl Voice {
 
     /// Recording-rate audio through to the segmenter.
     fn push(&mut self, samples: &[f32]) -> Vec<Segment> {
+        self.taken += samples.len() as u64;
         let out = self.to16.push(samples);
-        self.fed += out.len() as u64;
         self.seg.push(out)
+    }
+
+    /// Where the next audio starts, in 16 kHz samples.
+    fn at16(&self, rate: u32) -> u64 {
+        self.taken * u64::from(STT_RATE) / u64::from(rate.max(1))
     }
 
     /// The timeline position of 16 kHz sample `at`.
@@ -189,37 +203,33 @@ impl Voice {
         pos + (at - s.min(at)) * u64::from(rate) / u64::from(STT_RATE)
     }
 
-    /// Audio placed at `pos`; what closed.
+    /// Audio placed at `pos`; what closed. All of it goes in: audio
+    /// placed over the end of what came before is still this speaker's
+    /// next audio (the clock moved back, not the voice), so it is fed
+    /// whole and the clock noted. Skipping the overlap, as this did,
+    /// cut the start of a phrase whenever a talk spurt arrived a little
+    /// sooner than the one before it.
     fn feed(&mut self, rate: u32, pos: u64, samples: &[i16]) -> Vec<Segment> {
-        let end = pos + samples.len() as u64;
-        if end <= self.next {
-            return Vec::new();
-        }
         let mut closed = Vec::new();
         if pos > self.next {
             let gap = pos - self.next;
             let pad = gap.min(PAD_MS * u64::from(rate) / 1000);
             closed.extend(self.push(&vec![0.0; usize::try_from(pad).unwrap_or(0)]));
             if gap > pad {
-                self.jumps.push((self.fed, pos));
+                self.jumps.push((self.at16(rate), pos));
             }
-            self.next = pos;
+        } else if pos < self.next {
+            self.jumps.push((self.at16(rate), pos));
         }
-        let skip = usize::try_from(self.next - pos).unwrap_or(usize::MAX);
-        let audio: Vec<f32> = samples
-            .iter()
-            .skip(skip)
-            .map(|s| f32::from(*s) / 32_768.0)
-            .collect();
+        let audio: Vec<f32> = samples.iter().map(|s| f32::from(*s) / 32_768.0).collect();
         closed.extend(self.push(&audio));
-        self.next = end;
+        self.next = pos + samples.len() as u64;
         closed
     }
 
     /// The end: what is left.
     fn finish(&mut self) -> Vec<Segment> {
         let rest = self.to16.flush();
-        self.fed += rest.len() as u64;
         let mut closed = self.seg.push(&rest);
         closed.extend(self.seg.finish());
         closed
@@ -373,6 +383,17 @@ impl Worker {
             };
             rec.busy += started.elapsed();
             rec.speech_secs += seg.samples.len() as f64 / f64::from(STT_RATE);
+            // Where each stretch was and what came of it, without the
+            // words (the log is not the transcript). With `logging.level:
+            // info,server::recorder::transcribe=debug`, a gap in a
+            // transcript shows as a stretch the voice detector never
+            // closed, or one Parakeet heard nothing in.
+            debug!(
+                "transcriber: recording {rec_id}: {:.1} s of speech at {:.1} s: {} words",
+                seg.samples.len() as f64 / f64::from(STT_RATE),
+                ms(voice.place(seg.start_sample, rate)) as f64 / 1000.0,
+                heard.words.len(),
+            );
             if heard.text.is_empty() {
                 continue;
             }
@@ -518,16 +539,15 @@ mod tests {
     }
 
     #[test]
-    fn audio_placed_twice_is_fed_once() {
+    fn audio_laid_over_the_last_is_fed_whole_and_its_time_noted() {
         let mut v = Voice::new(48_000, 0).unwrap();
         v.feed(48_000, 0, &[0; 960]);
-        let fed = v.fed;
-        // Wholly before what was fed: nothing.
-        v.feed(48_000, 0, &[0; 960]);
-        assert_eq!(v.fed, fed);
-        // Half over it: only the new half (the resampler may hold some
-        // back, so count what went in through `next`).
+        // A talk spurt placed 10 ms before the last one ended: all of
+        // it goes in, and its words are timed from where it was laid.
         v.feed(48_000, 480, &[0; 960]);
+        assert_eq!(v.taken, 1_920, "nothing of either frame was left out");
+        assert_eq!(v.jumps.last(), Some(&(320, 480)), "the clock moved back");
         assert_eq!(v.next, 1_440);
+        assert_eq!(v.place(320, 48_000), 480);
     }
 }

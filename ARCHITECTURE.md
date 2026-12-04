@@ -513,11 +513,15 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   ramble-core 0.3.1, from `main` by commit
   (`default-features = false, features = ["stt"]`: no microphone, no
   cpal): per speaker a 16 kHz resampler and a Silero
-  segmenter (cut at 12 s), one Parakeet `Transcriber` for every speaker
+  segmenter (cut at 30 s, as Ramble cuts), one Parakeet `Transcriber` for every speaker
   and recording (word timestamps). A gap in a speaker's audio (they
   send nothing while silent) is fed as up to 1.2 s of silence, enough
   to close the segment, and a longer one is skipped and noted
   (`Voice::jumps`), so word times map back to the recording's clock.
+  Audio the mixer lays over the end of the speaker's last (a clock
+  moved back a frame, a spurt that arrived sooner) is fed whole and
+  noted as a jump back: nothing of a speaker's audio is left out of
+  their transcript (it was skipped, cutting phrase starts).
   At the end the tick sends the speakers' names (`TranscriptOrder`);
   the pieces become turns (a speaker's pause under 1 s, with no one
   else starting, keeps a turn), overlaps are computed, and the `.txt`,
@@ -1026,8 +1030,9 @@ Channel view's bar, and in the list's where the sidebar is wide enough
 (`record-fits`). Channel view's `UsageIsle` repeats the sidebar's
 status block — `status-color`, `latency-line`, `resource-line` — and
 `stream-watching` while we share, from the same 2 s `NetworkStats`
-sample and the share's stats timer; it sits left of the bar where it
-fits (`isle-beside`), above it otherwise. **Leave call** moves us to the lobby
+sample and the share's stats timer (`UsageLines`); it sits left of
+the bar where it fits beside it (`isle-beside`), and otherwise floats
+above the bar, centred on it. **Leave call** moves us to the lobby
 (`hang_up`: a `JoinChannel` for the lobby's id), still connected and
 unseen; from the lobby the button is Disconnect. The sidebar's old
 Messages section and the "Admin logs" conversation are gone, and the

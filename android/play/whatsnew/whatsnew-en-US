@@ -1,6 +1,7 @@
 1.6.0
-• A recording can come with a transcript: who said what and when, as text, JSON and captions.
-• The REC label stays on screen when channels change while a recording runs.
-• What you say right after unmuting is in the recording.
-• A deleted message in a conversation reads whole.
-• A tap on a conversation's time in the inbox no longer closes it.
+• Record a call from its controls. Recordings can come with a transcript: who said what, and when.
+• Channel view shows how your connection is doing.
+• Less battery and data: cameras cost less to watch and pause while the app is in the background.
+• A message notification opens its conversation, even after you closed the app.
+• Long recordings save without filling the phone's memory.
+• Scrolling the emoji or a list no longer closes it, and buttons are easier to hit.

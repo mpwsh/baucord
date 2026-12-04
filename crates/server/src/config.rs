@@ -322,6 +322,10 @@ pub struct UserChannelSettings {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingSettings {
+    /// `error`, `warn`, `info` (the default), `debug` or `trace`; or
+    /// env_logger's directives, for one module more than the rest:
+    /// `info,server::recorder::transcribe=debug` logs each stretch the
+    /// transcriber heard.
     pub level: String,
     /// The statistics block every this many seconds (0 = off).
     pub stats_interval_secs: u64,

@@ -9,6 +9,7 @@ import { Tr } from "tr.slint";
 import { State, Logic } from "globals.slint";
 import { IconBtn, Tip } from "widgets.slint";
 
+
 export component MicBtn inherits IconBtn {
     icon: State.muted ? IconSet.MicOff : IconSet.Mic;
     // In push-to-talk mode the mic lights up while the key is held; a
@@ -141,6 +142,54 @@ export component LeaveCallBtn inherits Rectangle {
             } else {
                 Tip.hide(Tr.leave-call);
             }
+        }
+    }
+}
+
+/// What Channel view's usage isle says (1.6.0): how the call is going
+/// and what the app costs — the sidebar's status block, which Channel
+/// view does not show — and, while we share, how many watch.
+export component UsageLines inherits VerticalLayout {
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 6px;
+        // The link's health, as the sidebar's dot says it.
+        Rectangle {
+            width: 8px;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: State.status-color;
+            }
+        }
+        Text {
+            text: State.latency-line;
+            color: Theme.text-secondary;
+            font-size: Theme.font-xs;
+            vertical-alignment: center;
+        }
+    }
+    if State.resource-line != "" && State.resource-line != " " : Text {
+        text: State.resource-line;
+        color: Theme.text-muted;
+        font-size: Theme.font-xs;
+    }
+    if State.stream-watching != "" : HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 12px;
+            IconDisplay {
+                icon: IconSet.Eye;
+                size: 12px;
+                stroke: State.stream-degraded ? Theme.warning : Theme.text-secondary;
+            }
+        }
+        Text {
+            text: State.stream-watching;
+            color: State.stream-degraded ? Theme.warning : Theme.text-secondary;
+            font-size: Theme.font-xs;
+            vertical-alignment: center;
         }
     }
 }

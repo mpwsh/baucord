@@ -339,14 +339,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // `info` unless the config says otherwise; `logging.level` takes
+    // env_logger's directives too, so one module can say more than the
+    // rest: `info,server::recorder::transcribe=debug`.
     Builder::new()
-        .filter_level(
-            config
-                .logging
-                .level
-                .parse()
-                .unwrap_or(log::LevelFilter::Info),
-        )
+        .filter_level(log::LevelFilter::Info)
+        .parse_filters(config.logging.level.trim())
         .format({
             let log_file = log_file.clone();
             move |_, record| {

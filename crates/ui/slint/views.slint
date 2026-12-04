@@ -13,7 +13,7 @@ import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic, StageTile } from "globals.slint";
 import { IconBtn, AvatarTile, Tip, RoleGlyph, Field } from "widgets.slint";
-import { StageControls, RecordGate, MicBtn, DeafenBtn, HangUpBtn, SettingsBtn, AdminBtn } from "controls.slint";
+import { StageControls, RecordGate, UsageLines, MicBtn, DeafenBtn, HangUpBtn, SettingsBtn, AdminBtn } from "controls.slint";
 
 /// A count on a corner, cobalt.
 component CornerCount inherits Rectangle {
@@ -679,9 +679,7 @@ component Tile inherits Rectangle {
 /// name, REC and timer — a grid of its people, nearly square tiles
 /// sharing the stage evenly in the column count that makes them
 /// biggest, and the call's bar under them.
-/// Channel view's usage isle (1.6.0): how the call is going and what
-/// the app costs — the sidebar's status block, which Channel view does
-/// not show — and, while we share, how many watch.
+/// Channel view's usage isle, left of the bar where it fits beside it.
 component UsageIsle inherits Rectangle {
     width: col.preferred-width;
     height: col.preferred-height;
@@ -689,53 +687,11 @@ component UsageIsle inherits Rectangle {
     background: Theme.bg-secondary;
     border-width: 1px;
     border-color: Theme.border;
-    col := VerticalLayout {
+    col := UsageLines {
         padding-left: Theme.gap-sm + 2px;
         padding-right: Theme.gap-sm + 2px;
         padding-top: 6px;
         padding-bottom: 6px;
-        spacing: 2px;
-        HorizontalLayout {
-            spacing: 6px;
-            // The link's health, as the sidebar's dot says it.
-            Rectangle {
-                width: 8px;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: State.status-color;
-                }
-            }
-            Text {
-                text: State.latency-line;
-                color: Theme.text-secondary;
-                font-size: Theme.font-xs;
-                vertical-alignment: center;
-            }
-        }
-        if State.resource-line != "" && State.resource-line != " " : Text {
-            text: State.resource-line;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
-        }
-        if State.stream-watching != "" : HorizontalLayout {
-            spacing: 6px;
-            Rectangle {
-                width: 12px;
-                IconDisplay {
-                    icon: IconSet.Eye;
-                    size: 12px;
-                    stroke: State.stream-degraded ? Theme.warning : Theme.text-secondary;
-                }
-            }
-            Text {
-                text: State.stream-watching;
-                color: State.stream-degraded ? Theme.warning : Theme.text-secondary;
-                font-size: Theme.font-xs;
-                vertical-alignment: center;
-            }
-        }
     }
 }
 
@@ -856,9 +812,11 @@ export component Stage inherits Rectangle {
             }
         }
         // The usage isle sits left of the bar where it fits beside it,
-        // the bar staying centred; else on a line of its own above it.
+        // the bar staying centred; else it floats above the bar, centred
+        // on it (in the bar it made the bar twice as tall for three
+        // short lines).
         if !root.isle-beside : HorizontalLayout {
-            alignment: start;
+            alignment: center;
             UsageIsle { }
         }
         bar := Rectangle {

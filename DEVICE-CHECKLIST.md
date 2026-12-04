@@ -1592,11 +1592,18 @@ compiled, and nothing here was run on a device.
   the bar, its numbers the same as the channel list's status block and
   changing every 2 s; share your screen: "Your stream · N watching"
   appears and counts a viewer within two seconds of them opening it.
-  Narrow the window: the isle moves above the bar, nothing overlaps.
-  Phone, Channel view: the isle is above the bar [1.6.0].
-- [ ] **new** A server built with transcripts: talk without a pause for
-  15 seconds and stop; the transcript has the last words (ramble-core
-  0.3.1). A transcript's .txt card shows TXT in its tile [1.6.0].
+  Narrow the window: the isle moves above the bar, centred on it;
+  nothing overlaps. Phone, Channel view: the isle is above the bar,
+  centred [1.6.0].
+- [ ] **new** A server built with transcripts, `logging.level:
+  info,server::recorder::transcribe=debug`:
+  read a paragraph aloud at a normal pace, with breaths and pauses,
+  for a minute. Every sentence is in the transcript; the log has a
+  `transcriber: … s of speech at … s: N words` line for each stretch,
+  none with 0 words where you spoke. If a sentence is missing, play the
+  WAV at that moment: missing there too, the microphone's noise gate
+  took it (Settings → Audio), not the transcriber. A transcript's .txt
+  card shows TXT in its tile [1.6.0].
 
 ---
 

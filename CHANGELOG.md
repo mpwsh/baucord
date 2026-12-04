@@ -39,7 +39,8 @@ back it up before you update the server (`server backup FILE.tar`).
   that may be recorded. It starts at once; while recording it is the
   stop, which asks first, as the REC label's does.
 - **Channel view shows how the call is going.** A small isle left of
-  its bar (above it when the window is narrow) has the link's health,
+  its bar (above it, centred, where it does not fit beside it) has the
+  link's health,
   the audio and network latency, the app's CPU and memory, and while
   you share, how many watch your stream: what the channel list's
   status block and stream line say, which Channel view did not show.
@@ -187,9 +188,18 @@ back it up before you update the server (`server backup FILE.tar`).
 - **A transcript's text file shows TXT on its card**, not the end of
   `text/plain; charset=utf-8` spilling out of the tile. A file's card
   names its type by its extension, at most five letters.
-- **Transcripts keep the end of a long sentence.** Someone who talked
-  for more than 12 seconds and stopped just after the transcriber cut
-  the stretch lost the words after the cut (ramble-core 0.3.1).
+- **Transcripts lose fewer words.** Someone who talked for more than
+  12 seconds and stopped just after the transcriber cut the stretch
+  lost the words after the cut (ramble-core 0.3.1); stretches are now
+  cut at 30 seconds, as Ramble's own app cuts, so a reader who only
+  breathes between sentences is cut less than a third as often; and
+  audio the mixer laid a little over the end of the speaker's last
+  (a phrase that arrived sooner than the one before) is no longer
+  skipped, which cut the start of the phrase. With `logging.level:
+  info,server::recorder::transcribe=debug` the server logs each
+  stretch it transcribed: when, how long, and how many words, without
+  the words. (`logging.level` takes env_logger's directives now, so
+  one part of the server can say more than the rest.)
 
 ### For server hosts
 
