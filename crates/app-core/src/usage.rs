@@ -199,7 +199,6 @@ pub fn memory() -> Option<u64> {
     // SAFETY: as above.
     let mut info: TaskVmInfo = unsafe { std::mem::zeroed() };
     // 38 units: it fits.
-    #[allow(clippy::cast_possible_truncation)]
     let mut count = (size_of::<TaskVmInfo>() / size_of::<u32>()) as u32;
 
     // SAFETY: `info` is `count` units long, as the call is told, and
@@ -258,11 +257,9 @@ pub fn memory() -> Option<u64> {
     }
 
     // Both sizes are a few dozen bytes.
-    #[allow(clippy::cast_possible_truncation)]
     let full = size_of::<ProcessMemoryCountersEx2>() as u32;
     // EX layout: the two DWORDs plus nine SIZE_Ts, ending at
     // PrivateUsage — accepted by every Windows this app can run on.
-    #[allow(clippy::cast_possible_truncation)]
     let ex_size = (size_of::<u32>() * 2 + size_of::<usize>() * 9) as u32;
 
     // SAFETY: all-integer struct, so zeroed is a valid value; each call

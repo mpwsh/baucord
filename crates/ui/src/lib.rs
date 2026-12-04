@@ -195,7 +195,6 @@ pub mod convert {
                 body: code.as_str().into(),
                 ..base(3, Some(meta))
             },
-            #[allow(clippy::cast_precision_loss)]
             ChatItem::Image {
                 meta,
                 width,
@@ -289,9 +288,7 @@ pub mod convert {
 
     fn scaled_edge(logical: u32, scale_factor: f32) -> u32 {
         let scale = scale_factor.clamp(1.0, 2.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let edge = (logical as f32 * scale).ceil() as u32;
-        edge
+        (logical as f32 * scale).ceil() as u32
     }
 
     /// Decode for a picture box: the returned dimensions are the

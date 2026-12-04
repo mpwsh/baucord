@@ -16,8 +16,12 @@
 //! Same JNI idioms as `crates/android/src/java.rs` and cpal's `AAudio`
 //! host (jni 0.22): `attach_current_thread` with a closure — which
 //! also catches a Java exception and hands it back as an error — and
-//! `jni_str!` / `jni_sig!` for names. The context is the Activity
-//! `android-activity` registered with `ndk-context`.
+//! `jni_str!` / `jni_sig!` for names. The context is the global
+//! reference to the Activity that `android-activity` registered with
+//! `ndk-context` when the process started: a valid reference for the
+//! process's life, though that Activity may since have been destroyed
+//! and recreated. Only `Context` calls that need no live window are
+//! made on it (`getSystemService`).
 
 use std::time::{Duration, Instant};
 
@@ -56,8 +60,9 @@ fn with_context<R>(
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) };
     let context_raw: jobject = ctx.context().cast();
     vm.attach_current_thread(|env: &mut Env<'_>| {
-        // SAFETY: the NativeActivity's own global reference to the
-        // Activity, valid while the process runs it.
+        // SAFETY: a global reference android-activity created to the
+        // first Activity and never deletes: valid as a JNI reference for
+        // the process's life, whether or not that Activity still runs.
         let context = unsafe { JObject::from_raw(env, context_raw) };
         f(env, &context)
     })

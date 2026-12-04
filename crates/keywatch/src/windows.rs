@@ -105,7 +105,6 @@ struct RawInput {
 /// `size_of::<T>()` as the `u32` the Raw Input calls take.
 const fn size_u32<T>() -> u32 {
     // A handful of bytes, each of them.
-    #[allow(clippy::cast_possible_truncation)]
     {
         size_of::<T>() as u32
     }

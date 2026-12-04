@@ -201,6 +201,7 @@ export global Tr {
     // 1.5: recording, the places, Channel view, the inbox
     in property <string> rec-label;
     in property <string> recording-stop;
+    in property <string> recording-start;
     in property <string> view-list;
     in property <string> view-stage;
     in property <string> view-stage-none;
@@ -293,7 +294,7 @@ export global Tr {
     in property <string> identity-export;
     in property <string> identity-import;
     in property <string> identity-regenerate;
-    in property <string> identity-regenerate-confirm;
+    in property <string> identity-undo;
     // Blocked people and deleting the account (1.2, per server)
     in property <string> blocked-header;
     in property <string> blocked-not-connected;
@@ -320,6 +321,7 @@ export global Tr {
     in property <string> debug-send-log;
     in property <string> debug-copy-log;
     in property <string> debug-clear-log;
+    in property <string> debug-clear-log-confirm;
     in property <string> debug-send-hint;
     in property <string> debug-tail-label;
     in property <string> debug-tail-empty;

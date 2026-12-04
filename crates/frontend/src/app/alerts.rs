@@ -221,11 +221,25 @@ impl AppState {
     /// conversation, on the chat page.
     // Reached when a phone's host reports the tap
     // (`host::open_conversation` → `open_noticed_conversation`).
+    /// The conversation a notification asked for before there was a
+    /// session, now that there is one.
+    pub(super) fn open_pending_notice(&mut self) {
+        if let Some(dm) = self.pending_notice_dm.take() {
+            self.open_noticed_dm(&dm);
+        }
+    }
+
     pub(super) fn open_noticed_dm(&mut self, dm: &str) {
         let Some(user) = user_id_from_hex(dm) else {
             info!("notice tapped with a malformed conversation id");
             return;
         };
+        // No session yet (the tap started the app): opened when one is
+        // up, `open_pending_notice` (P3-37).
+        if !self.connected {
+            self.pending_notice_dm = Some(dm.to_string());
+            return;
+        }
         // The conversation may be gone from the list (a reconnect clears
         // it, a close hides it): its name from the record, else from
         // whoever is online with that id.

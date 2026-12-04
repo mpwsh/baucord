@@ -423,7 +423,6 @@ impl AudioInput {
                 }
                 // Downmixed into the ring in one chunked write, and the
                 // worker woken (`pump`).
-                #[allow(clippy::cast_precision_loss)]
                 pump.push_mono(
                     data.len() / ch,
                     data.chunks_exact(ch).map(|frame| {
@@ -437,8 +436,17 @@ impl AudioInput {
             // loss. Nor counted as overruns, which the data path counts
             // itself — AAudio's xruns were counted twice (review 2026-10,
             // P3-33).
+            // A stream the system invalidated is gone as a lost device
+            // is, and reopened the same way: cpal stops a Core Audio
+            // unit whose device changed its sample rate (Audio MIDI
+            // Setup, a player matching a track's rate) and says "must
+            // be rebuilt". Counted as an error, the microphone stayed
+            // shut until a re-pick or a reconnect.
             move |err| {
-                if matches!(err.kind(), cpal::ErrorKind::DeviceNotAvailable) {
+                if matches!(
+                    err.kind(),
+                    cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+                ) {
                     stats_err.flag(crate::stats::Health::InputFailed);
                 } else {
                     stats_err.input_errors.fetch_add(1, Ordering::Relaxed);
@@ -559,7 +567,6 @@ fn worker_loop(
 
     // Ask the OS for audio-class scheduling. Keeps small buffers glitch-
     // free under load.
-    #[allow(clippy::cast_possible_truncation)]
     let _rt = crate::platform::promote_current_thread(FRAME_SIZE as u32, OPUS_SAMPLE_RATE);
 
     info!("Input worker started (device {device_sample_rate}Hz, resample={needs_resample})");
@@ -618,9 +625,20 @@ fn worker_loop(
         let n_read = popped.len();
 
         if n_read == 0 {
-            // Block until the capture callback delivers more audio. The
-            // callback rings on every buffer, so the timeout is only a
-            // safety net, not a tick (review P1-4).
+            // Block until the capture callback has queued what the next
+            // frame needs: it rings once that much is there, not at
+            // every buffer (P2-45), so the timeout is only a safety net,
+            // not a tick (review P1-4). The look after setting the mark
+            // catches a callback that read the old one.
+            let short = match resampler.as_ref() {
+                Some(r) => r.input_frames_next().saturating_sub(resampler_accum.len()),
+                None => FRAME_SIZE.saturating_sub(accumulator.len()),
+            };
+            config.wake_at.store(short.max(1), Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if ring_consumer.slots() >= short.max(1) {
+                continue;
+            }
             if !wake_rx.wait(crate::platform::LATCH_SAFETY_WAIT) {
                 break;
             }
@@ -835,7 +853,6 @@ mod tests {
         /// `ms` of a tone into the ring, then the callback's ring.
         fn speak(&mut self, ms: usize) {
             for i in 0..OPUS_SAMPLE_RATE as usize * ms / 1000 {
-                #[allow(clippy::cast_precision_loss)]
                 let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3;
                 let _ = self.producer.push(s);
             }

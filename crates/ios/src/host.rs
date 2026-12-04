@@ -137,6 +137,35 @@ impl Hooks for IosHost {
         })
     }
 
+    /// A recording, moved (or copied a piece at a time) into the
+    /// app's Downloads: read whole it was 346 MB of memory per recorded
+    /// hour (P1-27).
+    fn save_download_path(&self, name: &str, _mime: &str, from: &Path) -> Result<Saved, String> {
+        let dir = self
+            .documents
+            .as_ref()
+            .ok_or("the app has no Documents folder")?
+            .join("Downloads");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // A free name, claimed with an empty file the move replaces.
+        let target = write_new(&dir, &safe_name(name), &[]).map_err(|e| e.to_string())?;
+        if std::fs::rename(from, &target).is_err() {
+            std::fs::copy(from, &target).map_err(|e| {
+                let _ = std::fs::remove_file(&target);
+                e.to_string()
+            })?;
+        }
+        let file = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        log::info!("saved {}", target.display());
+        Ok(Saved {
+            target,
+            shown: format!("{} › baucord › Downloads › {file}", t!("pick-from-files")),
+        })
+    }
+
     fn open_target(&self, target: &Path, _mime: &str) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
         preview(mtm, target)

@@ -58,11 +58,12 @@ serde.workspace = true
 # Logging
 log.workspace = true
 
-# ── macOS / Linux: real-time scheduling for the audio worker threads ────
+# ── macOS / iOS / Linux: real-time scheduling for the audio workers ────
 # Windows uses MMCSS directly (platform.rs). `default-features = false`
 # skips the D-Bus/RTKit path on Linux: SCHED_FIFO is requested directly
-# and failure (no rtprio limit) is logged and ignored.
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# and failure (no rtprio limit) is logged and ignored. On Apple both use
+# the Mach time-constraint policy.
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))'.dependencies]
 audio_thread_priority = { version = "0.37", default-features = false }
 
 # ── Android: audio-class nice value + the voice-call path ────────────────

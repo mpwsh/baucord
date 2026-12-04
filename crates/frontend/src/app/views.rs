@@ -39,8 +39,8 @@ const MAIN_STAGE: i32 = 2;
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent facts, not a mode
 pub(crate) struct Stage {
-    /// Cameras on in our channel, by sender: the size they announced.
-    pub cameras: HashMap<u64, (u16, u16)>,
+    /// Cameras on in our channel, by sender.
+    pub cameras: HashSet<u64>,
     /// The cameras we asked the server for.
     pub watching: HashSet<u64>,
     /// Cameras whose first picture arrived since we started watching.
@@ -261,7 +261,6 @@ impl AppState {
 
     /// The panel's edge was let go beside Channel view: keep the width.
     pub(super) fn panel_resized(&mut self, width: f32) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let width = width.clamp(300.0, 1200.0).round() as u16;
         if width != self.settings.ui.panel_width {
             self.settings.ui.panel_width = width;
@@ -315,6 +314,24 @@ impl AppState {
             }
         }
         tiles.extend(us);
+        // A tile that already shows a camera keeps its last picture,
+        // wherever it moved to; the next frame replaces it.
+        let frames: Vec<slint::Image> = tiles
+            .iter()
+            .map(|t| {
+                let id = roster::join_id(t.client_id_lo, t.client_id_hi);
+                if t.camera {
+                    self.session
+                        .stage
+                        .tiles
+                        .get(&id)
+                        .and_then(|i| self.stage_frames.row_data(*i))
+                        .unwrap_or_default()
+                } else {
+                    slint::Image::default()
+                }
+            })
+            .collect();
         self.session.stage.tiles = tiles
             .iter()
             .enumerate()
@@ -326,8 +343,14 @@ impl AppState {
                     self.stage_model.set_row_data(i, tile);
                 }
             }
+            for (i, frame) in frames.into_iter().enumerate() {
+                if self.stage_frames.row_data(i).as_ref() != Some(&frame) {
+                    self.stage_frames.set_row_data(i, frame);
+                }
+            }
         } else {
             self.stage_model.set_vec(tiles);
+            self.stage_frames.set_vec(frames);
         }
         self.refresh_stage_header();
     }
@@ -339,19 +362,6 @@ impl AppState {
         let watching = row.sharing && self.viewers.contains_key(&id);
         let pictured = (self.session.stage.pictured.contains(&id) && !watching)
             || (row.is_us && self.session.stage.self_view);
-        // A tile that already shows a camera keeps its last picture;
-        // the next frame replaces it.
-        let frame = if pictured {
-            self.session
-                .stage
-                .tiles
-                .get(&id)
-                .and_then(|i| self.stage_model.row_data(*i))
-                .map(|t| t.frame)
-                .unwrap_or_default()
-        } else {
-            slint::Image::default()
-        };
         StageTile {
             name: row.name.clone(),
             index: i32::try_from(index).unwrap_or(-1),
@@ -376,7 +386,6 @@ impl AppState {
             watching,
             is_us: row.is_us,
             camera: pictured,
-            frame,
             role: row.role,
             role_icon: row.role_icon.clone(),
             role_color: row.role_color,
@@ -403,6 +412,7 @@ impl AppState {
             s.set_stage_timer("".into());
             s.set_stage_recording(false);
             s.set_stage_can_stop(false);
+            s.set_stage_can_record(false);
             s.set_stage_rec_tip("".into());
             return;
         };
@@ -413,6 +423,7 @@ impl AppState {
         s.set_stage_timer(row.timer_label);
         s.set_stage_recording(row.recording);
         s.set_stage_can_stop(row.can_stop_recording);
+        s.set_stage_can_record(row.can_record);
         s.set_stage_rec_tip(row.rec_tip);
     }
 
@@ -469,6 +480,7 @@ impl AppState {
         }
         self.session.stage.shown = shown;
         self.sync_camera_watch();
+        self.sync_self_view();
     }
 
     pub(super) fn take_camera_started(&mut self, client_id: u64, width: u16, height: u16) {
@@ -479,17 +491,12 @@ impl AppState {
             "{} turned their camera on ({width}x{height})",
             self.username_of(client_id)
         );
-        self.session
-            .stage
-            .cameras
-            .insert(client_id, (width, height));
+        self.session.stage.cameras.insert(client_id);
         // The decoder is ready before any frame can come.
         self.screen
             .tx
             .send(ScreenControl::PeerStartedSharing {
                 client_id: stream_of(client_id),
-                width: u32::from(width),
-                height: u32::from(height),
             })
             .ok();
         self.sync_camera_watch();
@@ -497,13 +504,17 @@ impl AppState {
 
     pub(super) fn take_camera_stopped(&mut self, client_id: u64) {
         // Ours, ended by the server: a move, the lobby, a permission
-        // taken away. The thread stops too.
+        // taken away. The thread stops too. Only a camera the server
+        // was told of is ended by it: after a quick off and on, the
+        // echo of the off stopped the new one (P2-22).
         if Some(client_id) == self.session.our_client_id {
-            self.session.stage.announced = false;
-            self.stop_own_camera(false);
+            if self.session.stage.announced {
+                self.session.stage.announced = false;
+                self.stop_own_camera(false);
+            }
             return;
         }
-        if self.session.stage.cameras.remove(&client_id).is_none() {
+        if !self.session.stage.cameras.remove(&client_id) {
             return;
         }
         // The server let go of our subscription itself.
@@ -539,12 +550,18 @@ impl AppState {
     /// to see (the server already ended those we watched); the new
     /// room's arrive as `CameraStarted`.
     pub(super) fn cameras_after_our_move(&mut self) {
+        // In the lobby our own camera stops here, not at the server's
+        // word: one still opening when we left had not been announced,
+        // so no word came and it ran on (P2-22).
+        if self.in_lobby() && self.session.stage.sending {
+            self.stop_own_camera(true);
+        }
         let ours = self.our_channel();
         let gone: Vec<u64> = self
             .session
             .stage
             .cameras
-            .keys()
+            .iter()
             .copied()
             .filter(|id| self.session.users.get(id).map(|u| u.channel_id) != ours)
             .collect();
@@ -559,19 +576,36 @@ impl AppState {
     /// Watch every camera of our channel while Channel view is seen,
     /// and the camera of anyone whose stream we watch (it shows in the
     /// stream's window, 1.5.2); let the rest go.
-    fn sync_camera_watch(&mut self) {
+    /// A viewer hid its sharer's camera box or showed it again: watch
+    /// the camera only while some place shows it (P2-52).
+    pub(crate) fn viewer_camera_shown(&mut self, id: u64, shown: bool) {
+        if let Some(viewer) = self.viewers.get_mut(&id) {
+            if viewer.camera_shown == shown {
+                return;
+            }
+            viewer.camera_shown = shown;
+        }
+        self.sync_camera_watch();
+    }
+
+    pub(super) fn sync_camera_watch(&mut self) {
         let wanted: HashSet<u64> = if self.in_lobby() {
             HashSet::new()
         } else {
             let ours = self.our_channel();
             let shown = self.session.stage.shown;
+            // A stream's page keeps its sharer's camera, but not a phone
+            // app in the background: 1.7 Mbit/s came down there for
+            // nobody, dropped undecoded (P1-7). The desktop's viewer
+            // windows are always "visible" to the host.
+            let page_seen = crate::app::host_visible();
             self.session
                 .stage
                 .cameras
-                .keys()
+                .iter()
                 .copied()
                 .filter(|id| {
-                    (shown || self.viewers.contains_key(id))
+                    (shown || (page_seen && self.viewers.get(id).is_some_and(|v| v.camera_shown)))
                         && self.session.users.get(id).map(|u| u.channel_id) == ours
                         && !self.client_blocked(*id)
                 })
@@ -624,6 +658,13 @@ impl AppState {
                 .ok();
             self.clear_tile_picture(id);
         }
+        // A viewer whose sharer's camera is on but not watched (the box
+        // hidden, the page out of sight) still offers the button.
+        for (id, viewer) in &self.viewers {
+            if !self.session.stage.watching.contains(id) {
+                viewer.set_camera(self.session.stage.cameras.contains(id), None);
+            }
+        }
     }
 
     /// A camera is gone: its decoder, and its tile goes back to the
@@ -642,7 +683,7 @@ impl AppState {
     fn clear_tile_picture(&self, client_id: u64) {
         // In their stream's window, it goes from there too.
         if let Some(viewer) = self.viewers.get(&client_id) {
-            viewer.set_camera(None);
+            viewer.set_camera(self.session.stage.cameras.contains(&client_id), None);
         }
         let Some(&i) = self.session.stage.tiles.get(&client_id) else {
             return;
@@ -651,8 +692,8 @@ impl AppState {
             && tile.camera
         {
             tile.camera = false;
-            tile.frame = slint::Image::default();
             self.stage_model.set_row_data(i, tile);
+            self.stage_frames.set_row_data(i, slint::Image::default());
         }
     }
 
@@ -665,8 +706,13 @@ impl AppState {
                 .send(client::camera::CameraControl::Stop)
                 .ok();
             self.main.global::<State>().set_camera_on(false);
+            // Settings → Camera's preview shared that camera: it ends
+            // with it, where it stayed "on" over a closed one (P3-26).
+            if crate::settingsui::camera_previewing(self) {
+                crate::settingsui::camera_preview_ended(self);
+            }
         }
-        let ids: Vec<u64> = self.session.stage.cameras.keys().copied().collect();
+        let ids: Vec<u64> = self.session.stage.cameras.iter().copied().collect();
         for id in ids {
             if self.session.stage.watching.contains(&id) {
                 self.screen
@@ -684,6 +730,7 @@ impl AppState {
                 .ok();
         }
         self.session.stage = Stage::default();
+        self.sync_self_view();
     }
 
     /// One prepared camera frame: into their stream's window when we
@@ -695,8 +742,9 @@ impl AppState {
             return false;
         }
         self.session.stage.pictured.insert(sender);
-        if let Some(viewer) = self.viewers.get(&sender) {
-            viewer.set_camera(Some(slint::Image::from_rgba8(f.buffer)));
+        // A viewer that hid the box leaves the frames to the tile.
+        if let Some(viewer) = self.viewers.get(&sender).filter(|v| v.camera_shown) {
+            viewer.set_camera(true, Some(slint::Image::from_rgba8(f.buffer)));
             return true;
         }
         let Some(&i) = self.session.stage.tiles.get(&sender) else {
@@ -705,9 +753,14 @@ impl AppState {
         let Some(mut tile) = self.stage_model.row_data(i) else {
             return false;
         };
-        tile.camera = true;
-        tile.frame = slint::Image::from_rgba8(f.buffer);
-        self.stage_model.set_row_data(i, tile);
+        // The tile's row changes once, when its camera comes on; each
+        // frame after that is a row of the frames' model (P2-54).
+        if !tile.camera {
+            tile.camera = true;
+            self.stage_model.set_row_data(i, tile);
+        }
+        self.stage_frames
+            .set_row_data(i, slint::Image::from_rgba8(f.buffer));
         true
     }
 }
@@ -860,7 +913,9 @@ impl AppState {
                     ))
                     .ok();
             }
-            CameraEvent::Stopped => {}
+            // The camera closed: the self-view's buffers go with it.
+            CameraEvent::Stopped => self.self_view.clear(),
+            CameraEvent::Cameras(names) => crate::settingsui::camera_list(self, names),
             CameraEvent::Heights(heights) => {
                 crate::settingsui::camera_heights(self, &heights);
             }
@@ -905,19 +960,31 @@ impl AppState {
             .ok();
     }
 
-    /// The self-view's newest picture onto our tile, if one came.
+    /// Tell the camera thread whether the self-view shows anywhere: on
+    /// our tile while Channel view is on screen (as the others' cameras
+    /// are watched only then), or as Settings → Camera's preview. It
+    /// makes no picture while nothing does. Called wherever either one
+    /// changes.
+    pub(crate) fn sync_self_view(&self) {
+        let wanted = self.session.stage.shown || crate::settingsui::camera_previewing(self);
+        self.camera.shared.set_preview_wanted(wanted);
+    }
+
+    /// The self-view's newest picture onto our tile, if one came. One
+    /// comes for every frame of the camera, so this allocates nothing:
+    /// the picture is copied into one of a few buffers filled in turn,
+    /// and the camera thread gets its own back for the next.
     pub(super) fn take_camera_preview(&mut self) {
-        let Some((pixels, w, h)) = self
-            .camera
-            .shared
-            .preview
-            .lock()
-            .ok()
-            .and_then(|mut p| p.take())
-        else {
+        let Some((pixels, w, h)) = self.camera.shared.take_preview() else {
             return;
         };
-        crate::settingsui::camera_preview(self, &pixels, w, h);
+        let picture = self.self_view.fill(&pixels, w, h);
+        self.camera.shared.recycle(pixels);
+        let Some(picture) = picture else {
+            return;
+        };
+        let picture = slint::Image::from_rgba8(picture);
+        crate::settingsui::camera_preview(self, &picture);
         if !self.session.stage.sending {
             return;
         }
@@ -928,16 +995,12 @@ impl AppState {
         let Some(&i) = self.session.stage.tiles.get(&us) else {
             return;
         };
-        let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
-        let bytes = buffer.make_mut_bytes();
-        if bytes.len() != pixels.len() {
-            return;
-        }
-        bytes.copy_from_slice(&pixels);
         if let Some(mut tile) = self.stage_model.row_data(i) {
-            tile.camera = true;
-            tile.frame = slint::Image::from_rgba8(buffer);
-            self.stage_model.set_row_data(i, tile);
+            if !tile.camera {
+                tile.camera = true;
+                self.stage_model.set_row_data(i, tile);
+            }
+            self.stage_frames.set_row_data(i, picture);
         }
     }
 }

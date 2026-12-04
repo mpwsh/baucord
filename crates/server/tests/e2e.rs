@@ -2173,14 +2173,16 @@ fn custom_roles_come_from_the_cli_and_reach_the_room() {
     let mut alice = w.connect("alice");
     let alice_user = alice.key.user_id();
 
-    // The table arrives on join: the built-ins, in rank order.
+    // The table arrives on join: the built-ins and migration 8's
+    // `recorder`, in rank order. (A new database had lost that role:
+    // the list was the four built-ins.)
     let names = alice.wait_for(&mut w, &mut [], |m| match m {
         ServerMessage::RoleList { roles } => {
             Some(roles.iter().map(|r| r.name.clone()).collect::<Vec<_>>())
         }
         _ => None,
     });
-    assert_eq!(names, ["guest", "member", "organizer", "admin"]);
+    assert_eq!(names, ["guest", "recorder", "member", "organizer", "admin"]);
     let deadline = Instant::now() + Duration::from_secs(5);
     while w.server().persistence().stats().queued > 0 {
         assert!(Instant::now() < deadline, "rows never landed");
@@ -3111,6 +3113,10 @@ fn the_owner_edits_or_deletes_and_an_admin_can_too_but_config_channels_stay() {
         }
         _ => None,
     });
+    // Its creator went straight in, and a rename keeps them there: it
+    // sent everyone in the room to the lobby (P2-5).
+    let org_id = org.id;
+    assert_eq!(w.server().channel_of(org_id), Some(games));
     let other_code = w.invite(protocol::permissions::ROLE_ORGANIZER);
     let mut other = w.connect_as("other", Auth::Invite { code: other_code });
     other.send(&mut w, &ClientMessage::DeleteChannel { channel_id: games });
@@ -7018,7 +7024,6 @@ fn a_recording_reaches_the_people_in_it_and_nobody_else() {
     for seq in 0..50u32 {
         let pcm: Vec<f32> = (0..960)
             .map(|i| {
-                #[allow(clippy::cast_precision_loss)]
                 let t = (seq * 960 + i) as f32 / 48_000.0;
                 0.4 * (std::f32::consts::TAU * 440.0 * t).sin()
             })
@@ -7316,4 +7321,232 @@ fn a_camera_is_seen_by_its_channel_on_a_track_of_its_own() {
         ServerMessage::CameraStopped { client_id } if *client_id == alice_id => Some(()),
         _ => None,
     });
+}
+
+/// The apps drop what they know by channel id when the list comes, and
+/// wait for the server to say it again by the new ids. It said the
+/// timers and not the recordings (1.5.0): the REC label went from every
+/// screen at the first channel made, edited or expired, while the
+/// server went on recording.
+#[test]
+fn a_recording_is_named_again_when_the_channel_list_changes() {
+    let dir = temp_dir("recording-list");
+    let mut w = World::new(persistent_config(
+        vec![open_channel("General", true), open_channel("Games", false)],
+        &dir,
+    ));
+    let boot = w.bootstrap_code();
+    let mut admin = w.connect_as("mpw", Auth::Invite { code: boot });
+    let mut alice = w.connect_member("alice");
+    let org_code = w.invite(protocol::permissions::ROLE_ORGANIZER);
+    let mut org = w.connect_as("org", Auth::Invite { code: org_code });
+    org.join(&mut w, 1, None);
+    w.settle(
+        &mut [&mut org, &mut admin, &mut alice],
+        Duration::from_millis(500),
+    );
+    admin.send(&mut w, &ClientMessage::StartRecording { channel_id: 0 });
+    let rec_id = alice.wait_for(&mut w, &mut [&mut admin, &mut org], |m| match m {
+        ServerMessage::RecordingStarted {
+            channel_id: 0,
+            rec_id,
+            ..
+        } => Some(*rec_id),
+        _ => None,
+    });
+
+    // Someone elsewhere makes a channel: the list goes to everyone.
+    alice.inbox.clear();
+    org.send(
+        &mut w,
+        &ClientMessage::CreateChannel(ChannelSpec {
+            name: "Backroom".to_string(),
+            password: None,
+            user_limit: None,
+            min_role: None,
+            permanent: false,
+            afk_after_min: None,
+        }),
+    );
+    let general = alice.wait_for(&mut w, &mut [&mut admin, &mut org], |m| match m {
+        ServerMessage::ChannelListUpdated { channels, .. } => {
+            channels.iter().find(|c| c.name == "General").map(|c| c.id)
+        }
+        _ => None,
+    });
+    w.settle(
+        &mut [&mut org, &mut admin, &mut alice],
+        Duration::from_millis(300),
+    );
+    let list_at = alice
+        .inbox
+        .iter()
+        .position(|m| matches!(m, ServerMessage::ChannelListUpdated { .. }))
+        .expect("the list");
+    assert!(
+        alice.inbox[list_at..].iter().any(|m| matches!(
+            m,
+            ServerMessage::RecordingStarted { channel_id, rec_id: id, .. }
+                if *channel_id == general && *id == rec_id
+        )),
+        "the recording is not named after the list: {:?}",
+        &alice.inbox[list_at..]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A channel deleted under someone on camera sends them to the lobby
+/// without a move of their own: the camera goes off for them and for
+/// whoever watched it. It stayed on (1.5): captured, uploaded and
+/// relayed from the lobby.
+#[test]
+fn a_camera_goes_off_when_its_channel_is_deleted() {
+    let mut w = World::new(test_config(vec![open_channel("Lobby", true)]));
+    let boot = w.bootstrap_code();
+    let mut admin = w.connect_as("mpw", Auth::Invite { code: boot });
+    let org_code = w.invite(protocol::permissions::ROLE_ORGANIZER);
+    let mut org = w.connect_as("org", Auth::Invite { code: org_code });
+    let mut bob = w.connect_member("bob");
+    let org_id = org.id;
+    org.send(
+        &mut w,
+        &ClientMessage::CreateChannel(ChannelSpec {
+            name: "Backroom".to_string(),
+            password: None,
+            user_limit: None,
+            min_role: None,
+            permanent: true,
+            afk_after_min: None,
+        }),
+    );
+    let backroom = org.wait_for(&mut w, &mut [&mut bob, &mut admin], |m| match m {
+        ServerMessage::ChannelListUpdated { channels, .. } => {
+            channels.iter().find(|c| c.name == "Backroom").map(|c| c.id)
+        }
+        _ => None,
+    });
+    bob.join(&mut w, backroom, None);
+    w.settle(
+        &mut [&mut org, &mut bob, &mut admin],
+        Duration::from_millis(500),
+    );
+    assert_eq!(w.server().channel_of(org_id), Some(backroom));
+    org.send(
+        &mut w,
+        &ClientMessage::CameraStart {
+            width: 640,
+            height: 360,
+        },
+    );
+    bob.wait_for(&mut w, &mut [&mut org, &mut admin], |m| match m {
+        ServerMessage::CameraStarted { client_id, .. } if *client_id == org_id => Some(()),
+        _ => None,
+    });
+    bob.send(
+        &mut w,
+        &ClientMessage::SubscribeCamera { target_id: org_id },
+    );
+    org.wait_for(&mut w, &mut [&mut bob, &mut admin], |m| {
+        matches!(m, ServerMessage::CameraKeyframeRequested { .. }).then_some(())
+    });
+
+    org.inbox.clear();
+    bob.inbox.clear();
+    admin.send(
+        &mut w,
+        &ClientMessage::DeleteChannel {
+            channel_id: backroom,
+        },
+    );
+    // The owner is told, so its app closes the camera; the viewer too.
+    org.wait_for(&mut w, &mut [&mut bob, &mut admin], |m| match m {
+        ServerMessage::CameraStopped { client_id } if *client_id == org_id => Some(()),
+        _ => None,
+    });
+    bob.wait_for(&mut w, &mut [&mut org, &mut admin], |m| match m {
+        ServerMessage::CameraStopped { client_id } if *client_id == org_id => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn a_share_restriction_stops_a_share_and_a_camera_already_running() {
+    let mut w = World::new(test_config(vec![open_channel("Lobby", true)]));
+    let boot = w.bootstrap_code();
+    let mut admin = w.connect_as("mpw", Auth::Invite { code: boot });
+    let mut alice = w.connect_member("alice");
+    let mut bob = w.connect_member("bob");
+    let alice_id = alice.id;
+    let alice_user = alice.key.user_id();
+    alice.send(
+        &mut w,
+        &ClientMessage::ScreenShareStart {
+            width: 1280,
+            height: 720,
+            scope: ShareScope::Channel,
+        },
+    );
+    alice.send(
+        &mut w,
+        &ClientMessage::CameraStart {
+            width: 640,
+            height: 360,
+        },
+    );
+    bob.wait_for(&mut w, &mut [&mut alice, &mut admin], |m| match m {
+        ServerMessage::CameraStarted { client_id, .. } if *client_id == alice_id => Some(()),
+        _ => None,
+    });
+    assert!(bob
+        .inbox
+        .iter()
+        .any(|m| matches!(m, ServerMessage::ScreenShareStarted { client_id, .. } if *client_id == alice_id)));
+    alice.inbox.clear();
+    bob.inbox.clear();
+    admin.admin(
+        &mut w,
+        1,
+        AdminCommand::Restrict {
+            target: AdminTarget::User(alice_user),
+            kind: RestrictionKind::Share,
+            duration_secs: Some(60),
+            reason: String::new(),
+        },
+    );
+    assert_eq!(
+        admin.admin_result(&mut w, &mut [&mut alice, &mut bob], 1),
+        Ok(AdminOutcome::Done)
+    );
+    // The sharer is told both ended, so its app stops capturing; the
+    // room sees both go.
+    alice.wait_for(&mut w, &mut [&mut bob, &mut admin], |m| match m {
+        ServerMessage::CameraStopped { client_id } if *client_id == alice_id => Some(()),
+        _ => None,
+    });
+    w.settle(
+        &mut [&mut alice, &mut bob, &mut admin],
+        Duration::from_millis(200),
+    );
+    for (who, inbox) in [("alice", &alice.inbox), ("bob", &bob.inbox)] {
+        assert!(
+            inbox.iter().any(
+                |m| matches!(m, ServerMessage::ScreenShareStopped { client_id } if *client_id == alice_id)
+            ),
+            "{who} was told the share ended"
+        );
+    }
+    assert!(bob.inbox.iter().any(
+        |m| matches!(m, ServerMessage::CameraStopped { client_id } if *client_id == alice_id)
+    ));
+}
+
+#[test]
+fn a_full_servers_snapshot_fits_one_message_at_the_shipped_limits() {
+    // The shipped config's 256 sessions, a long greeting, and as many
+    // channels as config may name: a newcomer still gets its `Init`.
+    let mut config = test_config(vec![open_channel("Lobby", true)]);
+    config.network.max_clients = 256;
+    config.server.greeting_message = "g".repeat(1024);
+    let mut w = World::new(config);
+    assert!(w.server().snapshot_fits(None));
 }

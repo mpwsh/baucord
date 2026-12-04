@@ -729,7 +729,7 @@ for event in bot.events() {                   // Outbound::Status / Dispatch / E
         <li>
           <strong>With Docker</strong>, the gateway's
           <code>Dockerfile</code> in <code>crates/gateway</code> builds the
-          same binary on the server image's base; run it beside the server
+          same binary the way the server image is built; run it beside the server
           with the key on a volume:
           <pre><code>docker run -v musicbot:/data -e BAUCORD_SERVER=server:51000 \
     -e BAUCORD_BOT_NAME=MusicBot -e BAUCORD_KEY=/data/musicbot.key \

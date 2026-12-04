@@ -11,7 +11,7 @@ command-line program.
 | file | what | who uses it |
 |---|---|---|
 | `Info.plist` | the bundle's Info.plist; `package.sh` writes the version in | — |
-| `baucord.entitlements` | what the hardened runtime allows: the microphone, nothing else | Developer ID signing |
+| `baucord.entitlements` | what the hardened runtime allows: the microphone and the camera, nothing else | Developer ID signing |
 | `package.sh` | binaries → `baucord.app` → the `.dmg` and the updater's `.zip`; signs and notarizes | `release.yml`, job `macos-app` |
 
 ## 1. What a release publishes for macOS

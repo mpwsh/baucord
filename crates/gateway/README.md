@@ -160,8 +160,8 @@ bitrate of `--voice-kbps`) and sends one every 20 ms, so a bot may push
 a whole song at once — up to ten seconds ahead, after which its socket
 waits (back-pressure), which is how `ffmpeg … | bot` pacing works out.
 The speaking light goes on with the first frame and off 200 ms after
-the last. `{"op":"voice","t":"STOP"}` drops what is queued (the bot
-stopped the song). Stereo sources are the bot's to mix down (`-ac 1`
+the last. `{"op":"voice","t":"STOP"}` drops what this bot has queued
+(the bot stopped the song); another bot's audio plays on. Stereo sources are the bot's to mix down (`-ac 1`
 in ffmpeg); the apps decode mono.
 
 ## 3. Three bots
@@ -247,10 +247,13 @@ goodbye to the server. Everything else — admission, the pin, reconnect
 - The key file is the identity. The gateway writes it `0600`; a bot
   never sees it (the bot has the WebSocket, not the key).
 - On the loopback no token is needed: whoever runs programs on the
-  machine already owns the bot. Elsewhere `--token` is mandatory, and
+  machine already owns the bot. A request a browser sends (it carries
+  an `Origin` header) is refused then, so a web page cannot reach the
+  gateway; set `--token` to let one in. Elsewhere `--token` is mandatory, and
   put TLS in front (a reverse proxy) — the gateway speaks plain `ws://`.
 - A bot that stops reading its frames is dropped after 4096 queued
-  frames, not buffered without bound; a bot pushing audio faster than
+  frames, not buffered without bound, with a close frame (policy,
+  "frames not read in time") so it knows why; a bot pushing audio faster than
   the room plays waits on its socket.
 - Chat rate limits apply to the bot as to anyone (`RATE_LIMITED`).
 

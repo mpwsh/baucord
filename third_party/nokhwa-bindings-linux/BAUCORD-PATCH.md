@@ -55,6 +55,13 @@ cameras, fractional rates).
    `v4l2-ctl` list was plain YUYV and MJPEG at 1/30 and 1/15). A node
    that cannot be opened to ask is kept.
 
+9. **A stream that stops is an error after 5 seconds** (`open_stream`).
+   v4l 0.14.0 polls with no timeout unless one is set, and upstream
+   set none: a camera that stopped delivering (a v4l2loopback whose
+   source closed) left `frame` waiting for ever, and baucord's camera
+   thread with it. The button stayed on, the device open, the camera
+   unusable until a restart (baucord 1.6.0, P1-22).
+
 The crate gained a `log = "0.4"` dependency, and tests for the helpers
 (`internal::baucord_tests`; run with `cargo test --lib` in this
 folder). Nothing else in `src/` differs from the published crate. Not

@@ -669,6 +669,19 @@ impl FfmpegEncoder {
 }
 
 impl VideoEncoder for FfmpegEncoder {
+    fn set_quality(&mut self, quality: Quality) -> bool {
+        if quality != self.quality {
+            log::info!(
+                "encoder: quality {} → {quality}; a new session at the next frame",
+                self.quality
+            );
+            self.quality = quality;
+            // Opened again from the next frame, as for a new source.
+            self.session = None;
+        }
+        true
+    }
+
     /// Encode one RGBA frame. See [`VideoEncoder::encode`] for the output
     /// contract (zero or more access units, one `EncodedFrame` each).
     fn encode(&mut self, frame: &Frame) -> Result<Vec<EncodedFrame>, CodecError> {
@@ -787,9 +800,7 @@ fn qp_floor_after_oversize(current: Option<u32>, bytes: usize, limit: usize) -> 
 /// to spare: six QP halve an H.264 frame, give or take, so 6·log2 of
 /// the ratio — rounded up to whole steps, one to four of them.
 fn qp_rise_to_fit(bytes: usize, limit: usize) -> u32 {
-    #[allow(clippy::cast_precision_loss)]
     let ratio = bytes as f64 * 1.15 / limit.max(1) as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rise = (6.0 * ratio.log2()).ceil().max(0.0) as u32;
     (rise.div_ceil(QP_FLOOR_STEP) * QP_FLOOR_STEP).clamp(QP_FLOOR_STEP, 4 * QP_FLOOR_STEP)
 }
@@ -866,6 +877,26 @@ pub struct FfmpegDecoder {
     rgba_frame: Option<VideoFrame>,
     /// The split of the last call that produced a picture.
     last_timing: Option<crate::DecodeTiming>,
+    /// The largest picture handed out ([`VideoDecoder::set_output_bound`]).
+    bound: Option<(u32, u32)>,
+}
+
+/// `w × h` shrunk to fit `bound`, aspect kept, never upscaled, even.
+fn bounded(w: u32, h: u32, bound: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((bw, bh)) = bound else {
+        return (w, h);
+    };
+    if w <= bw && h <= bh {
+        return (w, h);
+    }
+    let (w64, h64) = (u64::from(w), u64::from(h));
+    let (ow, oh) = if w64 * u64::from(bh) >= h64 * u64::from(bw) {
+        (u64::from(bw), h64 * u64::from(bw) / w64)
+    } else {
+        (w64 * u64::from(bh) / h64, u64::from(bh))
+    };
+    let even = |v: u64| u32::try_from(v & !1).unwrap_or(u32::MAX).max(2);
+    (even(ow), even(oh))
 }
 
 /// Decoded widths that are a multiple of this convert straight into the
@@ -881,6 +912,8 @@ struct DecoderSws {
     ctx: SwsContext,
     w: u32,
     h: u32,
+    /// The size it scales to.
+    out: (u32, u32),
     format: Pixel,
     color_space: ffmpeg::color::Space,
     color_range: ffmpeg::color::Range,
@@ -906,6 +939,7 @@ impl FfmpegDecoder {
             scratch_frame: VideoFrame::empty(),
             rgba_frame: None,
             last_timing: None,
+            bound: None,
         })
     }
 
@@ -954,6 +988,7 @@ impl FfmpegDecoder {
         let format = self.decoded_frame.format();
         let color_space = self.decoded_frame.color_space();
         let color_range = self.decoded_frame.color_range();
+        let (ow, oh) = bounded(w, h, self.bound);
 
         // (Re)build the scaler when the source parameters change. This is
         // what makes mid-stream resolution/quality switches safe without
@@ -963,6 +998,7 @@ impl FfmpegDecoder {
             Some(s) => {
                 s.w != w
                     || s.h != h
+                    || s.out != (ow, oh)
                     || s.format != format
                     || s.color_space != color_space
                     || s.color_range != color_range
@@ -972,7 +1008,7 @@ impl FfmpegDecoder {
             if self.sws.is_some() {
                 log::info!("decoder: stream parameters changed, rebuilding scaler ({w}x{h})");
             }
-            let mut ctx = SwsContext::get(format, w, h, Pixel::RGBA, w, h, Flags::FAST_BILINEAR)
+            let mut ctx = SwsContext::get(format, w, h, Pixel::RGBA, ow, oh, Flags::FAST_BILINEAR)
                 .map_err(|e| CodecError::ColorConversion(e.to_string()))?;
 
             // YUV(limited, signaled colorspace) → RGBA(full). Falls back to
@@ -985,6 +1021,7 @@ impl FfmpegDecoder {
                 ctx,
                 w,
                 h,
+                out: (ow, oh),
                 format,
                 color_space,
                 color_range,
@@ -993,10 +1030,10 @@ impl FfmpegDecoder {
         }
 
         let sws = self.sws.as_mut().expect("built above");
-        let data = if w.is_multiple_of(DIRECT_WIDTH_MULTIPLE) {
+        let data = if ow.is_multiple_of(DIRECT_WIDTH_MULTIPLE) {
             // Straight into the buffer that goes to the present thread
             // (review P1-11: a scratch frame and a row copy before).
-            convert_into_pool(&mut sws.ctx, &self.decoded_frame, w, h)?
+            convert_into_pool(&mut sws.ctx, &self.decoded_frame, ow, oh)?
         } else {
             // swscale's SIMD paths write whole blocks of pixels: past the
             // end of a row (and of a tight buffer) or short of it (the
@@ -1004,7 +1041,7 @@ impl FfmpegDecoder {
             // rows are padded for it; a width like 1366 takes this path.
             let rgba_frame = self
                 .rgba_frame
-                .get_or_insert_with(|| VideoFrame::new(Pixel::RGBA, w, h));
+                .get_or_insert_with(|| VideoFrame::new(Pixel::RGBA, ow, oh));
             sws.ctx
                 .run(&self.decoded_frame, rgba_frame)
                 .map_err(|e| CodecError::ColorConversion(e.to_string()))?;
@@ -1012,9 +1049,9 @@ impl FfmpegDecoder {
             // are appended, so nothing is zero-filled first.
             let stride = rgba_frame.stride(0);
             let src = rgba_frame.data(0);
-            let row_bytes = w as usize * 4;
-            let mut data = crate::pool::take(row_bytes * h as usize);
-            for row in 0..h as usize {
+            let row_bytes = ow as usize * 4;
+            let mut data = crate::pool::take(row_bytes * oh as usize);
+            for row in 0..oh as usize {
                 let src_start = row * stride;
                 data.extend_from_slice(&src[src_start..src_start + row_bytes]);
             }
@@ -1027,8 +1064,8 @@ impl FfmpegDecoder {
 
         Ok(Some(DecodedFrame {
             data,
-            width: w,
-            height: h,
+            width: ow,
+            height: oh,
             format: crate::PictureFormat::Rgba,
         }))
     }
@@ -1041,6 +1078,10 @@ impl VideoDecoder for FfmpegDecoder {
 
     fn last_timing(&self) -> Option<crate::DecodeTiming> {
         self.last_timing
+    }
+
+    fn set_output_bound(&mut self, width: u32, height: u32) {
+        self.bound = Some((width, height));
     }
 
     fn flush(&mut self) {
@@ -1491,6 +1532,9 @@ fn convert_into_pool(
         ptr::null_mut(),
     ];
     let strides: [c_int; 4] = [row_bytes as c_int, 0, 0, 0];
+    // The slice is the whole source picture, which is taller than the
+    // output when the decoder has a bound.
+    let src_h = src.height() as c_int;
     // SAFETY: the scaler was built for `src`'s format and size with a
     // `w × h` RGBA output (`decode` rebuilds it when either changes);
     // `src` is a decoded frame whose planes FFmpeg owns, and `data` has
@@ -1503,7 +1547,7 @@ fn convert_into_pool(
             (*input).data.as_ptr().cast(),
             (*input).linesize.as_ptr(),
             0,
-            h as c_int,
+            src_h,
             planes.as_ptr(),
             strides.as_ptr(),
         )
@@ -1579,6 +1623,16 @@ fn scale_packed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bounded_picture_keeps_its_aspect_and_is_never_upscaled() {
+        assert_eq!(bounded(1280, 720, Some((640, 360))), (640, 360));
+        assert_eq!(bounded(1920, 1080, Some((640, 360))), (640, 360));
+        assert_eq!(bounded(640, 480, Some((640, 360))), (480, 360));
+        assert_eq!(bounded(320, 240, Some((640, 360))), (320, 240), "never up");
+        assert_eq!(bounded(1280, 720, None), (1280, 720));
+        assert_eq!(bounded(1366, 768, Some((640, 360))), (640, 358), "even");
+    }
+
     use super::*;
 
     /// The protocol's frame limit (255 chunks of 1080 B).

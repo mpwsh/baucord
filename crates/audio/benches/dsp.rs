@@ -28,7 +28,6 @@ use rubato::Resampler;
 fn tone(rate: u32, frames: usize) -> Vec<f32> {
     (0..frames)
         .map(|i| {
-            #[allow(clippy::cast_precision_loss)]
             let t = i as f32 / rate as f32;
             (t * 440.0 * std::f32::consts::TAU).sin() * 0.5
         })
@@ -84,7 +83,6 @@ fn payloads() -> Vec<Vec<u8>> {
         .map(|frame| {
             let pcm: Vec<f32> = (0..FRAME_SIZE)
                 .map(|i| {
-                    #[allow(clippy::cast_precision_loss)]
                     let t = (frame as usize * FRAME_SIZE + i) as f32 / 48_000.0;
                     (t * 300.0 * std::f32::consts::TAU).sin() * 0.4
                 })
@@ -102,7 +100,6 @@ fn tick(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTi
     let mut jb = AdaptiveJitterBuffer::new(48_000, 10, Arc::new(PeerTable::default()));
     let mut out = vec![0.0f32; FRAME_SIZE];
     let mut seq: u32 = 0;
-    #[allow(clippy::cast_possible_truncation)]
     let frame = FRAME_SIZE as u32;
 
     group.bench_function(format!("tick_{peers}_peer"), |b| {

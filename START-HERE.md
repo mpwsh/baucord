@@ -1,12 +1,11 @@
 # baucord — start here
 
-baucord is a voice, text and screen-sharing app in Rust: a self-hosted
-relay server (QUIC, no media mixing), a desktop client for Windows,
+baucord is a voice, text, screen-sharing and camera app in Rust: a
+self-hosted relay server (QUIC; it mixes voice only to record it), a desktop client for Windows,
 macOS and Linux, and clients for Android and iPhone that run the same
-Rust engine and the same Slint UI. It is in daily use: 1.2.1 is the
-latest release (2026-10-13; 1.4.0, with the 2026-10 review's fixes,
-Settings → Stream, the bot gateway and the rest of the bot/plugin
-framework to come, is next, CHANGELOG.md), desktop users on the in-app updater (macOS as
+Rust engine and the same Slint UI. It is in daily use: 1.5.2 is the
+latest release and 1.6.0 (transcripts of recordings, the 2026-11
+review's fixes) is next, CHANGELOG.md; desktop users on the in-app updater (macOS as
 `baucord.app` in a disk image from the next release), Android as a
 sideloaded APK and on Play's internal test, iPhone on TestFlight,
 the official server in Docker.
@@ -33,7 +32,7 @@ for the work at hand (§3). Everything else is linked from here.
 
   ```sh
   cd ~/projects/baucord && COPYFILE_DISABLE=1 tar -czf ~/baucord-src.tar.gz \
-    --exclude target --exclude ios-target --exclude android-target \
+    --exclude target \
     --exclude .git --exclude .gradle --exclude build --exclude DerivedData \
     --exclude node_modules --exclude out --exclude .DS_Store \
     --exclude local.properties --exclude '*.xcodeproj' \
@@ -41,7 +40,8 @@ for the work at hand (§3). Everything else is linked from here.
     --exclude '*.pem' --exclude '*.key' --exclude '*.der' --exclude '*.cer' \
     --exclude '*.mobileprovision' --exclude '.env*' \
     --exclude '*.apk' --exclude '*.aab' --exclude '*.ipa' --exclude '*.so' --exclude '*.a' \
-    --exclude '*.log' --exclude '*.log.1' --exclude '*.db' --exclude '*.sqlite' .
+    --exclude '*.log' --exclude '*.log.1' --exclude '*.db' --exclude '*.sqlite' \
+    --exclude '*.db-wal' --exclude '*.db-shm' --exclude './data' --exclude './server.yaml' .
   ```
 
   (It leaves out build output, git history, signing material and logs.
@@ -78,7 +78,6 @@ for the work at hand (§3). Everything else is linked from here.
 | file | what it is | read it |
 |---|---|---|
 | `START-HERE.md` | this | first, every time |
-| `prompt.md` | the message the user opens a session with | — |
 | `SESSION-GUIDE.md` | the working manual: sandbox setup and checks (§1), the crate map (§2), what shipped (§3), rules learned (§4) | every session; §4 by area |
 | `PRODUCTION-PLAN.md` | the prioritized list of what is left, the decisions waiting on the user, what was done | every session |
 | `PLAY-STORE.md` | the route to Google Play: decisions, account, signing, forms, the closed test, what each step needs | before Play or Android release work |
@@ -124,9 +123,10 @@ The full list is SESSION-GUIDE §4; these break things when forgotten:
 - **The wire is append-only.** Never insert or reorder fields or
   variants (positional postcard); a new message variant needs a **new
   feature bit**; `ALPN` changes only for a deliberate break.
-- **The eight public crates share one version** (`protocol`,
-  `transport`, `client`, `server`, `frontend`, `desktop`, `android`,
-  `ios`); `cargo test -p protocol --test versions` enforces it.
+- **The nine public crates share one version** (`protocol`,
+  `transport`, `client`, `server`, `gateway`, `frontend`, `desktop`,
+  `android`, `ios`); `cargo test -p protocol --test versions` enforces
+  it.
 - **A new native library** (C code, bundled data, icons, fonts) goes
   into `COMPONENTS` in `scripts/licenses.py` with its license file in
   `licenses/native/`. Crates need nothing: CI refreshes the notices
@@ -149,19 +149,12 @@ The full list is SESSION-GUIDE §4; these break things when forgotten:
 - **The server's identity folder must survive every deploy** — it is
   what every client has pinned.
 
-## 5. Where things stand (2026-10-27)
+## 5. Where things stand (2026-12-03)
 
-- **Version 1.4.0** in the crates (released: 1.2.1, 2026-10-13, with
-  the fixes of the 2026-10-10 review; 1.4.0 — the 1.3.0 that was next,
-  renumbered for the bot and plugin framework — carries Settings and
-  the admin panel as pages, the 2026-10 review's fixes and Settings →
-  Stream, PRODUCTION-PLAN.md §2a, CHANGELOG.md); the crate map is
-  SESSION-GUIDE §2, the list of what it carries SESSION-GUIDE §3. 1.2
-  adds what the stores require of a chat app — block, report, delete
-  my account, the terms on the connect card (PERSISTENCE-SPEC §12 S1),
-  Android's foreground service typed for Play (ANDROID-SPEC D63), the
-  third-party notices (Settings → Licenses) — and the chat's
-  stickiness by input (D66) and General's Activity view (D65).
+- **Version 1.6.0** in the crates (released: 1.5.2; 1.6.0 adds
+  transcripts of recordings and the fixes of the 2026-11 review,
+  CHANGELOG.md); the crate map is SESSION-GUIDE §2, the list of what
+  each release carried SESSION-GUIDE §3 and CHANGELOG.md.
 - **Desktop**: in production (Windows mostly), self-updating. macOS
   ships as a universal `baucord.app` in a disk image, Developer ID
   signed and notarized when the secrets are set (macos/README.md).

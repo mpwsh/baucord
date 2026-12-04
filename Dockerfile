@@ -3,10 +3,14 @@
 # (rustup fetches the pinned version) instead of silently building
 # with whatever the tag says.
 ARG RUST_VERSION=1.95
-# Debian 12 (bookworm), like the runtime image below: the untagged
-# variant moved to Debian 13, whose glibc 2.41 the runtime's 2.36
-# cannot run (review 2026-10, P2-28).
-FROM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-bookworm AS chef
+# Debian 13 (trixie), like the runtime image below: builder and runtime
+# share one glibc (2.41), so nothing built here asks for more than the
+# runtime has (review 2026-10, P2-28). Debian 13 since 1.6.0: ONNX
+# Runtime, linked in for transcripts, needs glibc 2.38 (its
+# `__isoc23_strtol` family), which Debian 12's 2.36 lacks. The builder
+# also needs OpenSSL's headers: ort's build script downloads ONNX
+# Runtime over native TLS (this image has them).
+FROM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-trixie AS chef
 WORKDIR /app
 
 # ── Plan: dependency recipe from the manifests only ─────────────────────
@@ -42,11 +46,13 @@ RUN cargo build --profile deploy --locked --package server --bin server
 
 # ── Runtime ─────────────────────────────────────────────────────────────
 # Distroless: glibc + CA certs, no shell, no package manager. The server
-# is pure Rust (rustls, no OpenSSL) so `cc` is all it needs. The builder
-# is Debian bookworm (glibc 2.36) and so is this base — no glibc drift;
-# docker.yaml starts the image once before it pushes it.
+# speaks TLS in pure Rust (rustls; OpenSSL is only the builder's, for
+# ort's download) and links ONNX Runtime statically, which wants the C++
+# runtime: `cc` has both. The builder is Debian 13 (glibc 2.41) and so
+# is this base — no glibc drift; docker.yaml starts the image once
+# before it pushes it.
 # uid 10000 matches setup.sh's chown of ./data/baucord.
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian13
 # /app is owned by the runtime uid (no shell here, so ownership comes
 # from --chown; WORKDIR would create it root-owned, hence it follows
 # the COPY). With `logging.file: ""` in the container config nothing
@@ -54,6 +60,11 @@ FROM gcr.io/distroless/cc-debian12
 COPY --from=builder --chown=10000:10000 /app/target/deploy/server /app/server
 WORKDIR /app
 USER 10000
+# Transcripts (recording.transcribe, 1.6.0): the speech models are
+# downloaded here the first time (about 670 MB), into the mounted data
+# folder, so they survive an update. ONNX Runtime is linked into the
+# binary; the build downloads it (ort's prebuilt library).
+ENV RAMBLE_MODELS_DIR=/app/data/models
 EXPOSE 51000/udp
 # Docker sends SIGTERM to PID 1; the server closes every session with a
 # reason so clients reconnect in ~2 s instead of waiting out the idle

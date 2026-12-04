@@ -371,7 +371,13 @@ jobs:
         # `baucord` — both landed on the same path and the zip got
         # whichever linked last (review P0-5).
         # --locked: Cargo.lock decides, as in pr-check and the image.
-        run: cargo build --locked --profile deploy --target ${{ matrix.target }} -p desktop -p server --features desktop/tray
+        # The zips' server is built without transcripts (1.6.0): ONNX
+        # Runtime needs glibc 2.38, past the Linux build's 2.35 floor
+        # (ubuntu:22.04), and a few hundred MB of model is a server
+        # image's business. The Docker image has them.
+        run: |
+          cargo build --locked --profile deploy --target ${{ matrix.target }} -p desktop --features desktop/tray
+          cargo build --locked --profile deploy --target ${{ matrix.target }} -p server --no-default-features
 
       - name: Verify FFmpeg statically linked + glibc floor (Linux)
         if: runner.os == 'Linux'
@@ -522,7 +528,7 @@ jobs:
           rm "$RUNNER_TEMP/devid.p12"
           # The identity by its SHA-1: a name could match more than one.
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
-            | awk '/"Developer ID Application: / { print $2; exit }')"
+            | awk '/"Developer ID Application: / && !found { print $2; found = 1 }')"
           if [ -z "$IDENTITY" ]; then
             security find-identity -v -p codesigning "$KEYCHAIN"
             echo "::error::the .p12 holds no \"Developer ID Application\" identity with its key — export the certificate *with* its private key (Keychain Access → My Certificates)"

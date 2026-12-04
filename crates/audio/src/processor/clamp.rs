@@ -148,7 +148,6 @@ impl AudioProcessor for ClampStage {
             if i < ramp_len {
                 // Linear glide toward the frame target; reaches it exactly
                 // at the sample before the transient.
-                #[allow(clippy::cast_precision_loss)]
                 let t = (i + 1) as f32 / ramp_len as f32;
                 self.gain = ramp_start + (frame_target - ramp_start) * t;
             } else {

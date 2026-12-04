@@ -349,7 +349,6 @@ fn downmix(
         return (rate, 0);
     }
     buffer.copy_to_vec_interleaved(interleaved);
-    #[allow(clippy::cast_precision_loss)]
     let scale = 1.0 / channels as f32;
     mono.extend(
         interleaved
@@ -734,7 +733,6 @@ mod tests {
         };
         let mut writer = hound::WavWriter::create(&path, spec).unwrap();
         for n in 0..44_100u32 {
-            #[allow(clippy::cast_precision_loss)]
             let s = (0.5
                 * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 44_100.0).sin()
                 * 32_767.0) as i16;
@@ -755,7 +753,6 @@ mod tests {
             "{} samples for 1 s",
             out.len()
         );
-        #[allow(clippy::cast_precision_loss)]
         let rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
         assert!((0.30..=0.40).contains(&rms), "rms {rms}, expected ~0.354");
 

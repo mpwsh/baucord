@@ -690,7 +690,6 @@ impl AppState {
         // within the 500-row window, and 2^31 messages per session is
         // out of scope by ~six orders of magnitude.
         self.next_row_id += 1;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let row_id = self.next_row_id as i32;
         let mut row = ui::convert::chat_row(&self.history.rows()[index], row_id);
         row.continuation = self.history.is_continuation(index);

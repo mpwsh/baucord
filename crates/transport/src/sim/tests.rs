@@ -572,6 +572,25 @@ fn media_upload_is_paced_delivered_in_order_and_reports_progress() {
 }
 
 #[test]
+fn a_new_device_fetching_many_files_still_has_streams_left() {
+    // A new device asks for every avatar at once: each file is a paced
+    // media stream from the server. The client allowed 32 open at a
+    // time, and a 33rd, or a camera's next video group, waited for
+    // one to finish (P1-24).
+    let mut p = pair(31, LinkSpec::clean(Duration::from_millis(10)));
+    let (_server_peer, client_peer) = connect(&mut p);
+    let server = p.server;
+    let now = p.net.now();
+    for i in 0..60u8 {
+        let file = vec![Bytes::from(vec![i; protocol::IMAGE_CHUNK_BYTES]); 40];
+        p.net
+            .driver(server)
+            .send_media(now, client_peer, file)
+            .unwrap_or_else(|e| panic!("file {i}: {e:?}"));
+    }
+}
+
+#[test]
 fn trust_on_first_use_reports_the_fingerprint_then_pins() {
     let mut p = pair_with(8, LinkSpec::clean(Duration::from_millis(10)), |_| {
         Driver::new_client(None, Budget::client()).expect("client")
@@ -1434,6 +1453,44 @@ fn a_session_the_server_forgot_is_reset_at_the_clients_next_packet() {
     );
     p.net
         .set_link(server, client, LinkSpec::clean(Duration::from_millis(10)));
+
+    let back = p.net.now();
+    p.net
+        .driver(client)
+        .send(back, server_peer, Lane::Control, b"anyone there?")
+        .expect("send");
+    let mut reason = None;
+    let ok = p.net.run_until(Duration::from_secs(3), TICK, |net| {
+        for ev in net.driver(client).drain_events() {
+            if let Event::Disconnected { reason: r, .. } = ev {
+                reason = Some(r);
+            }
+        }
+        reason.is_some()
+    });
+    assert!(
+        ok,
+        "the client should learn within seconds, not at its idle timeout"
+    );
+    assert_eq!(reason, Some(DisconnectReason::Reset));
+}
+
+/// A server that restarted without a goodbye (a crash, a kill) knows
+/// nothing of the client's session, and says so to its next packet:
+/// its reset key comes from its identity, the same after the restart.
+/// With a random key per start, the client waited out its 30 s idle
+/// timeout before reconnecting (P2-14).
+#[test]
+fn a_restarted_server_resets_a_session_it_never_closed() {
+    let mut p = pair(43, LinkSpec::clean(Duration::from_millis(10)));
+    let (server_peer, _client_peer) = connect(&mut p);
+    let (server, client) = (p.server, p.client);
+    p.net.driver(client).drain_events().for_each(drop);
+
+    // The process dies and starts again: same identity, same address,
+    // no state.
+    *p.net.driver(server) =
+        Driver::new_server(&p.identity, 8, Budget::server()).expect("restarted server");
 
     let back = p.net.now();
     p.net

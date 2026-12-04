@@ -92,8 +92,22 @@ pub enum VoiceControl {
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
     Started,
-    Error(String),
+    /// What failed, and the system's words for why (for the log).
+    Error(VoiceFailure, String),
     SpeakingChanged(bool),
+}
+
+/// The voice failures the UI names, each with a message of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceFailure {
+    /// No output opened: nothing can be heard.
+    NoPlayback,
+    /// Playback runs; the microphone did not open.
+    NoMicrophone,
+    /// The microphone picked in Settings did not open.
+    InputDevice,
+    /// The output picked in Settings did not open.
+    OutputDevice,
 }
 
 // ── Shared state (published here, read by the UI) ───────────────────────
@@ -346,7 +360,6 @@ impl VoiceLoopState {
         info!("audio stats: {}", voice.stats_summary());
         let (input_device, output_device) = voice.opened_devices();
         let report_age_ms = s.uplink_report_age_ms();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         let sample = protocol::AudioSample {
             bitrate_bps: s.send_bitrate_bps.load(Relaxed),
             band: format!("L{}", s.adapt_level.load(Relaxed)),
@@ -444,7 +457,7 @@ impl VoiceLoopState {
                     // Nothing can be heard: no engine this time.
                     audio::StartOutcome::NoPlayback(e) => {
                         event_tx
-                            .send(VoiceEvent::Error(format!("Start failed: {e}")))
+                            .send(VoiceEvent::Error(VoiceFailure::NoPlayback, e))
                             .ok();
                         wake();
                         return;
@@ -457,7 +470,7 @@ impl VoiceLoopState {
                     // (first phone test, 2026-10-05).
                     audio::StartOutcome::NoMicrophone(e) => {
                         event_tx
-                            .send(VoiceEvent::Error(format!("Microphone unavailable: {e}")))
+                            .send(VoiceEvent::Error(VoiceFailure::NoMicrophone, e))
                             .ok();
                     }
                 }
@@ -533,7 +546,7 @@ impl VoiceLoopState {
                     && let Err(e) = v.set_input_device(d.as_deref())
                 {
                     event_tx
-                        .send(VoiceEvent::Error(format!("Input device: {e}")))
+                        .send(VoiceEvent::Error(VoiceFailure::InputDevice, e.to_string()))
                         .ok();
                     wake();
                 }
@@ -543,7 +556,7 @@ impl VoiceLoopState {
                     && let Err(e) = v.set_output_device(d.as_deref())
                 {
                     event_tx
-                        .send(VoiceEvent::Error(format!("Output device: {e}")))
+                        .send(VoiceEvent::Error(VoiceFailure::OutputDevice, e.to_string()))
                         .ok();
                     wake();
                 }

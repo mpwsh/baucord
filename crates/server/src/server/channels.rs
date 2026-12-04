@@ -153,6 +153,31 @@ impl ChatServer {
 
     // ── Create / edit / delete / kick ───────────────────────────────
 
+    /// Whether `Init` fits one message on a full server (`max_clients`
+    /// sessions, every name as long as names go, all of them visible)
+    /// with today's channels, `extra` and the greeting. Built and
+    /// encoded, not estimated: the encoder is the one that says no.
+    #[must_use]
+    pub fn snapshot_fits(&self, extra: Option<protocol::ChannelInfo>) -> bool {
+        let mut channels = self.channel_infos.clone();
+        channels.extend(extra);
+        let name = "w".repeat(protocol::username::MAX_USERNAME_BYTES);
+        let sessions = self.config.network.max_clients;
+        let worst = ServerMessage::Init {
+            usernames: (0..sessions as u64)
+                .map(|c| (u64::MAX - c, name.clone()))
+                .collect(),
+            client_id: u64::MAX,
+            server_name: self.config.server.name.clone(),
+            greeting: self.config.server.greeting_message.clone(),
+            channels,
+            memberships: (0..sessions as u64)
+                .map(|c| (u64::MAX - c, u16::MAX))
+                .collect(),
+        };
+        protocol::encode_server_message(&worst).is_some()
+    }
+
     pub(super) fn handle_create_channel(&mut self, client: ClientId, spec: ChannelSpec) {
         let Some(user) = self.user_of.get(&client).copied() else {
             return;
@@ -177,6 +202,23 @@ impl ChatServer {
         let Some(spec) = self.check_spec(client, spec, None) else {
             return;
         };
+        // One channel more must still let a full server's newcomer have
+        // its snapshot: past one message, `Init` went nowhere and nobody
+        // could join (P2-6).
+        let candidate = protocol::ChannelInfo {
+            id: u16::MAX,
+            name: spec.name.clone(),
+            has_password: spec.password.is_some(),
+            user_limit: spec.user_limit,
+        };
+        if !self.snapshot_fits(Some(candidate)) {
+            warn!(
+                "channel '{}' refused: with it, a full server's snapshot would not fit one message",
+                spec.name
+            );
+            self.deny_channel(client, ChannelUiDenyReason::Limit);
+            return;
+        }
         let now = self.wall_now();
         let stable_id = self.policy.next_channel_id;
         self.policy.next_channel_id += 1;
@@ -240,6 +282,10 @@ impl ChatServer {
         let Some(spec) = self.check_spec(client, spec, Some(existing.stable_id)) else {
             return;
         };
+        if existing.name != spec.name {
+            self.channel_renames
+                .insert(existing.name, spec.name.clone());
+        }
         if let Some(c) = self.user_channel_at_mut(channel_id) {
             c.name = spec.name;
             c.password = spec.password;
@@ -478,8 +524,11 @@ impl ChatServer {
             .channel_of
             .iter()
             .filter(|(_, ch)| **ch != afk && **ch != lobby)
-            // Watching a screen share is being there, silent or not.
-            .filter(|(client, _)| !self.watching_a_share(**client))
+            // Watching a screen share is being there, silent or not;
+            // so is a camera on: its owner is in front of it (P3-4).
+            .filter(|(client, _)| {
+                !self.watching_a_share(**client) && !self.cameras.is_sharing(**client)
+            })
             .filter_map(|(client, ch)| {
                 let after_min = self
                     .user_channel_at(*ch)

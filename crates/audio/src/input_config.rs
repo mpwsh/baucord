@@ -10,7 +10,7 @@
 //! compressor's [`compressor::Params`], the AGC's
 //! [`agc::TARGET_RMS`] (review 2026-10, P2-50).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::processor::gate;
@@ -57,6 +57,12 @@ pub struct InputConfig {
     // ── Per-processor knob panels ────────────────────────────────────
     /// Noise gate parameters.
     pub gate: Arc<gate::Knobs>,
+
+    /// Samples the capture worker needs queued before it can make a
+    /// frame: the callback rings it only once that many are in the ring
+    /// (0: at every buffer). A 10 ms callback woke it twice per 20 ms
+    /// frame, the first time for nothing (P2-45).
+    pub(crate) wake_at: AtomicUsize,
 }
 
 impl InputConfig {
@@ -70,6 +76,7 @@ impl InputConfig {
             loopback_enabled: AtomicBool::new(false),
             input_gain: AtomicU32::new(input_gain.clamp(0.0, 2.0).to_bits()),
             gate: Arc::new(gate::Knobs::with_threshold(gate_threshold)),
+            wake_at: AtomicUsize::new(0),
         }
     }
 

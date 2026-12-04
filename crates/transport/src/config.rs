@@ -98,7 +98,12 @@ impl Budget {
             stream_receive_window: 512 * 1024,
             receive_window: 2 * 1024 * 1024,
             send_window: 512 * 1024,
-            max_concurrent_uni_streams: 32,
+            // What the server may have open to us at once: every file it
+            // sends is a stream, and so is each camera's and share's
+            // video group. At 32, a new device fetching every avatar left
+            // none for a camera's next group (P1-24). A stream costs
+            // nothing until used; `receive_window` still bounds the bytes.
+            max_concurrent_uni_streams: 256,
             max_concurrent_bidi_streams: 4,
             initial_rtt: Duration::from_millis(100),
             media_pace_bytes_per_sec: protocol::MEDIA_UPLOAD_PACE,

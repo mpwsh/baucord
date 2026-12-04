@@ -970,8 +970,11 @@ pub mod wmf {
                         }
                     };
 
+                    // BAUCORD-PATCH: the fraction rounded, as in the
+                    // list; `as u32` kept its denominator (1 or 1001),
+                    // which the log printed as the camera's rate.
                     let frame_rate = match unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE) } {
-                        Ok(fps) => fps as u32,
+                        Ok(fps) => rate_of(fps),
                         Err(why) => {
                             return Err(NokhwaError::GetPropertyError {
                                 property: "MF_MT_FRAME_RATE".to_string(),

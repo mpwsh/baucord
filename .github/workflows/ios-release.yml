@@ -30,8 +30,13 @@ permissions:
   contents: write   # gh release upload
 
 jobs:
+  # A manual run with a release tag builds that tag, as the other
+  # release workflows do; it labelled whatever branch it ran on with
+  # the tag it was given (P3-53).
   licenses:
     uses: ./.github/workflows/licenses.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
 
   # The checks (format, lints, tests) before the Mac runner starts:
   # nothing is attached or sent to TestFlight from a commit that failed
@@ -41,6 +46,8 @@ jobs:
   check:
     if: ${{ github.event_name == 'release' || startsWith(github.event.inputs.tag, 'v') || github.event.inputs.testflight == 'true' }}
     uses: ./.github/workflows/pr-check.yaml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
 
   ipa:
     # `!cancelled()`: a dry run skips the check and still builds; a
@@ -64,6 +71,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
 
       - name: Download license files
         uses: actions/download-artifact@v8

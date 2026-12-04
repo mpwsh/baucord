@@ -54,7 +54,6 @@ impl FrameRing {
     }
 
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn avg_kb(&self) -> f32 {
         self.ring.iter().sum::<u64>() as f32 / self.ring.len() as f32 / 1024.0
     }

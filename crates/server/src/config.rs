@@ -50,6 +50,16 @@ pub struct RecordingSettings {
     /// Files are deleted this many days after recording; 0 keeps them
     /// forever.
     pub retain_days: u32,
+    /// Also write a transcript of each recording (1.6.0): what each
+    /// person said and when, with who talked over whom, as JSON, text
+    /// and `WebVTT`, written to the recordings' spool and moved into
+    /// `blobs/` beside the recording, kept as long as the recordings.
+    /// Speech to text runs on this server (Parakeet, about 670 MB
+    /// downloaded the first time into `RAMBLE_MODELS_DIR`, by default
+    /// `models/` in `identity.dir`, and about as much memory while
+    /// transcribing). Needs a server built with the `transcribe`
+    /// feature (the default).
+    pub transcribe: bool,
 }
 
 impl Default for RecordingSettings {
@@ -61,6 +71,7 @@ impl Default for RecordingSettings {
             max_concurrent: 2,
             total_cap_gb: 10,
             retain_days: 30,
+            transcribe: false,
         }
     }
 }
@@ -149,7 +160,7 @@ pub struct NetworkSettings {
 /// The most `limits.max_chat_bytes` may be: a quarter of a history
 /// page's budget, so one message with its author and ids always fits a
 /// page (review 2026-10, P2-26).
-pub const MAX_CHAT_BYTES_LIMIT: usize = protocol::LIST_ITEMS_BUDGET / 4;
+pub const MAX_CHAT_BYTES_LIMIT: usize = protocol::MAX_CHAT_TEXT_BYTES;
 
 /// Admission control. These are the real bandwidth ceiling: worst-case
 /// server egress ≈ `max_sharers × max_viewers_per_stream × stream bitrate`
@@ -311,7 +322,12 @@ pub struct UserChannelSettings {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingSettings {
+    /// `error`, `warn`, `info` (the default), `debug` or `trace`; or
+    /// env_logger's directives, for one module more than the rest:
+    /// `info,server::recorder::transcribe=debug` logs each stretch the
+    /// transcriber heard.
     pub level: String,
+    /// The statistics block every this many seconds (0 = off).
     pub stats_interval_secs: u64,
     /// One `link:` line per connected client every this many seconds
     /// (0 = off): the relay's view of that client's link — QUIC path
@@ -483,7 +499,6 @@ pub fn channel_infos_of(channels: &[ChannelSettings]) -> Vec<protocol::ChannelIn
         .iter()
         .enumerate()
         .map(|(i, ch)| protocol::ChannelInfo {
-            #[allow(clippy::cast_possible_truncation)] // validated ≤ MAX_CHANNELS
             id: i as u16,
             name: ch.name.trim().to_string(),
             has_password: ch.password.is_some(),
@@ -538,7 +553,6 @@ pub fn validate_channel_list(channels: &[ChannelSettings]) -> Result<u16, String
             );
         }
     }
-    #[allow(clippy::cast_possible_truncation)] // len ≤ MAX_CHANNELS ≤ u16::MAX
     Ok(channels.len() as u16)
 }
 

@@ -200,12 +200,10 @@ impl EncoderWorker {
     }
 
     fn publish_profile(stats: &AudioStats, profile: Profile, level: usize, red: bool) {
-        #[allow(clippy::cast_sign_loss)] // bitrates are positive
         stats
             .send_bitrate_bps
             .store(profile.bitrate as u32, Ordering::Relaxed);
         stats.frame_ms.store(profile.frame_ms, Ordering::Relaxed);
-        #[allow(clippy::cast_possible_truncation)] // ladder has 5 rungs
         stats.adapt_level.store(level as u32, Ordering::Relaxed);
         stats.red_active.store(red, Ordering::Relaxed);
     }
@@ -215,7 +213,6 @@ impl EncoderWorker {
         // CPU-heavy game can otherwise starve this thread; the 4-frame
         // channel feeding it fills within 80 ms and the sender's own voice
         // breaks up for everyone else (counted in `outgoing_dropped`).
-        #[allow(clippy::cast_possible_truncation)]
         let _rt = crate::platform::promote_current_thread(FRAME_SIZE as u32, OPUS_SAMPLE_RATE);
         info!("Encoder thread started");
 
@@ -241,13 +238,20 @@ impl EncoderWorker {
             match self.rx.recv_timeout(tick) {
                 Ok(samples) => {
                     // Frames stopped and started again (muted, nobody to
-                    // hear, a stalled device): the media clock did not
-                    // move meanwhile, so what the history holds would
-                    // read as the packets just before — stale audio for
-                    // a receiver to conceal a loss with. A fresh run.
-                    if self.last_frame.elapsed() > PAUSE {
+                    // hear, a stalled device): what the history holds
+                    // would read as the packets just before — stale audio
+                    // for a receiver to conceal a loss with. A fresh run,
+                    // and the media clock moved on by the pause, a whole
+                    // frame at a time. It stood still: a listener's
+                    // jitter buffer took a mute for a stalled link and
+                    // grew, and the recorder laid what was said after it
+                    // in the past (P0-2, whose server half lays it where
+                    // it arrives either way).
+                    let idle = self.last_frame.elapsed();
+                    if idle > PAUSE {
                         self.history.clear();
                         self.accum.clear();
+                        self.ts_48k = self.ts_48k.wrapping_add(paused_samples(idle));
                     }
                     self.last_frame = Instant::now();
                     self.push_frame(&samples);
@@ -488,7 +492,6 @@ impl EncoderWorker {
 
         // ── Rate control ────────────────────────────────────────────
         let rtt = self.stats.link_rtt_ms.load(Ordering::Relaxed);
-        #[allow(clippy::cast_precision_loss)] // small percentages / ms
         let sample = LinkSample {
             uplink_loss_pct: uplink.map(|u| u.max(0) as f32),
             rtt_ms: (rtt > 0).then_some(rtt as f32),
@@ -534,7 +537,6 @@ impl EncoderWorker {
         if total <= FEC_MIN_WINDOW_PACKETS {
             return None;
         }
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
         Some(((d_lost as f32 / total as f32) * 100.0).round() as i32)
     }
 }
@@ -552,6 +554,16 @@ const MIN_TICK: Duration = Duration::from_millis(50);
 /// A gap between frames longer than this is a pause, not jitter: frames
 /// come every 20 ms.
 const PAUSE: Duration = Duration::from_millis(100);
+
+/// The media clock's advance over a pause of `idle` since the last
+/// frame: whole frames, less the one that frame itself counted.
+fn paused_samples(idle: Duration) -> u32 {
+    let frame_ms = u128::from(FRAME_SIZE as u32) * 1000 / u128::from(OPUS_SAMPLE_RATE);
+    let frames = (idle.as_millis() / frame_ms).saturating_sub(1);
+    u32::try_from(frames)
+        .unwrap_or(u32::MAX)
+        .wrapping_mul(FRAME_SIZE as u32)
+}
 
 /// The same wait out of every voice room: only how soon the thread
 /// notices it is in one again without a frame to tell it (joined
@@ -609,4 +621,23 @@ pub fn spawn(
             Err(e) => error!("Failed to create Opus encoder: {e}"),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_moves_the_media_clock_on_by_whole_frames() {
+        // The frame before the pause counted its own 20 ms.
+        assert_eq!(
+            paused_samples(Duration::from_millis(150)),
+            6 * FRAME_SIZE as u32
+        );
+        assert_eq!(
+            paused_samples(Duration::from_secs(10)),
+            499 * FRAME_SIZE as u32
+        );
+        assert_eq!(paused_samples(Duration::from_millis(15)), 0);
+    }
 }

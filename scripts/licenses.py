@@ -11,7 +11,8 @@ Two sources, merged into one list:
 - the native code cargo cannot see, listed in COMPONENTS below with its
   license file under licenses/native/ (fetched from each project's own
   repository): Skia and what it bundles, FFmpeg and x264 in the desktop
-  builds, libopus, the GPU encoders' headers, the Lucide icons, the Inter
+  builds, libopus, the GPU encoders' headers, ONNX Runtime in the
+  server's image, the Lucide icons, the Inter
   typeface — and Slint, whose crates carry no license file; and, on the site's page
   only, the website's own Alpine.js.
 
@@ -175,6 +176,17 @@ COMPONENTS = [
         "license": "BSD 3-Clause License",
         "note": "The voice codec, through opusic-sys. https://opus-codec.org",
         "texts": ["opus.txt"],
+    },
+    {
+        "name": "ONNX Runtime (the server's Docker image)",
+        "license": "MIT License",
+        "note": (
+            "Copyright (c) Microsoft Corporation. https://onnxruntime.ai — "
+            "version 1.24.2, the prebuilt library the `ort` crate fetches, "
+            "for recording transcripts. Its own third-party notices: "
+            "https://github.com/microsoft/onnxruntime/blob/v1.24.2/ThirdPartyNotices.txt"
+        ),
+        "texts": ["onnxruntime.txt"],
     },
     {
         "name": "Lucide icons",

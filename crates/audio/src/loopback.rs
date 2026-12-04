@@ -69,6 +69,12 @@ impl LoopbackDelay {
         self.held.push_back((now, *frame));
     }
 
+    /// Nothing held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
     /// The next frame whose time has come at `now`, oldest first.
     pub fn pop_due(&mut self, now: Instant) -> Option<PcmFrame> {
         let (heard, _) = self.held.front()?;

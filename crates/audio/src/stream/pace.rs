@@ -94,7 +94,6 @@ impl Pacing {
             catch_up_stop: frames(stop),
             max_fill: frames(max_fill),
             trim_to: frames(trim_to),
-            #[allow(clippy::cast_precision_loss)] // a sample rate
             rate: rate as f32,
         }
     }
@@ -165,11 +164,9 @@ impl<const C: usize> PacedReader<C> {
         if queued > self.pacing.catch_up_start {
             self.catching_up = true;
         }
-        #[allow(clippy::cast_precision_loss)] // one callback's frames
         let len = frames as f32;
         if self.catching_up {
             if queued > self.pacing.catch_up_stop {
-                #[allow(clippy::cast_precision_loss)] // frames, < 2^24
                 let excess = (queued - self.pacing.catch_up_stop) as f32 / self.pacing.rate;
                 let speedup = (excess * SPEEDUP_PER_SECOND).clamp(MIN_SPEEDUP, MAX_SPEEDUP);
                 self.read_faster(out, self.phase + len * (1.0 + speedup), queued);
@@ -290,7 +287,6 @@ mod tests {
     fn feed(producer: &mut Producer<f32>, fed: &mut u32, n: usize) {
         for _ in 0..n {
             *fed += 1;
-            #[allow(clippy::cast_precision_loss)] // < 2^24
             let v = *fed as f32 * 1e-5;
             producer.push(v).unwrap();
             producer.push(-v).unwrap();
@@ -342,7 +338,6 @@ mod tests {
         feed(&mut producer, &mut fed, 1);
         reader.add_to(&mut out);
         for (i, pair) in out.chunks_exact(2).enumerate() {
-            #[allow(clippy::cast_precision_loss)]
             let want = (i + 1) as f32 * 1e-5;
             assert!((pair[0] - want).abs() < 1e-9, "left at {i}");
             assert!((pair[1] + want).abs() < 1e-9, "right at {i}");

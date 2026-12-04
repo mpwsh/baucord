@@ -94,7 +94,7 @@ impl Drop for TimerResolutionGuard {
 pub struct RtGuard {
     #[cfg(windows)]
     handle: *mut core::ffi::c_void,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
     handle: Option<audio_thread_priority::RtPriorityHandle>,
     /// The thread and the nice value to put back.
     #[cfg(target_os = "android")]
@@ -129,7 +129,7 @@ impl Drop for RtGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 impl Drop for RtGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take()
@@ -170,7 +170,7 @@ pub fn promote_current_thread(_buffer_frames: u32, _sample_rate: u32) -> Option<
 /// Ask for real-time scheduling sized to `buffer_frames` at `sample_rate`
 /// (the period the thread must meet). `None` on failure (logged once at
 /// debug level — on Linux this simply means no rtprio limit is set).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 pub fn promote_current_thread(buffer_frames: u32, sample_rate: u32) -> Option<RtGuard> {
     match audio_thread_priority::promote_current_thread_to_real_time(buffer_frames, sample_rate) {
         Ok(handle) => Some(RtGuard {
@@ -211,11 +211,13 @@ pub fn promote_current_thread(_buffer_frames: u32, _sample_rate: u32) -> Option<
     }
 }
 
-/// No-op on platforms without a real-time path (iOS workers rely on the
-/// platform audio session).
+/// No-op on platforms without a real-time path. iOS has one since
+/// 1.6.0: its workers were the only ones left at default priority, the
+/// audio session raising only the device's own thread (P2-26).
 #[cfg(not(any(
     windows,
     target_os = "macos",
+    target_os = "ios",
     target_os = "linux",
     target_os = "android"
 )))]

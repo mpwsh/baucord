@@ -66,14 +66,6 @@ impl Meter {
         self.drawn = self.shown;
         Some(self.shown)
     }
-
-    /// Back to empty, as for a meter whose source went away. Returns
-    /// whether the UI holds anything to clear.
-    pub fn clear(&mut self) -> bool {
-        let held = self.drawn != 0.0;
-        *self = Self::new();
-        held
-    }
 }
 
 /// A microphone meter's time on screen, for one log line when it ends.
@@ -241,14 +233,5 @@ mod tests {
         // A read with no time passed since the last holds the bar.
         m.read(0.5, TICK);
         assert_eq!(m.read(0.0, Duration::ZERO), None);
-    }
-
-    #[test]
-    fn clearing_says_whether_anything_was_drawn() {
-        let mut m = Meter::new();
-        assert!(!m.clear());
-        m.read(0.4, TICK);
-        assert!(m.clear());
-        assert_eq!(m.read(0.4, TICK), Some(0.4));
     }
 }

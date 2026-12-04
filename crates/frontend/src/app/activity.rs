@@ -25,7 +25,6 @@ impl AppState {
         let line = format!("{}  {text}", format_wall_time(now));
         self.next_row_id += 1;
         // Row ids only need to be unique in a window; see `chat_row_at`.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let row_id = self.next_row_id as i32;
         let row = ui::convert::chat_row(&app_core::chat::ChatItem::System { body: line }, row_id);
         self.activity_model.push(row);

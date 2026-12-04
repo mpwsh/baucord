@@ -186,7 +186,6 @@ impl Quality {
     /// bits each.
     // `From` isn't const, so the widening is an `as`; the result is ≤
     // bitrate() and can't truncate.
-    #[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
     #[must_use]
     pub const fn scaled_bitrate(self, pct: u32) -> u32 {
         let pct = clamp_bitrate_scale_pct(pct);
@@ -534,6 +533,14 @@ pub trait VideoEncoder {
     /// reporting 100 from [`VideoEncoder::bitrate_scale_pct`].
     fn set_bitrate_scale_pct(&mut self, _pct: u32) {}
 
+    /// Encode at `quality` from the next frame on, keeping the encoder
+    /// that was found: its next session opens at the new size and rate,
+    /// with an IDR. `false` from a backend that cannot, whose caller
+    /// makes a new encoder instead (which probes every encoder again).
+    fn set_quality(&mut self, _quality: Quality) -> bool {
+        false
+    }
+
     /// The scale currently requested via
     /// [`VideoEncoder::set_bitrate_scale_pct`], in percent.
     fn bitrate_scale_pct(&self) -> u32 {
@@ -638,6 +645,13 @@ pub trait VideoDecoder {
     /// reference state can't leak into the new GOP. (Resolution changes
     /// are handled automatically; flushing for those is not required.)
     fn flush(&mut self) {}
+
+    /// Hand out pictures no larger than `width × height` (aspect kept,
+    /// never upscaled), for a picture only ever drawn small: a camera
+    /// tile is at most 560 px wide, and a 720p camera converted at full
+    /// size was 110 MB/s of RGBA for it. Backends that hand out the
+    /// decoder's own planes ignore it.
+    fn set_output_bound(&mut self, _width: u32, _height: u32) {}
 
     /// The split of the last `decode` call that returned a picture
     /// (see [`DecodeTiming`]); `None` from backends that do both in

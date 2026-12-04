@@ -1,6 +1,7 @@
-1.4.0
-• A phone in the lobby with the screen off keeps its session.
-• A stream you watch pauses in the background and resumes when you come back.
-• Pictures you send lose their camera and location data and arrive the right way up.
-• Settings fit small screens; Back cancels an edit; Clear chat asks first.
-• A mention plays its own chime; a burst of direct messages makes one sound.
+1.6.0
+• Record a call from its controls. Recordings can come with a transcript: who said what, and when.
+• Channel view shows how your connection is doing.
+• Less battery and data: cameras cost less to watch and pause while the app is in the background.
+• A message notification opens its conversation, even after you closed the app.
+• Long recordings save without filling the phone's memory.
+• Scrolling the emoji or a list no longer closes it, and buttons are easier to hit.

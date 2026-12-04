@@ -89,19 +89,7 @@ pub struct SpeakingIndicator {
     last_speech: Instant,
 }
 
-impl Default for SpeakingIndicator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SpeakingIndicator {
-    /// An indicator with a flag of its own, which nobody hears ring.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_flag(SpeakingFlag::new().0)
-    }
-
     /// An indicator that drives `flag`.
     #[must_use]
     pub fn with_flag(flag: Arc<SpeakingFlag>) -> Self {
@@ -153,9 +141,17 @@ impl AudioProcessor for SpeakingIndicator {
 mod tests {
     use super::*;
 
+    impl SpeakingIndicator {
+        /// An indicator with a flag of its own, which nobody hears ring.
+        /// The engine's always drives a flag (`with_flag`).
+        fn unheard() -> Self {
+            Self::with_flag(SpeakingFlag::new().0)
+        }
+    }
+
     #[test]
     fn closed_gate_is_never_speech() {
-        let mut s = SpeakingIndicator::new();
+        let mut s = SpeakingIndicator::unheard();
         let mut ctx = FrameContext {
             gate_open: false,
             rnnoise_vad_prob: 1.0,
@@ -167,7 +163,7 @@ mod tests {
 
     #[test]
     fn speech_holds_for_hold_frames_after_it_stops() {
-        let mut s = SpeakingIndicator::new();
+        let mut s = SpeakingIndicator::unheard();
         let mut ctx = FrameContext {
             gate_open: true,
             rnnoise_vad_prob: 0.9,

@@ -33,7 +33,7 @@ MEDIA_VIA_DOCKER_NAT="true" # true  = baucord uses `ports:` (iptables DNAT -> co
 # false = baucord runs network_mode: host (media port can skip conntrack)
 BAUCORD_UID="10000"       # uid:gid the mpwsh/baucord image runs as (user "runner")
 DATA_DIR="./data/baucord" # mounted at /app/data; holds identity.key (the server's identity — back it up)
-IFACE="${IFACE:-$(ip -o route show default | awk '{print $5; exit}')}"
+IFACE="${IFACE:-$(ip -o route show default | awk '!found {print $5; found = 1}')}"
 # cloud-init re-renders the host's network config when a NIC is hot-plugged, which
 # undoes the NIC tuning below. This script turns that off for the whole host (a
 # drop-in under /etc/cloud/cloud.cfg.d). KEEP_CLOUD_INIT_HOTPLUG=1 leaves cloud-init
@@ -344,7 +344,7 @@ systemctl restart baucord-monitor
 log "Status"
 docker compose ps
 sleep 2
-if ss -uln | grep -q ":$MEDIA_PORT "; then
+if ss -uln | grep ":$MEDIA_PORT " >/dev/null; then
   echo "  udp/$MEDIA_PORT is listening on the host (published from the baucord container)"
 else
   echo "  WARNING: nothing listening on udp/$MEDIA_PORT — check: docker compose logs baucord"

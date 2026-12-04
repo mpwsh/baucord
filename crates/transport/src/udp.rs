@@ -115,7 +115,18 @@ impl UdpIo {
             } else {
                 sock.set_tos_v4(DSCP_EF << 2)
             };
+            // On Linux and Android quinn-udp sends every packet with an
+            // `IP_TOS` / `IPV6_TCLASS` control message carrying its ECN
+            // bits, which replaces the socket's whole byte: the mark is
+            // set and never reaches the wire (P2-15). Said, not hidden.
+            // Marking for real means sending `(dscp << 2) | ecn` from
+            // quinn-udp's `prepare_msg`.
+            let inert = cfg!(any(target_os = "linux", target_os = "android"));
             match result {
+                Ok(()) if inert => log::info!(
+                    "UDP socket set to DSCP EF toward {peer}, but the per-packet ECN \
+                     control message replaces it here: packets go unmarked"
+                ),
                 Ok(()) => log::info!("UDP socket marked DSCP EF (voice) toward {peer}"),
                 Err(e) => log::info!("could not mark the UDP socket DSCP EF: {e}"),
             }
@@ -193,6 +204,14 @@ impl UdpIo {
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // Windows hands an ICMP "port unreachable" for an
+                    // earlier send back as a failed receive: one per
+                    // packet a peer that left was still sent. It is not
+                    // this socket's failure, and the batch goes on
+                    // (P2-55).
+                    Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::ConnectionReset => {
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
             for (buf, meta) in self.bufs.iter().zip(&self.metas).take(n) {
@@ -362,7 +381,7 @@ fn wait_readable(socket: &UdpSocket, timeout: Duration) -> io::Result<bool> {
         let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
         ts.tv_sec = libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX);
         // `tv_nsec`'s type differs by target; below 10^9 it fits all.
-        #[allow(clippy::cast_lossless)]
+        #[allow(clippy::cast_lossless)] // `From` does not exist on every target
         {
             ts.tv_nsec = timeout.subsec_nanos() as _;
         }

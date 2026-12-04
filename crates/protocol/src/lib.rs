@@ -44,8 +44,8 @@ pub use admin::{
 };
 pub use bytes::Bytes;
 pub use lanes::{
-    Lane, ALPN, DATAGRAM_PAYLOAD_LIMIT, OUTDATED_MESSAGE, SYSTEM_AUDIO_DATAGRAM_BUDGET,
-    VIDEO_FRAME_BUDGET, VOICE_DATAGRAM_BUDGET,
+    Lane, ALPN, DATAGRAM_PAYLOAD_LIMIT, OUTDATED_MESSAGE, SERVER_RESTART_REASON,
+    SYSTEM_AUDIO_DATAGRAM_BUDGET, VIDEO_FRAME_BUDGET, VOICE_DATAGRAM_BUDGET,
 };
 pub use messages::{
     decode_client_message, decode_server_message, encode_client_message, encode_server_message,
@@ -57,8 +57,9 @@ pub use messages::{
     RemovedKind, RenameDenyReason, RoleInfo, ServerMessage, ShareScope, SharingSample,
     TelemetryEvent, TelemetrySample, UploadRejectReason, UserId, ViewingSample, CLIENT_VERSION,
     DM_PREVIEW_CHARS, IMAGE_CHUNK_BYTES, LIST_ENVELOPE_BYTES, LIST_ITEMS_BUDGET, MAX_BLOB_BYTES,
-    MAX_BLOB_CHUNKS, MAX_CHAT_IMAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_IMAGE_CHUNKS,
-    MAX_IMAGE_MESSAGE_BYTES, MAX_LOG_UPLOAD_BYTES, MAX_LOG_UPLOAD_CHUNKS, MEDIA_UPLOAD_PACE,
+    MAX_BLOB_CHUNKS, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_TEXT_BYTES, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_IMAGE_CHUNKS, MAX_IMAGE_MESSAGE_BYTES, MAX_LOG_UPLOAD_BYTES, MAX_LOG_UPLOAD_CHUNKS,
+    MEDIA_UPLOAD_PACE,
 };
 pub use permissions::{Rank, RoleId};
 pub use progress::{cost_of_level, level_for_xp, xp_for_level};

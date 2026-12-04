@@ -45,41 +45,62 @@ pub enum Command {
 
 /// The network thread's doorbell: a datagram to its own socket ends
 /// its `poll`, so a command is picked up at once instead of at the
-/// next QUIC timer.
+/// next QUIC timer. The sending socket is bound in the family of the
+/// network socket: an IPv4 socket cannot send to `::1`.
 pub struct Waker {
-    socket: UdpSocket,
-    target: Mutex<Option<SocketAddr>>,
+    aimed: Mutex<Option<(UdpSocket, SocketAddr)>>,
 }
 
 impl Waker {
-    fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            socket: UdpSocket::bind("127.0.0.1:0")?,
-            target: Mutex::new(None),
-        })
+    fn new() -> Self {
+        Self {
+            aimed: Mutex::new(None),
+        }
     }
 
     fn aim(&self, local: SocketAddr) {
         // The socket is bound to the wildcard; the loopback address of
         // its family reaches it.
-        let target = match local {
-            SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
-            SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
+        let (from, target) = match local {
+            SocketAddr::V4(v4) => (
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                SocketAddr::from(([127, 0, 0, 1], v4.port())),
+            ),
+            SocketAddr::V6(v6) => (
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
+            ),
         };
-        *self
-            .target
+        let mut aimed = self
+            .aimed
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((socket, aimed_at)) = aimed.as_mut()
+            && socket
+                .local_addr()
+                .is_ok_and(|a| a.is_ipv4() == target.is_ipv4())
+        {
+            *aimed_at = target;
+            return;
+        }
+        *aimed = match UdpSocket::bind(from) {
+            Ok(socket) => Some((socket, target)),
+            Err(e) => {
+                // Commands then wait for the next QUIC timer.
+                warn!("no doorbell for the network thread: {e}");
+                None
+            }
+        };
     }
 
     fn wake(&self) {
-        let target = *self
-            .target
+        let aimed = self
+            .aimed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(target) = target {
+        if let Some((socket, target)) = aimed.as_ref() {
             // A wake that fails is a command picked up a timer later.
-            let _ = self.socket.send_to(&[0], target);
+            let _ = socket.send_to(&[0], *target);
         }
     }
 }
@@ -121,10 +142,11 @@ const IDLE_SLICE: Duration = Duration::from_secs(1);
 /// Make the channel and the doorbell the other threads use.
 ///
 /// # Errors
-/// The doorbell's loopback socket could not be bound.
+/// None today; the doorbell's socket is bound when a session opens.
+/// The `Result` stays for the callers written against it.
 pub fn link() -> std::io::Result<(Link, Receiver<Command>, Arc<Waker>)> {
     let (tx, rx) = crossbeam_channel::unbounded();
-    let waker = Arc::new(Waker::new()?);
+    let waker = Arc::new(Waker::new());
     Ok((
         Link {
             tx,
@@ -143,8 +165,32 @@ pub fn run(
     waker: &Waker,
     sink: &dyn Sink,
 ) -> bool {
+    run_named(config, None, commands, waker, sink)
+}
+
+/// [`run`], looking `host` (`name:port`) up again before every
+/// attempt: a server that moves to a new address is found at the next
+/// reconnect. A lookup that fails keeps the last address.
+pub fn run_named(
+    config: &mut Config,
+    host: Option<&str>,
+    commands: &Receiver<Command>,
+    waker: &Waker,
+    sink: &dyn Sink,
+) -> bool {
     let mut backoff = Duration::from_secs(1);
+    let mut first = true;
     loop {
+        if let Some(host) = host.filter(|_| !std::mem::take(&mut first)) {
+            match std::net::ToSocketAddrs::to_socket_addrs(host).map(|mut a| a.next()) {
+                Ok(Some(address)) if address != config.server => {
+                    info!("{host} is now at {address}");
+                    config.server = address;
+                }
+                Ok(_) => {}
+                Err(e) => warn!("could not look up {host}, trying {}: {e}", config.server),
+            }
+        }
         let outcome = match open(config, waker) {
             Ok((udp, session)) => run_session(config, udp, session, commands, sink),
             Err(e) => {
@@ -163,16 +209,24 @@ pub fn run(
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
         info!("reconnecting in {backoff:?}");
-        // The pause ends early for a shutdown; other commands wait.
-        match commands.recv_timeout(backoff) {
-            Ok(Command::Shutdown) => return true,
-            Ok(other) => {
-                sink.deliver(&Outbound::error(
-                    "not connected to the server",
-                    command_name(&other),
-                ));
+        // The pause ends early for a shutdown only. It ended at any
+        // command, and a playing bot's pacer sends one every 20 ms: a
+        // handshake per 20 ms against a server that said "full" (P1-28).
+        let until = Instant::now() + backoff;
+        loop {
+            match commands.recv_deadline(until) {
+                Ok(Command::Shutdown) => return true,
+                // Voice while away is dropped, and said once per action,
+                // not per 20 ms frame.
+                Ok(Command::Voice(_) | Command::Speaking(_)) => {}
+                Ok(other) => {
+                    sink.deliver(&Outbound::error(
+                        "not connected to the server",
+                        command_name(&other),
+                    ));
+                }
+                Err(_) => break,
             }
-            Err(_) => {}
         }
     }
 }

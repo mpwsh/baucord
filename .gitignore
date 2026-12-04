@@ -13,3 +13,14 @@ baucord.db-wal
 /assets/icons/*~
 # macos/package.sh output when built locally (macos/README.md §5).
 /dist
+*.key
+*.pem
+*.pin
+# Signing material and local secrets (P3-51): never committed.
+*.p12
+*.p8
+*.jks
+*.keystore
+*.mobileprovision
+.env
+.env.*

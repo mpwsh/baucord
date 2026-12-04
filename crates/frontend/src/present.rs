@@ -85,6 +85,46 @@ const RING: usize = 3;
 /// stopped, or nobody watches it any more).
 const FORGET_AFTER: Duration = Duration::from_secs(3);
 
+/// A few pixel buffers filled in turn, for a picture the UI thread
+/// writes itself (the self-view, at the camera's rate): the buffer of
+/// the picture before last is free to take the next one, so nothing is
+/// allocated — and nothing zero-filled only to be written over — once
+/// the first [`RING`] are made. The streams' rings (`Prep`) do the same
+/// on the prep thread.
+#[derive(Default)]
+pub(crate) struct PixelRing {
+    /// Oldest first.
+    buffers: VecDeque<Pixels>,
+}
+
+impl PixelRing {
+    /// `pixels` (RGBA, `width × height × 4` bytes) as a buffer the UI
+    /// can draw. `None` when the bytes are not that size.
+    pub(crate) fn fill(&mut self, pixels: &[u8], width: u32, height: u32) -> Option<Pixels> {
+        self.buffers
+            .retain(|b| b.width() == width && b.height() == height);
+        let mut buffer = if self.buffers.len() >= RING {
+            self.buffers.pop_front()?
+        } else {
+            Pixels::new(width, height)
+        };
+        // A buffer something still shows is copied by Slint before its
+        // bytes are handed out: slower, never torn.
+        let bytes = buffer.make_mut_bytes();
+        if bytes.len() != pixels.len() {
+            return None;
+        }
+        bytes.copy_from_slice(pixels);
+        self.buffers.push_back(buffer.clone());
+        Some(buffer)
+    }
+
+    /// Give the buffers back: the picture stopped.
+    pub(crate) fn clear(&mut self) {
+        self.buffers.clear();
+    }
+}
+
 /// A decoded frame whose pixels already live in a Slint-ready buffer.
 /// Everything the UI needs to present + log, minus any heavy work.
 pub struct PreparedFrame {
@@ -426,7 +466,6 @@ mod tests {
                 height: 2,
                 frame_bytes: 100,
                 seq: u32::from(fill_byte),
-                enqueued_at: now,
                 decoded_at: now,
                 buffer_depth_ms: 0.0,
                 buffer_target_ms: 0.0,
@@ -489,6 +528,41 @@ mod tests {
             assert!(p.prepare(frame(7, b)));
         }
         assert!(on_screen.buffer.as_bytes().iter().all(|&x| x == 1));
+    }
+
+    #[test]
+    fn a_pixel_ring_fills_its_oldest_buffer_and_never_one_still_shown() {
+        let mut ring = PixelRing::default();
+        // The UI shows each picture until the next comes.
+        let mut first = None;
+        for b in 1..=(RING as u8 + 1) {
+            let shown = ring
+                .fill(&[b; 16], 2, 2)
+                .expect("16 bytes are a 2x2 picture");
+            assert!(shown.as_bytes().iter().all(|&x| x == b));
+            if b == 1 {
+                first = Some(shown.as_bytes().as_ptr());
+            }
+            if b == RING as u8 + 1 {
+                assert_eq!(
+                    Some(shown.as_bytes().as_ptr()),
+                    first,
+                    "the oldest buffer is filled again"
+                );
+            }
+        }
+        // A picture kept on screen is not written over by later ones.
+        let kept = ring.fill(&[9; 16], 2, 2).expect("a picture");
+        for b in 10..=(10 + RING as u8) {
+            assert!(ring.fill(&[b; 16], 2, 2).is_some());
+        }
+        assert!(kept.as_bytes().iter().all(|&x| x == 9));
+        // The wrong number of bytes is refused; a new size starts over.
+        assert!(ring.fill(&[1; 12], 2, 2).is_none());
+        assert!(ring.fill(&[1; 32], 4, 2).is_some());
+        assert_eq!(ring.buffers.len(), 1);
+        ring.clear();
+        assert!(ring.buffers.is_empty());
     }
 
     #[test]

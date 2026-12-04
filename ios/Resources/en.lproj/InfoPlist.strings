@@ -1,3 +1,5 @@
 /* The permission prompts (Info.plist), in this language. */
 "NSMicrophoneUsageDescription" = "baucord uses the microphone while you are in a voice channel.";
 "NSLocalNetworkUsageDescription" = "baucord connects to servers on your local network when you add one by its local address.";
+/* The Mac app's camera (macos/package.sh copies these strings). */
+"NSCameraUsageDescription" = "baucord uses the camera when you turn it on in a voice channel.";

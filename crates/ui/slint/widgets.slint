@@ -161,7 +161,8 @@ export component Btn inherits Rectangle {
         : engaged ? Theme.accent-hover
         : touch.has-hover ? Theme.hover : Theme.bg-tertiary;
 
-    height: 36px;
+    // A finger's 44 px on a touch screen; a pointer's 36 elsewhere.
+    height: State.touch-host ? 44px : 36px;
     // Room around the label: without it a layout gives the button the
     // text's own width, and the edges cut right where the letters end.
     min-width: lbl.preferred-width + 2 * Theme.gap-lg;
@@ -277,7 +278,7 @@ export component Field inherits Rectangle {
     in property <string> placeholder;
     in-out property <string> text <=> input.text;
     in property <bool> secret: false;
-    in property <InputType> input-type: secret ? InputType.password : InputType.text;
+    property <InputType> input-type: secret ? InputType.password : InputType.text;
     callback accepted;                 // Enter
     // Fires per keystroke. Character caps are enforced host-side (the
     // shell trims and writes `text` back) — Slint strings have no
@@ -303,7 +304,9 @@ export component Field inherits Rectangle {
     border-radius: Theme.radius-md;
     background: Theme.surface;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.accent : Theme.border;
+    // The focus cue must reach 3:1: the accent itself is 2.35–2.89:1
+    // on the field's ground, its text tone 4.86–5.98:1.
+    border-color: input.has-focus ? Theme.accent-text : Theme.border;
     animate border-color { duration: 150ms; }
 
     // The TextInput sits OUTSIDE any layout, positioned manually, so
@@ -423,7 +426,7 @@ export component HSlider inherits Rectangle {
 /// The level property is pushed from Rust (8 Hz while visible).
 export component VuMeter inherits Rectangle {
     in property <float> level: 0.0;       // 0.0–1.0
-    in property <color> accent: Theme.meter;
+    property <color> accent: Theme.meter;
 
     height: 20px;
     border-radius: Theme.radius-sm;
@@ -504,7 +507,7 @@ export component AvatarTile inherits Rectangle {
     in property <length> corner: 6px;
     /// Voice-activity ring, 2px outside the tile (concentric radius).
     in property <bool> ring: false;
-    in property <color> ring-color: Theme.success;
+    property <color> ring-color: Theme.success;
     /// Reserve the ring's room in the box (roster rows); off for
     /// places that never ring (chat, the card).
     in property <bool> ring-room: true;
@@ -604,6 +607,9 @@ export component CheckRow inherits Rectangle {
                 text: root.text;
                 color: root.enabled ? Theme.text-primary : Theme.text-muted;
                 font-size: Theme.font-body;
+                // A long title in Spanish or Portuguese wraps, not
+                // widens the page past a phone's width (P2-40).
+                wrap: word-wrap;
             }
             // Always here, so the row can measure it; nothing when
             // there is no hint. Its box holds the gap above the words.
@@ -742,10 +748,22 @@ export component Modal inherits Rectangle {
 
     background: Theme.scrim;
     TouchArea { clicked => { root.dismissed(); } }
-    FocusScope {
+    scope := FocusScope {
         init => {
             self.focus();
             root.opened();
+        }
+        // Tab stays in the dialog (P2-37). Shift+Tab off the first
+        // field lands here and goes back to it; with no field focused
+        // there is nowhere inside to go, so it goes nowhere.
+        focus-gained(reason) => {
+            if (reason == FocusReason.tab-navigation) { root.opened(); }
+        }
+        capture-key-pressed(ev) => {
+            if (self.has-focus && (ev.text == Key.Backtab || (ev.text == Key.Tab && ev.modifiers.shift))) {
+                return accept;
+            }
+            reject
         }
         key-pressed(ev) => {
             if (ev.text == Key.Escape || ev.text == Key.Back) {
@@ -771,6 +789,18 @@ export component Modal inherits Rectangle {
                     padding: Theme.gap-lg;
                     spacing: Theme.gap-md;
                     @children
+                }
+            }
+        }
+        // Tab past the last field comes back to the first, not to the
+        // chat behind the scrim.
+        FocusScope {
+            width: 0px;
+            height: 0px;
+            focus-gained(reason) => {
+                if (reason == FocusReason.tab-navigation) {
+                    scope.focus();
+                    root.opened();
                 }
             }
         }
@@ -1057,6 +1087,9 @@ export component Dropdown inherits Rectangle {
     // A finger-sized row on a touch host (review 2026-10, P3-18).
     property <length> row-height: State.touch-host ? 44px : 30px;
     pop := PopupWindow {
+        // Closed by a pick or a press outside: a release inside, the
+        // end of a finger's pan through the list, closed it (P1-26).
+        close-policy: close-on-click-outside;
         x: 0;
         y: root.height + 4px;
         width: root.width;
@@ -1096,6 +1129,7 @@ export component Dropdown inherits Rectangle {
                         clicked => {
                             root.current = i;
                             root.selected(i);
+                            pop.close();
                         }
                     }
                 }

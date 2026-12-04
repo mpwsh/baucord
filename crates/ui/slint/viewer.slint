@@ -97,6 +97,10 @@ export component StreamViewerPanel inherits FocusScope {
     in property <image> camera-frame;
     in property <bool> camera-on: false;
     in-out property <bool> camera-shown: true;
+    /// The viewer hid the camera box or showed it again: a hidden one
+    /// is no longer subscribed nor decoded (P2-52).
+    callback camera-shown-changed(bool);
+    changed camera-shown => { root.camera-shown-changed(root.camera-shown); }
     property <bool> rotate-offered: root.rotate-available && (root.rotated || root.width < root.height);
     property <bool> screen-landscape: root.width > root.height;
     changed screen-landscape => {
@@ -481,6 +485,10 @@ export component StreamViewerPanel inherits FocusScope {
                 height: 22px;
                 opacity: pip-drag.has-hover || pip-grip.has-hover || pip-grip.pressed ? 1.0 : 0.0;
                 animate opacity { duration: 120ms; }
+                // Unseen is not there: on a touch screen, where nothing
+                // hovers, it was an invisible handle under the thumb
+                // (P3-40).
+                visible: self.opacity > 0.01 || pip-grip.pressed;
                 Rectangle {
                     x: root.pip-grip-left ? 4px : parent.width - self.width - 4px;
                     y: root.pip-grip-top ? 4px : parent.height - self.height - 4px;
@@ -511,6 +519,7 @@ export component StreamViewerPanel inherits FocusScope {
                 background: pip-hide.has-hover ? #000000E0 : #000000A0;
                 opacity: pip-drag.has-hover || pip-hide.has-hover ? 1.0 : 0.0;
                 animate opacity { duration: 120ms; }
+                visible: self.opacity > 0.01;
                 IconDisplay {
                     icon: IconSet.X;
                     size: 12px;
@@ -810,6 +819,7 @@ export component StreamViewerWindow inherits Window {
     callback stop-watching();
     callback self-mute-toggled();
     callback self-deafen-toggled();
+    callback camera-shown-changed(bool);
     // Windows reveal workaround (see MainWindow) — streams mostly
     // self-heal since every frame dirties the picture, but the
     // controls do not.
@@ -818,6 +828,9 @@ export component StreamViewerWindow inherits Window {
     title: peer-name;
     background: black;
     full-screen: panel.fullscreen;
+    // The keys (F, M, C, +, −, 0) work from the start, not after a
+    // click on the picture (P3-41).
+    forward-focus: panel;
     preferred-width: 1280px;
     preferred-height: 752px;
     min-width: 320px;
@@ -843,6 +856,7 @@ export component StreamViewerWindow inherits Window {
         stop-watching => { root.stop-watching(); }
         self-mute-toggled => { root.self-mute-toggled(); }
         self-deafen-toggled => { root.self-deafen-toggled(); }
+        camera-shown-changed(shown) => { root.camera-shown-changed(shown); }
     }
     TipLayer {
         width: 100%;

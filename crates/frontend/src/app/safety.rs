@@ -116,6 +116,10 @@ impl AppState {
                 );
             }
         }
+        // A blocked person's camera is let go with the rest of them:
+        // it stayed on their tile, subscribed (P2-23).
+        self.sync_camera_watch();
+        self.rebuild_stage();
         self.update_user_list();
         self.rebuild_dms_model();
         crate::settingsui::refresh_safety(self);

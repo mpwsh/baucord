@@ -154,7 +154,10 @@ fn serve(listener: Listener, on_show: impl Fn() + Send + 'static) {
                 let conn = match conn {
                     Ok(conn) => conn,
                     Err(e) => {
+                        // A pause: an accept that keeps failing (no
+                        // descriptors left) spun this thread (P3-30).
                         debug!("instance socket accept failed: {e}");
+                        std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
                 };

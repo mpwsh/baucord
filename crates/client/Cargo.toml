@@ -14,7 +14,6 @@ transport = { path = "../transport" }
 video = { path = "../video" }
 serde.workspace = true
 serde_json.workspace = true
-# Content hash of relayed images.
 log.workspace = true
 crossbeam-channel.workspace = true
 # Per-platform config directory for settings.json and the identity key.

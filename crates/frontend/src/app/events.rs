@@ -16,12 +16,8 @@ impl AppState {
         /// sends with it; short enough to still read as the stream's
         /// end.
         const SHARE_STOP_SETTLE: Duration = Duration::from_millis(300);
-        let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-        let Some(weak) = weak else {
-            return;
-        };
         slint::Timer::single_shot(SHARE_STOP_SETTLE, move || {
-            with_app(&weak, |app| {
+            with_current(|app| {
                 if app.in_our_channel(client_id) && app.settings.sounds.share_started_on() {
                     app.voice
                         .tx
@@ -129,7 +125,16 @@ impl AppState {
                 // ding is sent from handle_init_client instead.
                 info!("Voice engine ready");
             }
-            VoiceEvent::Error(e) => self.show_error(&e),
+            VoiceEvent::Error(what, detail) => {
+                log::warn!("voice: {what:?}: {detail}");
+                let key = match what {
+                    client::voice::VoiceFailure::NoPlayback => "voice-failed-playback",
+                    client::voice::VoiceFailure::NoMicrophone => "voice-failed-microphone",
+                    client::voice::VoiceFailure::InputDevice => "voice-failed-input",
+                    client::voice::VoiceFailure::OutputDevice => "voice-failed-output",
+                };
+                self.show_error(&t!(key));
+            }
             // Our own speech shows from this local edge, at once; the
             // server's echo of it is ignored (`UserSpeaking`).
             VoiceEvent::SpeakingChanged(speaking) => {
@@ -188,14 +193,11 @@ impl AppState {
                 // share lasts. (It was never stopped: one tick a second
                 // for good after the first share, and one more timer
                 // with every share after it — review P2-38.)
-                let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-                if let Some(weak) = weak {
-                    self.stream_stats_timer.start(
-                        slint::TimerMode::Repeated,
-                        Duration::from_secs(1),
-                        move || with_app(&weak, AppState::update_stream_stats),
-                    );
-                }
+                self.stream_stats_timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_secs(1),
+                    move || with_current(AppState::update_stream_stats),
+                );
             }
             ScreenEvent::SharingStopped => {
                 info!("Screen share stopped");
@@ -203,8 +205,14 @@ impl AppState {
                 self.main.global::<State>().set_sharing(false);
                 self.stop_stream_stats();
             }
-            ScreenEvent::Error(e) => {
-                self.show_error(&t!("error-screen-share", "error" => e.as_str()));
+            ScreenEvent::Error(what, detail) => {
+                log::warn!("screen: {what:?}: {detail}");
+                let key = match what {
+                    client::screen::ScreenFailure::Capture => "share-failed-capture",
+                    client::screen::ScreenFailure::Encoder => "share-failed-encoder",
+                    client::screen::ScreenFailure::Decoder => "stream-failed-decoder",
+                };
+                self.show_error(&t!(key));
             }
             // Frames never reach this handler anymore: the
             // present-prep thread consumes them from screen.event_rx
@@ -722,7 +730,12 @@ impl AppState {
                 }
                 // In a room the host was holding the device awake.
                 let was_in_room = self.kept_alive == Some(true);
-                self.teardown_connection();
+                // A retry that failed never had a session: the last
+                // teardown already cleared everything this one would
+                // (P3-27).
+                if self.connected || self.session.our_client_id.is_some() {
+                    self.teardown_connection();
+                }
                 // Retrying: the host keeps the process alive meanwhile
                 // (on a phone in the background, the retry could not run
                 // otherwise).
@@ -736,7 +749,12 @@ impl AppState {
                 }
                 self.show_connect_phase();
                 if self.reconnect_attempts >= MAX_AUTO_RECONNECTS {
-                    self.show_error(&format!("{what} {}", t!("error-lost-gave-up")));
+                    // On the card until the next try: no retry follows,
+                    // so the 5 s toast left nothing to explain why
+                    // (P2-42).
+                    self.main
+                        .global::<State>()
+                        .set_connect_notice(format!("{what} {}", t!("error-lost-gave-up")).into());
                 } else {
                     self.reconnect_attempts += 1;
                     let wait = reconnect_wait(kind, self.reconnect_attempts);
@@ -748,18 +766,15 @@ impl AppState {
                             t!("error-reconnecting", "secs" => secs_text.as_str())
                         ),
                     );
-                    let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-                    if let Some(weak) = weak {
-                        self.reconnect_timer
-                            .start(slint::TimerMode::SingleShot, wait, move || {
-                                with_app(&weak, |app| {
-                                    if !app.connected {
-                                        let nickname = app.settings.user.nickname.clone();
-                                        app.handle_connect(&nickname);
-                                    }
-                                });
+                    self.reconnect_timer
+                        .start(slint::TimerMode::SingleShot, wait, move || {
+                            with_current(|app| {
+                                if !app.connected {
+                                    let nickname = app.settings.user.nickname.clone();
+                                    app.handle_connect(&nickname);
+                                }
                             });
-                    }
+                        });
                 }
             }
             NetworkMessage::ServerIdentity {
@@ -797,12 +812,15 @@ impl AppState {
                 );
                 self.teardown_connection();
                 self.show_connect_phase();
-                self.show_error(&text);
+                // Stays on the card: it holds both fingerprints, which
+                // take longer than 5 s to compare (P2-42).
+                self.main.global::<State>().set_connect_notice(text.into());
             }
             NetworkMessage::Disconnected { kind, detail } => {
                 log::info!("disconnected ({kind:?}): {detail}");
                 let what = match &kind {
-                    DisconnectKind::UserRequested => t!("disconnect-reason-user"),
+                    // Said nowhere: the user knows.
+                    DisconnectKind::UserRequested => String::new(),
                     DisconnectKind::Refused(client::RefusedReason::ServerFull) => {
                         t!("error-refused-full")
                     }
@@ -885,9 +903,11 @@ impl AppState {
                 }
                 match kind {
                     DisconnectKind::UserRequested => {}
-                    // Verdicts that stay on the card until the next try.
+                    // Verdicts that stay on the card until the next try:
+                    // a version mismatch too, which a retry cannot mend.
                     DisconnectKind::Refused(client::RefusedReason::Banned { .. })
-                    | DisconnectKind::Removed { .. } => {
+                    | DisconnectKind::Removed { .. }
+                    | DisconnectKind::Outdated => {
                         self.main.global::<State>().set_connect_notice(what.into());
                     }
                     // A full server is theirs, not ours: a warning.
@@ -913,6 +933,7 @@ impl AppState {
                     &channels,
                     &memberships,
                 );
+                self.open_pending_notice();
             }
             NetworkMessage::UserJoined {
                 client_id,
@@ -949,6 +970,7 @@ impl AppState {
                 self.session.live.clocks.clear();
                 self.session.live.recording.clear();
                 self.handle_channels_updated(&channels, &memberships);
+                crate::adminui::channels_changed(self);
             }
             NetworkMessage::UserLeft {
                 client_id,
@@ -1084,6 +1106,9 @@ impl AppState {
                 if self.main_on_screen() {
                     let audio_ms = self.voice.shared.jitter_buffer_ms();
                     self.update_latency(rtt_ms, loss_pct, Some(audio_ms), kbps_up, kbps_down);
+                    // The resource line beside them, on the same 2 s:
+                    // it kept a timer of its own (P2-60).
+                    self.sample_resources();
                 }
             }
             NetworkMessage::ShareDenied { reason } => {
@@ -1119,11 +1144,7 @@ impl AppState {
                 // (review 2026-10, P2-13).
                 self.screen
                     .tx
-                    .send(ScreenControl::PeerStartedSharing {
-                        client_id,
-                        width,
-                        height,
-                    })
+                    .send(ScreenControl::PeerStartedSharing { client_id })
                     .ok();
                 let username = self.username_of(client_id);
                 info!("{username} started sharing ({width}x{height})");
@@ -1140,6 +1161,13 @@ impl AppState {
                 }
             }
             NetworkMessage::ScreenShareStopped { client_id } => {
+                // Ours, ended by the server (a share restriction): the
+                // capture stops too, or it went on for nobody.
+                if Some(client_id) == self.session.our_client_id
+                    && self.screen.shared.is_sharing.load(Ordering::Relaxed)
+                {
+                    self.screen.tx.send(ScreenControl::StopSharing).ok();
+                }
                 self.session.active_sharers.remove(&client_id);
                 self.update_user_list();
                 // Its decoder, buffer and sound go on the screen thread;
@@ -1205,6 +1233,9 @@ impl AppState {
             NetworkMessage::RecordingDenied { reason, .. } => self.take_recording_denied(reason),
             NetworkMessage::RecordingReady { item } => self.take_recording_ready(&item),
             NetworkMessage::Recordings { items, more } => self.take_recordings(&items, more),
+            NetworkMessage::RecordingTranscript { rec_id, files } => {
+                self.take_recording_transcript(rec_id, files);
+            }
             NetworkMessage::DownloadProgress { blob_id, pct } => {
                 self.download_progress(blob_id, pct);
             }
@@ -1293,7 +1324,7 @@ impl AppState {
                             app.sync_range(&delta);
                         }
                     });
-                    let why = describe_upload_deny(reason);
+                    let why = describe_upload_deny(reason, false);
                     let line = t!(
                         "file-upload-failed",
                         "name" => upload.name.as_str(),
@@ -1301,7 +1332,7 @@ impl AppState {
                     );
                     self.show_toast(ToastKind::Warning, &line);
                 } else if upload_id == AVATAR_UPLOAD_ID {
-                    let why = describe_upload_deny(reason);
+                    let why = describe_upload_deny(reason, true);
                     self.show_toast(
                         ToastKind::Warning,
                         &t!("profile-avatar-refused", "why" => why.as_str()),

@@ -43,6 +43,14 @@ impl Hooks for AndroidHost {
         })
     }
 
+    fn save_download_path(&self, name: &str, mime: &str, from: &Path) -> Result<Saved, String> {
+        let (uri, shown) = java::save_download_path(name, mime, from)?;
+        Ok(Saved {
+            target: PathBuf::from(uri),
+            shown,
+        })
+    }
+
     fn open_target(&self, target: &Path, mime: &str) -> Result<(), String> {
         let uri = target.to_str().ok_or("not a saved download")?;
         if java::open_uri(uri, mime)? {
@@ -175,4 +183,11 @@ pub(crate) fn install() {
         log::warn!("file picker and notification taps unavailable (natives not bound): {e}");
     }
     frontend::host::install(Box::new(AndroidHost));
+    // A message notification tapped after the app was closed started
+    // it: its conversation opens once a session is up (P3-37).
+    match java::launch_conversation() {
+        Ok(Some(dm)) if !dm.is_empty() => frontend::host::open_conversation(dm),
+        Ok(_) => {}
+        Err(e) => log::debug!("no launch conversation: {e}"),
+    }
 }

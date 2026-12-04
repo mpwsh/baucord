@@ -185,7 +185,6 @@ pub(crate) fn loop_secs(bytes: &[u8]) -> f64 {
     if total_cs == 0 {
         3.0
     } else {
-        #[allow(clippy::cast_precision_loss)]
         {
             total_cs as f64 / 100.0
         }

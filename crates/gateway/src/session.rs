@@ -25,6 +25,20 @@ use transport::{
 
 use crate::wire::{conv_json, hex, Action, Outbound};
 
+/// What the gateway announces: the app's set, less what a bot never
+/// reads. The server then sends no camera, admin, inbox-preview,
+/// transcript or large-download traffic to a bot. `RECORDING` stays:
+/// the server records only rooms whose members can all show it.
+pub const BOT_FEATURES: u64 = features::CLIENT_1_1
+    & !(features::TELEMETRY
+        | features::CAMERA
+        | features::DM_PREVIEW
+        | features::TRANSCRIPTS
+        | features::LARGE_BLOBS
+        | features::ADMIN_PANEL
+        | features::ADMIN_FEED
+        | features::ADMIN_PAGES);
+
 /// One Opus frame: 20 ms at 48 kHz.
 pub const VOICE_FRAME_SAMPLES: u32 = 960;
 
@@ -225,7 +239,7 @@ impl Session {
                 username: hello.name,
                 auth,
                 client_key,
-                features: features::CLIENT_1_1,
+                features: BOT_FEATURES,
                 client_version: protocol::CLIENT_VERSION.to_string(),
             },
         );
@@ -238,7 +252,13 @@ impl Session {
         }
         let was_up = self.phase == Phase::Admitted;
         self.phase = Phase::Closed;
-        let transient = reason.is_transient() || matches!(reason, DisconnectReason::Refused);
+        // A server stopping for a restart says so, and comes back: the
+        // gateway ended for good there, on every deploy (P1-28). A Hello
+        // lost on a bad link is closed as "no hello", also worth a retry.
+        let comes_back = matches!(reason, DisconnectReason::ApplicationClosed { reason, .. }
+            if reason == protocol::SERVER_RESTART_REASON || (!was_up && reason == "no hello"));
+        let transient =
+            comes_back || reason.is_transient() || matches!(reason, DisconnectReason::Refused);
         // A refusal at the door ("full") is worth another try later,
         // like a dropped link; an identity or version mismatch is not.
         let reason = reason.to_string();
@@ -264,7 +284,7 @@ impl Session {
 
     fn send(&mut self, now: Instant, msg: &ClientMessage) {
         let Some(encoded) = protocol::encode_client_message(msg) else {
-            warn!("could not encode a {msg:?}");
+            warn!("a {} message did not fit one message; not sent", msg.lane());
             return;
         };
         if let Err(e) = self.driver.send(now, self.server, msg.lane(), &encoded) {
@@ -318,7 +338,18 @@ impl Session {
             },
             Action::MarkRead { conv, id } => ClientMessage::MarkRead { conv, msg_id: id },
         };
-        self.send(now, &msg);
+        // Too long for one message: the bot hears why, and the log gets
+        // the size, not the text (P3-38).
+        let Some(encoded) = protocol::encode_client_message(&msg) else {
+            warn!("an action of {} did not fit one message", msg.lane());
+            return Err(format!(
+                "too long to send: one message carries at most {} bytes",
+                protocol::MAX_CONTROL_MESSAGE_BYTES
+            ));
+        };
+        if let Err(e) = self.driver.send(now, self.server, msg.lane(), &encoded) {
+            warn!("send failed: {e}");
+        }
         Ok(())
     }
 

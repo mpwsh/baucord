@@ -70,6 +70,12 @@ jobs:
   # ── Everything else ────────────────────────────────────────────────
   check:
     runs-on: ubuntu-24.04
+    env:
+      # ort's build script unpacks ONNX Runtime here, outside `target/`,
+      # and never runs again when it is gone: the cache keeps it with
+      # the build, or a run after a failed one cannot link the server
+      # (review 1.6.0, BLD-3).
+      ORT_CACHE_DIR: /opt/ort
     container: debian:13
     defaults:
       run:
@@ -92,7 +98,10 @@ jobs:
             libxcb1-dev libxrandr-dev libx11-dev libxext-dev libxcursor-dev \
             libxfixes-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libegl-dev libgbm-dev \
-            libudev-dev libfontconfig1-dev libfreetype-dev
+            libudev-dev libfontconfig1-dev libfreetype-dev \
+            libssl-dev
+          # libssl-dev (1.6.0): ort's build script downloads ONNX
+          # Runtime for the server's transcripts over native TLS.
 
       - uses: actions/checkout@v7
         with:
@@ -109,7 +118,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: pr-check
+          # -2: drops the caches saved without ONNX Runtime's folder.
+          key: pr-check-2
+          cache-directories: /opt/ort
           # Slint and Skia dominate the build: keep the cache even when
           # a later step fails, so the next push does not pay again.
           cache-on-failure: true
@@ -136,8 +147,18 @@ jobs:
         # failing crate does not hide the others' results.
         run: >
           cargo test --locked --no-fail-fast
-          -p protocol -p transport -p server -p client
+          -p protocol -p transport -p server -p client -p gateway
           -p app-core -p audio -p video -p i18n -p keywatch
+      - name: Tests of the app's state (no window)
+        run: cargo test --locked -p frontend --lib
+      - name: Tests of the vendored Linux camera binding
+        # Outside the workspace (`exclude`), so its tests ran nowhere
+        # (P3-23); its own resolution, as BAUCORD-PATCH.md says.
+        run: cargo test --manifest-path third_party/nokhwa-bindings-linux/Cargo.toml --lib
+      - name: Tests of the zips' server (no transcripts)
+        # The release zips build the server without `transcribe`; the
+        # step above tests the Docker image's build only.
+        run: cargo test --locked --no-fail-fast -p server --no-default-features
 
   # ── The chat pane's scrolling ──────────────────────────────────────
   # The real `ChatPane` driven frame by frame (ANDROID-SPEC D66): the
@@ -321,7 +342,11 @@ jobs:
           echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=/usr/x86_64-w64-mingw32 -I/usr/x86_64-w64-mingw32/include" >> "$GITHUB_ENV"
       - name: Type-check and lint for Windows
         # The frontend is not here: Skia has no prebuilt for windows-gnu.
-        run: >
-          cargo clippy --locked --target x86_64-pc-windows-gnu
-          -p protocol -p transport -p server -p client
-          -p app-core -p audio -p video -p keywatch
+        # The server without transcripts: ONNX Runtime has no prebuilt
+        # library for windows-gnu (the release builds it for MSVC).
+        run: |
+          cargo clippy --locked --target x86_64-pc-windows-gnu \
+            -p protocol -p transport -p client \
+            -p app-core -p audio -p video -p keywatch
+          cargo clippy --locked --target x86_64-pc-windows-gnu \
+            -p server --no-default-features

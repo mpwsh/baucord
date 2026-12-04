@@ -341,7 +341,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
     let mut file = opts
         .open(path)
         .map_err(|e| IdentityError::Io(path.to_path_buf(), e))?;
+    // On disk before anything renames it into place: a key lost to a
+    // power cut after the rename is an identity gone (P3-10).
     file.write_all(bytes)
+        .and_then(|()| file.sync_all())
         .map_err(|e| IdentityError::Io(path.to_path_buf(), e))
 }
 

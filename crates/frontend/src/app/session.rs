@@ -216,16 +216,13 @@ impl AppState {
         if was_in_voice {
             self.play_chime(SoundType::UserLeft);
         }
-        let weak = APP.with(|a| a.borrow().as_ref().map(Rc::downgrade));
-        if let Some(weak) = weak {
-            slint::Timer::single_shot(Duration::from_millis(900), move || {
-                with_app(&weak, |app| {
-                    if !app.connected && !app.mic_previewing() {
-                        app.voice.tx.send(VoiceControl::Stop).ok();
-                    }
-                });
+        slint::Timer::single_shot(Duration::from_millis(900), move || {
+            with_current(|app| {
+                if !app.connected && !app.mic_previewing() {
+                    app.voice.tx.send(VoiceControl::Stop).ok();
+                }
             });
-        }
+        });
 
         // Stop our screen share if active
         if self.screen.shared.is_sharing.load(Ordering::Relaxed) {
@@ -265,6 +262,7 @@ impl AppState {
         s.set_users_count_label(t!("users-count", "count" => 0u32).into());
         self.users_model.set_vec(Vec::new());
         self.stage_model.set_vec(Vec::new());
+        self.stage_frames.set_vec(Vec::new());
         self.sync_tray();
     }
 
@@ -721,10 +719,17 @@ impl AppState {
         let raw = self.main.global::<State>().get_draft().to_string();
         let rendered =
             app_core::emoji::replace_shortcodes(&app_core::chat::scrub_control_chars(raw.trim()));
-        let text: String = rendered
-            .chars()
-            .take(app_core::chat::MAX_MESSAGE_CHARS)
-            .collect();
+        // Too long: said, and the draft kept to shorten. It was cut at
+        // the cap and sent, the rest lost without a word (P2-17).
+        if rendered.chars().count() > app_core::chat::MAX_MESSAGE_CHARS {
+            let max = app_core::chat::MAX_MESSAGE_CHARS.to_string();
+            self.show_toast(
+                ToastKind::Warning,
+                &t!("chat-too-long", "max" => max.as_str()),
+            );
+            return;
+        }
+        let text = rendered;
         if let Some(edit) = self.session.chat.editing.take() {
             // Rewriting one of ours: an empty result is a cancel, not
             // a deletion.

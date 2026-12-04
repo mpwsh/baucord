@@ -13,12 +13,12 @@ import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic, StageTile } from "globals.slint";
 import { IconBtn, AvatarTile, Tip, RoleGlyph, Field } from "widgets.slint";
-import { StageControls, MicBtn, DeafenBtn, HangUpBtn, SettingsBtn, AdminBtn } from "controls.slint";
+import { StageControls, RecordGate, UsageLines, MicBtn, DeafenBtn, HangUpBtn, SettingsBtn, AdminBtn } from "controls.slint";
 
 /// A count on a corner, cobalt.
 component CornerCount inherits Rectangle {
     in property <int> count;
-    in property <brush> rim: Theme.surface;
+    property <brush> rim: Theme.surface;
     width: Math.max(self.height, n.preferred-width + 8px);
     height: 16px;
     border-radius: 8px;
@@ -28,7 +28,7 @@ component CornerCount inherits Rectangle {
     n := Text {
         text: root.count > 99 ? "99+" : root.count;
         color: Theme.on-accent;
-        font-size: 9px;
+        font-size: Theme.font-badge;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -195,7 +195,7 @@ export component RecChip inherits Rectangle {
     rec-t := Text {
         text: Tr.rec-label;
         color: Theme.danger-text;
-        font-size: 10px;
+        font-size: Theme.font-tag;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -294,7 +294,7 @@ export component Inbox inherits Rectangle {
                 Text {
                     text: Tr.view-dms;
                     color: Theme.text-primary;
-                    font-size: root.narrow ? 20px : 18px;
+                    font-size: root.narrow ? Theme.font-heading + 2px : Theme.font-heading;
                     font-weight: 700;
                     vertical-alignment: center;
                 }
@@ -342,7 +342,10 @@ export component Inbox inherits Rectangle {
                         : dm-t.has-hover ? Theme.hover : transparent;
                     animate background { duration: 120ms; }
                     // The ✕ sits where the time is, under the pointer.
-                    property <bool> on-close: dm-t.has-hover && !dm.admin
+                    // Not on a touch screen, where it is not drawn: a
+                    // finger down is a hover too, and a tap on the
+                    // time closed the conversation.
+                    property <bool> on-close: !State.touch-host && dm-t.has-hover && !dm.admin
                         && dm-t.mouse-x > dm-t.width - 32px && dm-t.mouse-y < dm-t.height / 2;
                     dm-t := TouchArea {
                         mouse-cursor: pointer;
@@ -495,6 +498,8 @@ export component InboxEmpty inherits Rectangle {
 /// the speaking ring, their name and marks.
 component Tile inherits Rectangle {
     in property <StageTile> tile;
+    /// The camera's picture (`State.stage-frames`).
+    in property <image> frame;
     // A squircle's corners: a tenth of the short side, 12–24 px.
     border-radius: Math.clamp(Math.min(self.width, self.height) * 0.1, 12px, 24px);
     background: tile.camera ? #000000
@@ -508,7 +513,7 @@ component Tile inherits Rectangle {
     if tile.camera : Image {
         width: parent.width;
         height: parent.height;
-        source: tile.frame;
+        source: root.frame;
         image-fit: cover;
     }
     // No camera: their picture (or initial) as a squircle — the
@@ -674,13 +679,32 @@ component Tile inherits Rectangle {
 /// name, REC and timer — a grid of its people, nearly square tiles
 /// sharing the stage evenly in the column count that makes them
 /// biggest, and the call's bar under them.
+/// Channel view's usage isle, left of the bar where it fits beside it.
+component UsageIsle inherits Rectangle {
+    width: col.preferred-width;
+    height: col.preferred-height;
+    border-radius: Theme.radius-md;
+    background: Theme.bg-secondary;
+    border-width: 1px;
+    border-color: Theme.border;
+    col := UsageLines {
+        padding-left: Theme.gap-sm + 2px;
+        padding-right: Theme.gap-sm + 2px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+    }
+}
+
 export component Stage inherits Rectangle {
     in property <bool> narrow: false;
     background: Theme.bg-primary;
     property <int> n: State.stage-tiles.length;
     property <length> gap: root.narrow ? 8px : 10px;
     property <length> grid-w: grid.width;
-    property <length> grid-h: grid.height;
+    // Alone, the line under the tile keeps its own room: it was drawn
+    // over the tile (P3-39).
+    property <length> empty-line: root.n <= 1 ? 28px : 0px;
+    property <length> grid-h: grid.height - root.empty-line;
     // Tiles are nearly square (1.5.2): a little wider than tall, so a
     // phone upright shows six in two columns, and a few people do not
     // fill a big screen with 16:9 slabs. A camera fills its tile,
@@ -763,9 +787,9 @@ export component Stage inherits Rectangle {
         }
         grid := Rectangle {
             vertical-stretch: 1;
-            Rectangle {
+            tiles := Rectangle {
                 x: (parent.width - root.used-w) / 2;
-                y: (parent.height - root.used-h) / 2;
+                y: (parent.height - root.empty-line - root.used-h) / 2;
                 width: root.used-w;
                 height: root.used-h;
                 for t[i] in State.stage-tiles : Tile {
@@ -774,11 +798,12 @@ export component Stage inherits Rectangle {
                     width: root.tw;
                     height: root.th;
                     tile: t;
+                    frame: State.stage-frames[i];
                 }
             }
             if root.n <= 1 : Text {
                 x: 0;
-                y: parent.height - 28px;
+                y: tiles.y + tiles.height + 8px;
                 width: parent.width;
                 text: Tr.stage-empty;
                 color: Theme.text-muted;
@@ -786,11 +811,31 @@ export component Stage inherits Rectangle {
                 horizontal-alignment: center;
             }
         }
-        HorizontalLayout {
+        // The usage isle sits left of the bar where it fits beside it,
+        // the bar staying centred; else it floats above the bar, centred
+        // on it (in the bar it made the bar twice as tall for three
+        // short lines).
+        if !root.isle-beside : HorizontalLayout {
             alignment: center;
+            UsageIsle { }
+        }
+        bar := Rectangle {
+            height: controls.height;
             // Leave call loses its words when the whole bar would not
-            // fit (a narrow desktop window: five buttons and the words).
-            StageControls { compact: root.width < 440px; }
+            // fit (a narrow desktop window: five buttons, Record, and
+            // the words; 440 px before Record).
+            controls := StageControls {
+                x: (parent.width - self.width) / 2;
+                compact: root.width < (RecordGate.shown ? 490px : 440px);
+            }
+            isle-probe := UsageIsle {
+                visible: false;
+            }
+            if root.isle-beside : UsageIsle {
+                x: 0;
+                y: parent.height - self.height;
+            }
         }
     }
+    property <bool> isle-beside: (bar.width - controls.width) / 2 >= isle-probe.width + root.gap;
 }

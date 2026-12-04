@@ -147,9 +147,7 @@ pub fn pack_video_frame(
         buf.push(flags);
         // chunk_count ≤ 255 is guaranteed by the MAX_VIDEO_FRAME_BYTES
         // bound above, so these casts cannot truncate.
-        #[allow(clippy::cast_possible_truncation)]
         buf.push(idx as u8);
-        #[allow(clippy::cast_possible_truncation)]
         buf.push(chunk_count as u8);
         buf.extend_from_slice(&seq.to_le_bytes());
         buf.extend_from_slice(&width.to_le_bytes());

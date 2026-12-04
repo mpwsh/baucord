@@ -156,12 +156,6 @@ impl ChatServer {
         }
     }
 
-    fn broadcast_if_profiles(&mut self, msg: &ServerMessage) {
-        // `send_to` keeps the message to sessions that read it.
-        let everyone = self.clients();
-        self.send_to(&everyone, msg);
-    }
-
     // ── SetProfile ──────────────────────────────────────────────────
 
     /// Validate and apply a session's profile (spec §7.1), then tell
@@ -250,7 +244,8 @@ impl ChatServer {
             profile: profile.clone(),
             ts: now,
         });
-        self.broadcast_if_profiles(&ServerMessage::ProfileUpdated {
+        // `broadcast_msg` keeps it to the sessions that read it.
+        self.broadcast_msg(&ServerMessage::ProfileUpdated {
             user_id: *user,
             profile,
         });
@@ -469,7 +464,6 @@ impl ChatServer {
             self.avatar_cap()
         }
         .min(announced.size as usize);
-        #[allow(clippy::cast_possible_truncation)] // cap / chunk fits
         let max_chunks = cap.div_ceil(protocol::IMAGE_CHUNK_BYTES) as u32;
         let Some(folded) = fold_upload(
             &mut self.blob_uploads,
@@ -714,6 +708,20 @@ impl ChatServer {
             self.send_msg(client, &ServerMessage::BlobMissing { blob_id });
             return;
         }
+        // Whole, a file is read into memory and framed in one piece:
+        // right up to the file cap. A recording is far larger (345 MB
+        // an hour, gigabytes at `max_minutes`) and comes in parts
+        // (`FetchBlobFrom`, what every app that shows recordings
+        // sends). Asked for whole by anything else, it held the
+        // persistence thread for the read and the hash, and the file
+        // twice in memory.
+        let too_large_whole = self.policy.blobs.get(&blob_id).is_some_and(|meta| {
+            usize::try_from(meta.size).is_ok_and(|size| size > protocol::MAX_BLOB_BYTES)
+        });
+        if too_large_whole {
+            self.send_msg(client, &ServerMessage::BlobMissing { blob_id });
+            return;
+        }
         // One read however many sessions want the file.
         if let Some(fetchers) = self.pending_blobs.get_mut(&blob_id) {
             fetchers.push(client);
@@ -759,11 +767,9 @@ impl ChatServer {
     /// Chunk a blob onto one paced Media stream to a client (the same
     /// path an image relay takes).
     fn send_blob(&mut self, client: ClientId, blob_id: BlobId, bytes: &[u8]) {
-        #[allow(clippy::cast_possible_truncation)] // bounded by the avatar cap
         let count = bytes.len().div_ceil(protocol::IMAGE_CHUNK_BYTES) as u32;
         let mut frames = Vec::with_capacity(count as usize);
         for (i, chunk) in bytes.chunks(protocol::IMAGE_CHUNK_BYTES).enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
             let msg = ServerMessage::BlobChunk {
                 blob_id,
                 index: i as u32,

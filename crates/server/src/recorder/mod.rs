@@ -9,8 +9,16 @@
 //! started by the first recording and blocks on its queues: an idle one
 //! never wakes. A full packet queue drops and counts — voice is never
 //! delayed for a recording.
+//!
+//! A recording opened with `transcribe` (1.6.0, feature `transcribe`)
+//! also hands each speaker's decoded audio to the transcriber thread
+//! ([`transcribe`]), which this thread starts with the first one; its
+//! queue is unbounded, so a transcript is late rather than incomplete.
 
 pub mod mix;
+#[cfg(feature = "transcribe")]
+pub mod transcribe;
+pub mod transcript;
 pub mod wav;
 
 use std::collections::HashMap;
@@ -31,12 +39,26 @@ pub fn spool_path(spool: &Path, rec_id: u64) -> PathBuf {
     spool.join(format!("{rec_id}.wav.part"))
 }
 
+/// What a transcript needs from the tick at the end (1.6.0): who was
+/// there by name, and where its files go.
+#[derive(Debug, Clone)]
+pub struct TranscriptOrder {
+    pub about: transcript::About,
+    pub speakers: Vec<transcript::Speaker>,
+    /// The blob store, and the spool the files are written in first.
+    pub blobs: PathBuf,
+    pub spool: PathBuf,
+    /// The files' name without the extension: the recording's.
+    pub stem: String,
+}
+
 enum Control {
     Open {
         rec_id: u64,
         path: PathBuf,
         rate: u32,
         start: Instant,
+        transcribe: bool,
     },
     /// The end: write what is left, then (with `blobs`) hash the file
     /// and move it into the blob store; without, only patch its header
@@ -45,6 +67,7 @@ enum Control {
         rec_id: u64,
         end: Instant,
         blobs: Option<PathBuf>,
+        transcript: Option<Box<TranscriptOrder>>,
     },
 }
 
@@ -72,6 +95,11 @@ pub enum RecEvent {
     WriteFailed { rec_id: u64, error: String },
     /// Nothing could be made of it.
     Failed { rec_id: u64, error: String },
+    /// Its transcript is in the blob store (1.6.0).
+    Transcript {
+        rec_id: u64,
+        files: Vec<protocol::recording::TranscriptFile>,
+    },
 }
 
 /// The tick's handle. Every method returns at once.
@@ -125,8 +153,16 @@ impl Recorder {
         }
     }
 
-    /// Begin a recording spooled at `path`.
-    pub fn open(&mut self, rec_id: u64, path: PathBuf, rate: u32, start: Instant) {
+    /// Begin a recording spooled at `path`; with `transcribe`, its
+    /// speakers go to the transcriber too.
+    pub fn open(
+        &mut self,
+        rec_id: u64,
+        path: PathBuf,
+        rate: u32,
+        start: Instant,
+        transcribe: bool,
+    ) {
         self.ensure_thread();
         let sent = self.control.as_ref().is_some_and(|c| {
             c.send(Control::Open {
@@ -134,6 +170,7 @@ impl Recorder {
                 path,
                 rate,
                 start,
+                transcribe,
             })
             .is_ok()
         });
@@ -162,10 +199,22 @@ impl Recorder {
     }
 
     /// End a recording at `end`; with `blobs`, finish its file into
-    /// that blob store.
-    pub fn close(&mut self, rec_id: u64, end: Instant, blobs: Option<PathBuf>) {
+    /// that blob store; with `transcript`, write its transcript (a
+    /// recording opened with `transcribe`).
+    pub fn close(
+        &mut self,
+        rec_id: u64,
+        end: Instant,
+        blobs: Option<PathBuf>,
+        transcript: Option<TranscriptOrder>,
+    ) {
         if let Some(c) = &self.control {
-            let _ = c.send(Control::Close { rec_id, end, blobs });
+            let _ = c.send(Control::Close {
+                rec_id,
+                end,
+                blobs,
+                transcript: transcript.map(Box::new),
+            });
         }
     }
 
@@ -203,6 +252,8 @@ impl Recorder {
 
 struct Open {
     mixer: mix::Mixer,
+    /// Its speakers go to the transcriber.
+    transcribed: bool,
     writer: Option<wav::WavWriter>,
     path: PathBuf,
     rate: u32,
@@ -244,13 +295,78 @@ impl Open {
     }
 }
 
+/// The transcriber, started with the first transcribed recording; a
+/// stand-in that transcribes nothing without the `transcribe` feature.
+#[derive(Default)]
+struct Scribe {
+    #[cfg(feature = "transcribe")]
+    handle: Option<transcribe::Handle>,
+}
+
+impl Scribe {
+    /// A recording to transcribe; whether it will be. What the
+    /// transcriber finishes is said on `events`.
+    #[cfg_attr(not(feature = "transcribe"), allow(clippy::unused_self))]
+    fn open(&mut self, rec_id: u64, rate: u32, events: &Sender<RecEvent>) -> bool {
+        #[cfg(feature = "transcribe")]
+        {
+            if self.handle.is_none() {
+                self.handle = transcribe::Handle::start(events.clone());
+            }
+            if let Some(h) = &self.handle {
+                h.open(rec_id, rate);
+                return true;
+            }
+            false
+        }
+        #[cfg(not(feature = "transcribe"))]
+        {
+            let _ = (rec_id, rate, events);
+            warn!("recording {rec_id}: no transcript: this server was built without transcription");
+            false
+        }
+    }
+
+    /// What the mixer kept apart for it.
+    fn audio(&self, rec_id: u64, tapped: Vec<(ClientId, u64, Vec<i16>)>) {
+        #[cfg(feature = "transcribe")]
+        if let Some(h) = &self.handle {
+            for (speaker, pos, samples) in tapped {
+                h.audio(rec_id, speaker, pos, samples);
+            }
+        }
+        #[cfg(not(feature = "transcribe"))]
+        let _ = (self, rec_id, tapped);
+    }
+
+    /// The end: written per `order`, or dropped.
+    fn close(&self, rec_id: u64, order: Option<TranscriptOrder>) {
+        #[cfg(feature = "transcribe")]
+        if let Some(h) = &self.handle {
+            h.close(
+                rec_id,
+                order.map(|o| transcribe::Closing {
+                    about: o.about,
+                    speakers: o.speakers,
+                    blobs: o.blobs,
+                    spool: o.spool,
+                    stem: o.stem,
+                }),
+            );
+        }
+        #[cfg(not(feature = "transcribe"))]
+        let _ = (self, rec_id, order);
+    }
+}
+
 fn run(control: &Receiver<Control>, packets: &Receiver<Packet>, events: &Sender<RecEvent>) {
     let mut open: HashMap<u64, Open> = HashMap::new();
     let mut out: Vec<i16> = Vec::with_capacity(48_000);
+    let mut scribe = Scribe::default();
     loop {
         select_biased! {
             recv(control) -> msg => match msg {
-                Ok(Control::Open { rec_id, path, rate, start }) => {
+                Ok(Control::Open { rec_id, path, rate, start, transcribe }) => {
                     let writer = match wav::WavWriter::create(&path, rate) {
                         Ok(w) => Some(w),
                         Err(e) => {
@@ -259,8 +375,11 @@ fn run(control: &Receiver<Control>, packets: &Receiver<Packet>, events: &Sender<
                         }
                     };
                     if writer.is_some() {
+                        let transcribed = transcribe && scribe.open(rec_id, rate, events);
+                        let mixer = mix::Mixer::new(rate);
                         open.insert(rec_id, Open {
-                            mixer: mix::Mixer::new(rate),
+                            mixer: if transcribed { mixer.tap() } else { mixer },
+                            transcribed,
                             writer,
                             path,
                             rate,
@@ -270,44 +389,67 @@ fn run(control: &Receiver<Control>, packets: &Receiver<Packet>, events: &Sender<
                         });
                     }
                 }
-                Ok(Control::Close { rec_id, end, blobs }) => {
+                Ok(Control::Close { rec_id, end, blobs, transcript }) => {
                     // The packets queued before the close are its last.
                     for p in packets.try_iter() {
-                        feed(&mut open, &p, &mut out, events);
+                        feed(&mut open, &p, &mut out, events, &scribe);
                     }
                     if let Some(rec) = open.remove(&rec_id) {
-                        close(rec_id, rec, end, blobs.as_deref(), &mut out, events);
+                        let order = transcript.map(|t| *t);
+                        close(rec_id, rec, end, blobs.as_deref(), &mut out, events, &scribe, order);
                     }
                 }
                 Err(_) => break,
             },
             recv(packets) -> p => match p {
-                Ok(p) => feed(&mut open, &p, &mut out, events),
+                Ok(p) => feed(&mut open, &p, &mut out, events, &scribe),
                 Err(_) => break,
             },
         }
     }
-    // Shut down: park whatever is open.
+    // Shut down: park whatever is open (a transcript is dropped).
     for p in packets.try_iter() {
-        feed(&mut open, &p, &mut out, events);
+        feed(&mut open, &p, &mut out, events, &scribe);
     }
     for (rec_id, rec) in open.drain() {
         let end = Instant::now();
-        close(rec_id, rec, end, None, &mut out, events);
+        close(rec_id, rec, end, None, &mut out, events, &scribe, None);
     }
 }
 
-fn feed(open: &mut HashMap<u64, Open>, p: &Packet, out: &mut Vec<i16>, events: &Sender<RecEvent>) {
+fn feed(
+    open: &mut HashMap<u64, Open>,
+    p: &Packet,
+    out: &mut Vec<i16>,
+    events: &Sender<RecEvent>,
+    scribe: &Scribe,
+) {
     let Some(rec) = open.get_mut(&p.rec_id) else {
         return;
     };
     let pos = rec.pos(p.at);
+    // Nobody was heard for a while: the silence goes to the file a
+    // second at a time before the packet is placed, never through
+    // memory whole (`Mixer::silence_before`).
+    if let Some(upto) = rec.mixer.silence_before(pos) {
+        loop {
+            out.clear();
+            if !rec.mixer.drain_step(upto, out) {
+                break;
+            }
+            rec.write(out, p.rec_id, events);
+        }
+    }
     rec.mixer.push(p.sender, pos, &p.bytes);
+    if rec.transcribed {
+        scribe.audio(p.rec_id, rec.mixer.take_tapped());
+    }
     out.clear();
     rec.mixer.drain_ready(out);
     rec.write(out, p.rec_id, events);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close(
     rec_id: u64,
     mut rec: Open,
@@ -315,11 +457,29 @@ fn close(
     blobs: Option<&Path>,
     out: &mut Vec<i16>,
     events: &Sender<RecEvent>,
+    scribe: &Scribe,
+    transcript: Option<TranscriptOrder>,
 ) {
     let end_pos = rec.pos(end).max(rec.mixer.written());
+    // The tail a second at a time: a room that fell silent before the
+    // recording ended is not built in memory either.
+    rec.mixer.release_all();
+    loop {
+        out.clear();
+        if !rec.mixer.drain_step(end_pos, out) {
+            break;
+        }
+        rec.write(out, rec_id, events);
+    }
     out.clear();
     rec.mixer.finish(end_pos, out);
     rec.write(out, rec_id, events);
+    if rec.transcribed {
+        // Its last audio, then the end: written only when the file is
+        // finished, not parked.
+        scribe.audio(rec_id, rec.mixer.take_tapped());
+        scribe.close(rec_id, transcript.filter(|_| blobs.is_some()));
+    }
     let stats = rec.mixer.stats;
     let Some(writer) = rec.writer.take() else {
         return;

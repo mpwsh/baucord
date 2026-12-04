@@ -26,7 +26,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -207,6 +207,14 @@ fn wake() {
 /// lists kept by hand, a line per field (review P2-51). What a session
 /// leaves on screen is cleared beside it, where it is shown.
 pub(crate) struct Session {
+    /// The conversation a slash command was typed in: its output
+    /// (and the answer to the admin command it sent) lands there —
+    /// the Server conversation, a DM, or General. The session's, with
+    /// it: they were on `AppState` and outlived it (P3-28).
+    command_conv: Option<client::UserId>,
+    /// The slash command being run, as typed, until it asks the server
+    /// something (`send_admin` takes it) or ends.
+    typed_command: Option<String>,
     /// What the server said we may do this session (`Session`,
     /// spec §10); the UI renders what this allows.
     pub(crate) permissions: u64,
@@ -300,6 +308,8 @@ pub(crate) struct Session {
 impl Default for Session {
     fn default() -> Self {
         Self {
+            command_conv: None,
+            typed_command: None,
             permissions: 0,
             our_user_id: None,
             details: HashMap::new(),
@@ -449,6 +459,8 @@ pub struct AppState {
     screen: ScreenThreadHandle,
     /// Our camera's thread (1.5).
     camera: client::camera::CameraThreadHandle,
+    /// The self-view's pixel buffers, filled in turn (`take_camera_preview`).
+    self_view: crate::present::PixelRing,
     /// Prepared frames + the forward channel from the present-prep
     /// thread (see present.rs), which owns `screen.event_rx` now.
     present: Arc<crate::present::PresentShared>,
@@ -469,13 +481,6 @@ pub struct AppState {
     menu_target: Option<MenuTarget>,
     /// What each entry of the open menu does, by `MenuEntry.id`.
     menu_actions: Vec<menu::Action>,
-    /// The conversation a slash command was typed in: its output
-    /// (and the answer to the admin command it sent) lands there —
-    /// the Server conversation, a DM, or General.
-    command_conv: Option<client::UserId>,
-    /// The slash command being run, as typed, until it asks the server
-    /// something (`send_admin` takes it) or ends.
-    typed_command: Option<String>,
     next_file_upload_id: u32,
     /// Files saved this session, by blob: the card offers Open.
     downloaded: HashMap<client::protocol::BlobId, std::path::PathBuf>,
@@ -534,6 +539,8 @@ pub struct AppState {
     users_model: Rc<VecModel<UserRow>>,
     /// Channel view's tiles (1.5).
     stage_model: Rc<VecModel<ui::StageTile>>,
+    /// Each tile's camera picture, by the tile's index (P2-54).
+    stage_frames: Rc<VecModel<slint::Image>>,
     /// When `users_model` is rebuilt (review P1-9).
     roster_sync: profiles::RosterSync,
 
@@ -574,6 +581,12 @@ pub struct AppState {
     /// The oldest audit id the panel has shown ("Load older" pages
     /// before it).
     pub(crate) admin_audit_oldest: Option<u64>,
+    /// A notification's conversation asked for before a session was up
+    /// (the tap started the app): opened at the session's `Init`.
+    pending_notice_dm: Option<String>,
+    /// The ids of the Audit tab's rows, newest first, beside its model:
+    /// trimming the oldest moves the cursor to the new oldest (P3-33).
+    pub(crate) admin_audit_ids: std::collections::VecDeque<u64>,
     /// The blob cap the server reported, for the Files tab's bar.
     pub(crate) admin_blob_cap: u64,
     /// The panel's action awaiting its confirmation.
@@ -632,7 +645,6 @@ pub struct AppState {
     /// Audio device poll, 2.5 s, for the app's lifetime.
     device_timer: slint::Timer,
     /// Resource line sampler, 2 s, for the app's lifetime.
-    resource_timer: slint::Timer,
     /// The sharer's stats line, 1 s, only while sharing.
     stream_stats_timer: slint::Timer,
     /// The update download's progress bar, 200 ms, only while it
@@ -661,11 +673,6 @@ pub struct AppState {
     pub(crate) session: Session,
 }
 
-/// Spawn the three worker threads. Network needs `voice_tx/screen_tx` to
-/// route hot-path packets, so channels are created up front. The wake
-/// callback is how workers nudge the Slint loop — the only reference
-/// to the wake mechanism they ever get.
-#[allow(clippy::type_complexity)] // one-shot startup plumbing
 /// The worker threads, as `spawn_workers` starts them.
 struct Workers {
     voice: VoiceThreadHandle,
@@ -676,6 +683,10 @@ struct Workers {
     camera: client::camera::CameraThreadHandle,
 }
 
+/// Spawn the worker threads. Network needs `voice_tx/screen_tx` to
+/// route hot-path packets, so channels are created up front. The wake
+/// callback is how workers nudge the Slint loop — the only reference
+/// to the wake mechanism they ever get.
 fn spawn_workers(is_testing_mic_shared: &Arc<AtomicBool>) -> Workers {
     let wake_fn: client::WakeFn = Arc::new(wake);
     // Both state channels are unbounded: neither the network thread nor
@@ -808,8 +819,11 @@ pub fn run() {
         .name("cache-cleanup".into())
         .spawn(|| {
             client::config::remove_old_avatar_cache();
+            client::config::prune_avatar_cache();
             // Saves a quit cut short: nothing resumes them.
             let _ = std::fs::remove_dir_all(client::config::partial_downloads_dir());
+            // What an update cut short left beside the app (P3-32).
+            crate::updater::clean_leftovers();
         });
 
     // Localize before any UI is built. None = follow the OS locale.
@@ -825,7 +839,6 @@ pub fn run() {
     // Saved px dimensions; i32→f32 precision is irrelevant at window
     // scale.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    #[allow(clippy::cast_precision_loss)]
     main.window().set_size(slint::LogicalSize::new(
         settings.window.width.max(500) as f32,
         settings.window.height.max(400) as f32,
@@ -843,6 +856,9 @@ pub fn run() {
     let stage_model = Rc::new(VecModel::<ui::StageTile>::default());
     main.global::<State>()
         .set_stage_tiles(ModelRc::from(stage_model.clone()));
+    let stage_frames = Rc::new(VecModel::<slint::Image>::default());
+    main.global::<State>()
+        .set_stage_frames(ModelRc::from(stage_frames.clone()));
 
     // The emoji palette — straight from the shared catalog.
     let emoji_rows: Vec<ui::EmojiRow> = app_core::emoji::palette()
@@ -860,14 +876,13 @@ pub fn run() {
         voice,
         screen,
         camera,
+        self_view: crate::present::PixelRing::default(),
         server_name: String::new(),
         connected: false,
         client_key: client::config::load_client_key(),
         next_request_id: 1,
         menu_target: None,
         menu_actions: Vec::new(),
-        command_conv: None,
-        typed_command: None,
         next_file_upload_id: FILE_UPLOAD_BASE,
         downloaded: HashMap::new(),
         borrowed_conversation: false,
@@ -892,6 +907,7 @@ pub fn run() {
         pending_preview: None,
         users_model,
         stage_model,
+        stage_frames,
         roster_sync: profiles::RosterSync::default(),
         main,
         main_repaint_arm: Rc::new(Cell::new(false)),
@@ -905,6 +921,8 @@ pub fn run() {
         kept_alive: None,
         rejoin_channel: None,
         admin_audit_oldest: None,
+        pending_notice_dm: None,
+        admin_audit_ids: std::collections::VecDeque::new(),
         admin_blob_cap: 0,
         admin_pending: None,
         settings_opened: None,
@@ -931,7 +949,6 @@ pub fn run() {
         hotkeys: None,
         keybind_recording: None,
         device_timer: slint::Timer::default(),
-        resource_timer: slint::Timer::default(),
         stream_stats_timer: slint::Timer::default(),
         update_progress_timer: slint::Timer::default(),
         error_timer: slint::Timer::default(),
@@ -960,7 +977,6 @@ pub fn run() {
         st.main.global::<State>().set_phase(Phase::Splash);
         // The composer's counter counts to the cap the send path cuts
         // at; the two were separate copies of 400.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         st.main
             .global::<State>()
             .set_max_chars(app_core::chat::MAX_MESSAGE_CHARS as i32);
@@ -1009,6 +1025,7 @@ pub fn run() {
         let armed = state.borrow().main_repaint_arm.clone();
         repaint_on_reveal(
             state.borrow().main.window(),
+            true,
             armed,
             move || {
                 if let Some(main) = weak.upgrade() {
@@ -1133,13 +1150,6 @@ fn center_on_monitor(win: &slint::Window) {
     });
 }
 
-/// Run `f` with a `&mut AppState` if the app still exists.
-fn with_app(weak: &Weak<RefCell<AppState>>, f: impl FnOnce(&mut AppState)) {
-    if let Some(rc) = weak.upgrade() {
-        enter(&rc, f);
-    }
-}
-
 /// Run `f` against the live app (UI thread only). No-op after shutdown.
 pub fn with_current(f: impl FnOnce(&mut AppState)) {
     let app = APP.with(|a| a.borrow().clone());
@@ -1179,9 +1189,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     let logic = st.main.global::<Logic>();
 
     // ── Connect view ────────────────────────────────────────────
-    let w = Rc::downgrade(state);
     logic.on_connect_clicked(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             let nickname = app.main.global::<State>().get_nickname().to_string();
             if nickname.trim().is_empty() {
                 app.show_error(&t!("error-nickname-empty"));
@@ -1191,9 +1200,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             }
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_connect_server_selected(move |index| {
-        with_app(&w, |app| {
+        with_current(|app| {
             // The dropdown pick becomes the default server — one
             // source of truth with the Servers tab's radio.
             if let Some(entry) = usize::try_from(index)
@@ -1208,51 +1216,36 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             crate::settingsui::refresh_servers(app);
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_edit_servers(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             crate::settingsui::open_on(app, Some(crate::settingsui::TAB_SERVERS));
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_open_settings(move || {
-        with_app(&w, crate::settingsui::open);
+        with_current(crate::settingsui::open);
     });
-    let w = Rc::downgrade(state);
-    logic.on_quit(move || with_app(&w, |app| app.leave_app(Leaving::Quit)));
-    let w = Rc::downgrade(state);
-    logic.on_quit_ask_save(move || with_app(&w, |app| app.answer_leave(Some(true))));
-    let w = Rc::downgrade(state);
-    logic.on_quit_ask_discard(move || with_app(&w, |app| app.answer_leave(Some(false))));
-    let w = Rc::downgrade(state);
-    logic.on_quit_ask_cancel(move || with_app(&w, |app| app.answer_leave(None)));
+    logic.on_quit(move || with_current(|app| app.leave_app(Leaving::Quit)));
+    logic.on_quit_ask_save(move || with_current(|app| app.answer_leave(Some(true))));
+    logic.on_quit_ask_discard(move || with_current(|app| app.answer_leave(Some(false))));
+    logic.on_quit_ask_cancel(move || with_current(|app| app.answer_leave(None)));
 
     // ── Sidebar ─────────────────────────────────────────────────
-    let w = Rc::downgrade(state);
-    logic.on_toggle_mute(move || with_app(&w, AppState::handle_toggle_mute));
-    let w = Rc::downgrade(state);
-    logic.on_toggle_deafen(move || with_app(&w, AppState::handle_toggle_deafen));
-    let w = Rc::downgrade(state);
-    logic.on_toggle_share(move || with_app(&w, AppState::handle_toggle_screenshare));
-    let w = Rc::downgrade(state);
-    logic.on_disconnect(move || with_app(&w, AppState::handle_disconnect));
-    let w = Rc::downgrade(state);
-    logic.on_hang_up(move || with_app(&w, AppState::hang_up));
+    logic.on_toggle_mute(move || with_current(AppState::handle_toggle_mute));
+    logic.on_toggle_deafen(move || with_current(AppState::handle_toggle_deafen));
+    logic.on_toggle_share(move || with_current(AppState::handle_toggle_screenshare));
+    logic.on_hang_up(move || with_current(AppState::hang_up));
 
     // ── Roster hover (the profile card) ──────────────────────────
-    let w = Rc::downgrade(state);
     logic.on_user_card_shown(move |index| {
-        with_app(&w, |app| app.user_card_shown(index));
+        with_current(|app| app.user_card_shown(index));
     });
-    let w = Rc::downgrade(state);
     logic.on_author_hovered(move |name, hovering| {
-        with_app(&w, |app| app.author_hovered(name.as_str(), hovering));
+        with_current(|app| app.author_hovered(name.as_str(), hovering));
     });
 
     // ── Context menus (app-core `menu` builds, the overlay draws) ──
-    let w = Rc::downgrade(state);
     logic.on_user_context(move |index, x, y| {
-        with_app(&w, |app| app.open_user_menu(index, x, y));
+        with_current(|app| app.open_user_menu(index, x, y));
     });
     // Drag a user onto a channel: the payload is our own type inside
     // the opaque transfer, so nothing is parsed on the way back.
@@ -1273,9 +1266,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
         w.upgrade()
             .is_some_and(|rc| rc.borrow().drop_target(&data, channel_index).is_some())
     });
-    let w = Rc::downgrade(state);
     logic.on_drop_user(move |data, channel_index| {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some((client_id, channel_id)) = app.drop_target(&data, channel_index) {
                 app.move_user_to(client_id, channel_id);
             }
@@ -1283,9 +1275,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     });
     // The LIVE chip: one click opens the sharer's viewer (or brings
     // it forward), no menu needed.
-    let w = Rc::downgrade(state);
     logic.on_watch_user(move |index| {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(id) = app.user_id_at(index)
                 && Some(id) != app.session.our_client_id
             {
@@ -1293,13 +1284,11 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             }
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_row_context(move |row, selecting, x, y| {
-        with_app(&w, |app| app.open_row_menu(&row, selecting, x, y));
+        with_current(|app| app.open_row_menu(&row, selecting, x, y));
     });
-    let w = Rc::downgrade(state);
     logic.on_composer_context(move |x, y, cursor, anchor| {
-        with_app(&w, |app| {
+        with_current(|app| {
             // The selection as the click found it: the menu takes the
             // focus, and a text input drops its selection with it
             // (review P2-16).
@@ -1313,24 +1302,19 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             );
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_menu_activated(move |id| {
-        with_app(&w, |app| app.menu_activated(id));
+        with_current(|app| app.menu_activated(id));
     });
-    let w = Rc::downgrade(state);
     logic.on_menu_volume_changed(move |volume| {
-        with_app(&w, |app| app.menu_volume(volume, false));
+        with_current(|app| app.menu_volume(volume, false));
     });
-    let w = Rc::downgrade(state);
     logic.on_menu_volume_released(move |volume| {
-        with_app(&w, |app| app.menu_volume(volume, true));
+        with_current(|app| app.menu_volume(volume, true));
     });
-    let w = Rc::downgrade(state);
-    logic.on_menu_closed(move || with_app(&w, AppState::close_menu));
+    logic.on_menu_closed(move || with_current(AppState::close_menu));
 
-    let w = Rc::downgrade(state);
     logic.on_dm_clicked(move |index| {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(user) = usize::try_from(index)
                 .ok()
                 .and_then(|i| app.session.chat.dm_order.get(i).copied())
@@ -1339,40 +1323,34 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             }
         });
     });
-    let w = Rc::downgrade(state);
-    logic.on_sidebar_resized(move |width| with_app(&w, |app| app.sidebar_resized(width)));
+    logic.on_sidebar_resized(move |width| with_current(|app| app.sidebar_resized(width)));
     // ── 1.5: the view bar, Channel view, recordings ─────────────
-    let w = Rc::downgrade(state);
-    logic.on_view_picked(move |view| with_app(&w, |app| app.view_picked(view)));
-    let w = Rc::downgrade(state);
-    logic.on_stage_back(move || with_app(&w, AppState::stage_back));
-    let w = Rc::downgrade(state);
-    logic.on_chat_back(move || with_app(&w, AppState::chat_back));
-    let w = Rc::downgrade(state);
-    logic.on_panel_resized(move |width| with_app(&w, |app| app.panel_resized(width)));
-    let w = Rc::downgrade(state);
-    logic.on_dm_filter_changed(move || with_app(&w, AppState::rebuild_dms_model));
-    let w = Rc::downgrade(state);
-    logic.on_stage_shown(move |shown| with_app(&w, |app| app.stage_shown(shown)));
-    let w = Rc::downgrade(state);
-    logic.on_tile_context(move |index, x, y| with_app(&w, |app| app.open_user_menu(index, x, y)));
-    let w = Rc::downgrade(state);
+    logic.on_view_picked(move |view| with_current(|app| app.view_picked(view)));
+    logic.on_stage_back(move || with_current(AppState::stage_back));
+    logic.on_chat_back(move || with_current(AppState::chat_back));
+    logic.on_panel_resized(move |width| with_current(|app| app.panel_resized(width)));
+    logic.on_dm_filter_changed(move || with_current(AppState::rebuild_dms_model));
+    logic.on_stage_shown(move |shown| with_current(|app| app.stage_shown(shown)));
+    logic.on_tile_context(move |index, x, y| with_current(|app| app.open_user_menu(index, x, y)));
     logic.on_channel_stop_recording(move |channel| {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Ok(channel) = u16::try_from(channel) {
                 app.ask_stop_recording(channel);
             }
         });
     });
-    let w = Rc::downgrade(state);
-    logic.on_toggle_camera(move || with_app(&w, AppState::toggle_camera));
-    let w = Rc::downgrade(state);
-    logic.on_file_open(move |row_id| with_app(&w, |app| app.file_open(row_id)));
-    let w = Rc::downgrade(state);
-    logic.on_file_cancel(move |row_id| with_app(&w, |app| app.file_cancel(row_id)));
-    let w = Rc::downgrade(state);
+    logic.on_channel_start_recording(move |channel| {
+        with_current(|app| {
+            if let Ok(channel) = u16::try_from(channel) {
+                app.start_recording(channel);
+            }
+        });
+    });
+    logic.on_toggle_camera(move || with_current(AppState::toggle_camera));
+    logic.on_file_open(move |row_id| with_current(|app| app.file_open(row_id)));
+    logic.on_file_cancel(move |row_id| with_current(|app| app.file_cancel(row_id)));
     logic.on_dm_closed(move |index| {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(user) = usize::try_from(index)
                 .ok()
                 .and_then(|i| app.session.chat.dm_order.get(i).copied())
@@ -1381,23 +1359,16 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             }
         });
     });
-    let w = Rc::downgrade(state);
-    logic.on_moderation_confirm(move || with_app(&w, AppState::confirm_moderation));
-    let w = Rc::downgrade(state);
-    logic.on_moderation_cancel(move || with_app(&w, AppState::cancel_moderation));
-    let w = Rc::downgrade(state);
-    logic.on_report_send(move || with_app(&w, AppState::report_send));
-    let w = Rc::downgrade(state);
-    logic.on_report_cancel(move || with_app(&w, AppState::report_cancel));
-    let w = Rc::downgrade(state);
-    logic.on_general_view(move |activity| with_app(&w, |app| app.set_general_view(activity)));
+    logic.on_moderation_confirm(move || with_current(AppState::confirm_moderation));
+    logic.on_moderation_cancel(move || with_current(AppState::cancel_moderation));
+    logic.on_report_send(move || with_current(AppState::report_send));
+    logic.on_report_cancel(move || with_current(AppState::report_cancel));
+    logic.on_general_view(move |activity| with_current(|app| app.set_general_view(activity)));
 
     // ── Chat ────────────────────────────────────────────────────
-    let w = Rc::downgrade(state);
-    logic.on_send_message(move || with_app(&w, AppState::send_current_message));
-    let w = Rc::downgrade(state);
+    logic.on_send_message(move || with_current(AppState::send_current_message));
     logic.on_draft_edited(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             // Enforce the character cap host-side (chars, not bytes —
             // FLTK's maximum_size counted UTF-8 characters too) and
             // scrub control chars the moment they appear.
@@ -1416,13 +1387,11 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     logic.on_attach_image(|| {
         media::attach_image_from_disk();
     });
-    let w = Rc::downgrade(state);
     logic.on_clear_chat(move || {
-        with_app(&w, AppState::ask_clear_chat);
+        with_current(AppState::ask_clear_chat);
     });
-    let w = Rc::downgrade(state);
     logic.on_composer_newline(move |cursor, anchor| {
-        with_app(&w, |app| {
+        with_current(|app| {
             let s = app.main.global::<State>();
             let (text, pos) = app_core::composer::insert_newline(
                 s.get_draft().as_str(),
@@ -1430,57 +1399,51 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
                 usize::try_from(anchor).unwrap_or(0),
             );
             s.set_draft(text.into());
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             app.main.invoke_composer_set_cursor(pos as i32);
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_composer_line_edge(move |cursor, to_end| {
-        with_app(&w, |app| {
+        with_current(|app| {
             let s = app.main.global::<State>();
             let pos = app_core::composer::line_edge(
                 s.get_draft().as_str(),
                 usize::try_from(cursor).unwrap_or(0),
                 to_end,
             );
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             app.main.invoke_composer_set_cursor(pos as i32);
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_composer_doc_end(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             let len = app.main.global::<State>().get_draft().len();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             app.main.invoke_composer_set_cursor(len as i32);
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_type_through(move |text| {
-        with_app(&w, |app| {
-            // Only what a person would have typed: one printable
-            // character, not a special key (Slint names those with
-            // private-use code points) or a control character.
-            let printable = text.chars().count() == 1
-                && text
-                    .chars()
-                    .all(|c| !c.is_control() && !('\u{E000}'..='\u{F8FF}').contains(&c));
-            if !printable {
-                return;
-            }
+        // Only what a person would have typed: one printable
+        // character, not a special key (Slint names those with
+        // private-use code points) or a control character. Anything
+        // else is the row's (`false`).
+        let printable = text.chars().count() == 1
+            && text
+                .chars()
+                .all(|c| !c.is_control() && !('\u{E000}'..='\u{F8FF}').contains(&c));
+        if !printable {
+            return false;
+        }
+        with_current(|app| {
             let s = app.main.global::<State>();
             let mut draft = s.get_draft().to_string();
             draft.push_str(text.as_str());
             s.set_draft(draft.into());
             app.main.invoke_focus_composer();
             let len = s.get_draft().len();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             app.main.invoke_composer_set_cursor(len as i32);
         });
+        true
     });
-    let w = Rc::downgrade(state);
     logic.on_emoji_picked(move |glyph| {
-        with_app(&w, |app| {
+        with_current(|app| {
             let s = app.main.global::<State>();
             let mut draft = s.get_draft().to_string();
             draft.push_str(glyph.as_str());
@@ -1488,9 +1451,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             app.main.invoke_focus_composer();
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_paste_rich(move || {
-        with_app(&w, media::paste_into_chat);
+        with_current(media::paste_into_chat);
     });
     logic.on_link_clicked(|url| {
         // Web links only, on every host: a message can carry any
@@ -1505,63 +1467,50 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             warn!("Failed to open link: {e}");
         }
     });
-    let w = Rc::downgrade(state);
-    logic.on_file_save(move |row_id| with_app(&w, |app| app.file_save(row_id)));
+    logic.on_file_save(move |row_id| with_current(|app| app.file_save(row_id)));
     // Called from the pane's bindings, while it lays out or draws: the
     // store is not the app, which may be mid-call.
     logic.on_chat_picture(|row_id, _rev| crate::pictures::preview(row_id));
-    let w = Rc::downgrade(state);
     logic.on_row_open_image(move |row_id| {
-        with_app(&w, |app| crate::viewers::open_gallery(app, row_id));
+        with_current(|app| crate::viewers::open_gallery(app, row_id));
     });
-    let w = Rc::downgrade(state);
     logic.on_viewer_step(move |dir| {
-        with_app(&w, |app| crate::viewers::step_gallery(app, dir));
+        with_current(|app| crate::viewers::step_gallery(app, dir));
     });
-    let w = Rc::downgrade(state);
     logic.on_viewer_save(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(id) = app.gallery_row {
                 media::save_image_dialog(app, id);
             }
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_viewer_copy(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(id) = app.gallery_row {
                 media::copy_image(app, id);
             }
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_viewer_close(move || {
-        with_app(&w, crate::viewers::close_gallery);
+        with_current(crate::viewers::close_gallery);
     });
-    let w = Rc::downgrade(state);
     logic.on_gif_hover(move |row_id, entering| {
-        with_app(&w, |app| app.gif_hover(row_id, entering));
+        with_current(|app| app.gif_hover(row_id, entering));
     });
-    let w = Rc::downgrade(state);
-    logic.on_edit_cancel(move || with_app(&w, AppState::edit_cancel));
-    let w = Rc::downgrade(state);
-    logic.on_load_earlier(move || with_app(&w, |app| app.load_earlier(50)));
-    let w = Rc::downgrade(state);
-    logic.on_confirm_accept(move || with_app(&w, AppState::confirm_accept));
-    let w = Rc::downgrade(state);
-    logic.on_confirm_cancel(move || with_app(&w, AppState::confirm_cancel));
-    let w = Rc::downgrade(state);
+    logic.on_edit_cancel(move || with_current(AppState::edit_cancel));
+    logic.on_load_earlier(move || with_current(|app| app.load_earlier(50)));
+    logic.on_confirm_accept(move || with_current(AppState::confirm_accept));
+    logic.on_confirm_cancel(move || with_current(AppState::confirm_cancel));
     logic.on_toast_dismiss(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             app.error_timer.stop();
             app.main.global::<State>().set_error_text("".into());
         });
     });
 
     // ── Image preview overlay ───────────────────────────────────
-    let w = Rc::downgrade(state);
     logic.on_preview_send(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(png) = app.pending_preview.take() {
                 if let Some(TextMute { until }) = app.session.text_muted {
                     // The server would drop it; say so here instead.
@@ -1596,9 +1545,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             app.close_preview();
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_preview_cancel(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             app.pending_preview = None;
             app.preview_gif = None;
             app.close_preview();
@@ -1606,9 +1554,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     });
 
     // ── Screen share dialog ─────────────────────────────────────
-    let w = Rc::downgrade(state);
     logic.on_start_share(move |monitor_index, quality_index, everyone| {
-        with_app(&w, |app| {
+        with_current(|app| {
             let monitor_index = usize::try_from(monitor_index).unwrap_or(0);
             let quality = usize::try_from(quality_index)
                 .ok()
@@ -1641,73 +1588,57 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     });
 
     // ── Voice channels ──────────────────────────────────────────
-    let w = Rc::downgrade(state);
     logic.on_channel_clicked(move |channel_id| {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Ok(id) = u16::try_from(channel_id) {
                 app.channel_clicked(id);
             }
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_channel_password_ok(move || {
-        with_app(&w, AppState::channel_password_ok);
+        with_current(AppState::channel_password_ok);
     });
-    let w = Rc::downgrade(state);
     logic.on_channel_password_cancel(move || {
-        with_app(&w, AppState::channel_password_cancel);
+        with_current(AppState::channel_password_cancel);
     });
-    let w = Rc::downgrade(state);
-    logic.on_invite_create(move || with_app(&w, AppState::open_invite_dialog));
-    let w = Rc::downgrade(state);
+    logic.on_invite_create(move || with_current(AppState::open_invite_dialog));
     logic.on_main_screen_shown(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             app.flush_roster();
             app.resume_gifs();
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_admin_open(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             crate::adminui::open(app, crate::adminui::TAB_USERS);
         });
     });
-    let w = Rc::downgrade(state);
-    logic.on_invite_dialog_create(move || with_app(&w, AppState::invite_dialog_create));
-    let w = Rc::downgrade(state);
-    logic.on_invite_dialog_copy(move || with_app(&w, AppState::invite_dialog_copy));
-    let w = Rc::downgrade(state);
+    logic.on_invite_dialog_create(move || with_current(AppState::invite_dialog_create));
+    logic.on_invite_dialog_copy(move || with_current(AppState::invite_dialog_copy));
     logic.on_invite_dialog_cancel(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             app.main.global::<State>().set_invite_dialog_open(false);
         });
     });
-    let w = Rc::downgrade(state);
-    logic.on_channel_create(move || with_app(&w, AppState::channel_create));
-    let w = Rc::downgrade(state);
-    logic.on_channel_dialog_save(move || with_app(&w, AppState::channel_dialog_save));
-    let w = Rc::downgrade(state);
-    logic.on_channel_dialog_cancel(move || with_app(&w, AppState::channel_dialog_cancel));
+    logic.on_channel_create(move || with_current(AppState::channel_create));
+    logic.on_channel_dialog_save(move || with_current(AppState::channel_dialog_save));
+    logic.on_channel_dialog_cancel(move || with_current(AppState::channel_dialog_cancel));
 
     // ── Update flow ─────────────────────────────────────────────
-    let w = Rc::downgrade(state);
     logic.on_update_now(move || {
-        with_app(&w, crate::updater::start_download);
+        with_current(crate::updater::start_download);
     });
-    let w = Rc::downgrade(state);
     logic.on_update_skip(move || {
-        with_app(&w, AppState::show_connect_phase);
+        with_current(AppState::show_connect_phase);
     });
-    let w = Rc::downgrade(state);
     logic.on_update_cancel(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             app.download_cancelled.store(true, Ordering::Relaxed);
             app.show_connect_phase();
         });
     });
-    let w = Rc::downgrade(state);
     logic.on_update_install(move || {
-        with_app(&w, |app| {
+        with_current(|app| {
             if let Some(path) = app.update_zip_path.clone() {
                 app.leave_app(Leaving::InstallUpdate(path));
             }
@@ -1719,11 +1650,10 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     // OS close button on the main window. App decides what it means:
     // hide when connected (tray keeps the process reachable), quit from
     // the connect view.
-    let w = Rc::downgrade(state);
     let main = state.borrow().main.clone_strong();
     main.window().on_close_requested(move || {
         let mut response = slint::CloseRequestResponse::HideWindow;
-        with_app(&w, |app| {
+        with_current(|app| {
             if cfg!(feature = "tray") {
                 // Going to the tray: stop all GIF work right now rather
                 // than on the next tick — nothing is visible anymore.
@@ -1781,6 +1711,7 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
 #[cfg(not(feature = "desktop"))]
 pub fn repaint_on_reveal(
     _win: &slint::Window,
+    _main: bool,
     _armed: Rc<Cell<bool>>,
     _flip: impl Fn() + 'static,
     _occluded: impl Fn(bool) + 'static,
@@ -1790,19 +1721,42 @@ pub fn repaint_on_reveal(
 #[cfg(feature = "desktop")]
 pub fn repaint_on_reveal(
     win: &slint::Window,
+    main: bool,
     armed: Rc<Cell<bool>>,
     flip: impl Fn() + 'static,
     occluded: impl Fn(bool) + 'static,
 ) {
     use slint::winit_030::WinitWindowAccessor;
+    // Windows never sends `Occluded` (winit 0.30.13, `event.rs:421`):
+    // a minimize there is a resize to 0×0, and a restore a resize back.
+    // Slint keys its own painting on the same. Wayland reports neither.
+    let sized_away = Cell::new(false);
     win.on_winit_window_event(move |_w, ev| {
         use slint::winit_030::winit::event::WindowEvent;
+        if let WindowEvent::Resized(size) = ev {
+            let away = size.width == 0 || size.height == 0;
+            if away != sized_away.replace(away) {
+                occluded(away);
+            }
+            if away {
+                return slint::winit_030::EventResult::Propagate;
+            }
+        }
         // OS drag-and-drop of files onto the window (Slint's DropArea
         // does not see external drops in 1.17; winit does). The hook
         // runs inside winit's dispatch, so everything is deferred to
         // the event loop: a hover shows the overlay, a drop feeds the
         // path down the paste chain's road.
         match ev {
+            // A file over or onto a stream's window, and that window's
+            // focus, are not the main window's: a file dropped on a
+            // viewer was posted to the open conversation, and its focus
+            // silenced the chime for a DM nobody was looking at (P2-24).
+            WindowEvent::HoveredFile(_)
+            | WindowEvent::HoveredFileCancelled
+            | WindowEvent::Focused(_)
+            | WindowEvent::DroppedFile(_)
+                if !main => {}
             WindowEvent::HoveredFile(_) => set_drop_hover(true),
             WindowEvent::HoveredFileCancelled => set_drop_hover(false),
             WindowEvent::Occluded(hidden) => occluded(*hidden),
@@ -1858,12 +1812,12 @@ fn set_drop_hover(on: bool) {
 fn start_timers(state: &Rc<RefCell<AppState>>) {
     let app = state.borrow();
 
-    // Device poll — 2.5 s. Enumeration is cheap; all diffing logic
-    // lives in app-core's reducer.
-    let w = Rc::downgrade(state);
+    // Device poll — 10 s, the pace of the engine's device-list cache:
+    // a 2.5 s tick read the same cached list three times in four
+    // (P3-24). All diffing logic lives in app-core's reducer.
     app.device_timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(2500),
+        Duration::from_secs(10),
         move || {
             // In the background (a phone) nobody reads the notices; the
             // first poll back on screen reports whatever changed. The
@@ -1873,23 +1827,10 @@ fn start_timers(state: &Rc<RefCell<AppState>>) {
             }
             let input = audio::VoiceChat::list_input_devices().unwrap_or_default();
             let output = audio::VoiceChat::list_output_devices().unwrap_or_default();
-            with_app(&w, |app| {
+            with_current(|app| {
                 app.handle_devices_changed(input, output);
                 app.tell_lowering_once();
             });
-        },
-    );
-
-    // Resource sampler — 2 s cadence, matching NetworkStats. The
-    // handler skips the sampling entirely while the main screen isn't
-    // on screen (tray/minimized/connect view) so the idle cost is one
-    // no-op closure per tick.
-    let w = Rc::downgrade(state);
-    app.resource_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(2),
-        move || {
-            with_app(&w, AppState::sample_resources);
         },
     );
 }
@@ -1948,6 +1889,10 @@ enum Confirm {
 struct ChannelDialog {
     /// The wire id being edited; `None` = creating.
     editing: Option<u16>,
+    /// The name the channel had when the dialog opened (empty when
+    /// creating). Ids are places in the server's list, so a list
+    /// update finds the channel again by this.
+    name: String,
     /// The gate the channel had, kept as is while "members only"
     /// stays ticked (it may be a rank above member).
     min_role: Option<client::RoleId>,
@@ -2286,11 +2231,16 @@ pub(crate) fn describe_admin_error(error: &client::AdminError) -> String {
     })
 }
 
-/// Why the server refused an upload, in the user's language.
-pub(crate) fn describe_upload_deny(reason: client::protocol::UploadRejectReason) -> String {
+/// Why the server refused an upload, in the user's language. `avatar`:
+/// it was a profile picture, which takes no GIF; a chat picture does.
+pub(crate) fn describe_upload_deny(
+    reason: client::protocol::UploadRejectReason,
+    avatar: bool,
+) -> String {
     use client::protocol::UploadRejectReason as R;
     t!(match reason {
         R::TooLarge => "upload-deny-too-large",
+        R::BadType if avatar => "upload-deny-bad-type-avatar",
         R::BadType => "upload-deny-bad-type",
         // Both are the transfer going wrong, not something to act on.
         R::HashMismatch | R::NotAnnounced => "upload-deny-damaged",

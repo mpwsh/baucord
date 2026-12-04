@@ -1086,13 +1086,15 @@ mod internal {
         }
 
         fn open_stream(&mut self) -> Result<(), NokhwaError> {
-            // Disable mut warning, since mut is only required when not using arena buffers
-            #[allow(unused_mut)]
             let mut stream =
                 match MmapStream::new(&*self.lock_device()?, v4l::buffer::Type::VideoCapture) {
                     Ok(s) => s,
                     Err(why) => return Err(NokhwaError::OpenStreamError(why.to_string())),
                 };
+            // BAUCORD-PATCH (9): a camera that stops delivering (a
+            // v4l2loopback whose source closed) is an error after 5 s,
+            // not a `frame` that waits for ever and hangs its caller.
+            stream.set_timeout(std::time::Duration::from_secs(5));
 
             // Explicitly start now, or won't work with the RPi. As a consequence, buffers will only be used as required.
             // WARNING: This will cause drop of half of the frames

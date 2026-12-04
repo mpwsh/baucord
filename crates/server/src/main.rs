@@ -17,9 +17,8 @@ use transport::{DriverHost, ServerIdentity, UdpIo};
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_ROTATE_CHECK_INTERVAL: Duration = Duration::from_mins(1);
-/// The close reason clients key their automatic reconnect on. Wire
-/// contract with `client::network`; do not reword.
-const SHUTDOWN_REASON: &str = "server restarting";
+/// The close reason clients key their automatic reconnect on.
+const SHUTDOWN_REASON: &str = protocol::SERVER_RESTART_REASON;
 /// How long to keep pumping after closing everything, so the close
 /// frames actually leave.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -254,7 +253,6 @@ enum DbCommand {
     Prune,
 }
 
-#[allow(clippy::too_many_lines)]
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
@@ -262,6 +260,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines)] // the server's start, read top to bottom
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
@@ -314,6 +313,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => {}
     }
 
+    // The speech models live with the server's data, as the image puts
+    // them (`RAMBLE_MODELS_DIR`): a server built and run by hand put
+    // 670 MB in the user's local data folder instead (P3-52). Set while
+    // this is the only thread: nothing else reads the environment yet.
+    if config.recording.transcribe && std::env::var_os("RAMBLE_MODELS_DIR").is_none() {
+        let models = Path::new(&config.identity.dir).join("models");
+        // SAFETY: before the logger, the server and every other thread
+        // start; no other thread can read the environment concurrently.
+        unsafe { std::env::set_var("RAMBLE_MODELS_DIR", &models) };
+    }
+
     // The file is optional: a container captures stderr and may run
     // from a read-only directory. Failing to open it is a warning.
     let log_path = config.logging.file.trim().to_string();
@@ -329,14 +339,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // `info` unless the config says otherwise; `logging.level` takes
+    // env_logger's directives too, so one module can say more than the
+    // rest: `info,server::recorder::transcribe=debug`.
     Builder::new()
-        .filter_level(
-            config
-                .logging
-                .level
-                .parse()
-                .unwrap_or(log::LevelFilter::Info),
-        )
+        .filter_level(log::LevelFilter::Info)
+        .parse_filters(config.logging.level.trim())
         .format({
             let log_file = log_file.clone();
             move |_, record| {
@@ -645,6 +653,15 @@ fn db_check(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     for (table, count) in &report.counts {
         if *count >= 0 {
             println!("  {table:<18} {count}");
+        }
+    }
+    if !report.unlisted.is_empty() {
+        println!(
+            "{} files in blobs/ that no row names (left from a crash; safe to remove with the server stopped):",
+            report.unlisted.len()
+        );
+        for name in &report.unlisted {
+            println!("  {name}");
         }
     }
     if report.is_ok() {
@@ -1236,7 +1253,6 @@ fn persistence_wall_now() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-#[allow(clippy::cast_precision_loss)] // display only
 fn megabytes(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }

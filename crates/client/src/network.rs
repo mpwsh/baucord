@@ -125,6 +125,8 @@ const UPLINK_LOSS_CLAMP_PCT: f64 = 50.0;
 /// "all clear" (the 2026-09-03 05:07 log: ladder stepped *up* to 24 kbps
 /// during a 90 % loss blackout because the reports had gone stale).
 const REPORT_STALL: Duration = Duration::from_secs(6);
+/// A streamed download with no part for this long has stalled.
+const DOWNLOAD_STALL: Duration = Duration::from_mins(1);
 /// A gap this long between voice packets ends a run of them: the
 /// server's report interval, so every interval of a run held voice.
 const VOICE_RUN_GAP: Duration = Duration::from_secs(2);
@@ -251,8 +253,8 @@ pub enum LossKind {
 }
 
 /// The close reason the server sends when it is shutting down for a
-/// restart. Wire contract with the server binary; do not reword.
-const SERVER_RESTART_REASON: &str = "server restarting";
+/// restart.
+const SERVER_RESTART_REASON: &str = protocol::SERVER_RESTART_REASON;
 
 /// The first bytes of an id, for log lines.
 fn hex_short(bytes: &[u8]) -> String {
@@ -731,6 +733,11 @@ pub enum NetworkMessage {
         items: Vec<protocol::recording::RecordingItem>,
         more: bool,
     },
+    /// A recording's transcript files (1.6.0).
+    RecordingTranscript {
+        rec_id: u64,
+        files: Vec<protocol::recording::TranscriptFile>,
+    },
     /// A streamed download moved (`DownloadBlob`), 0–100.
     DownloadProgress {
         blob_id: protocol::BlobId,
@@ -980,9 +987,7 @@ impl Reassembly {
 
     /// How far along, in percent.
     fn pct(&self) -> u8 {
-        #[allow(clippy::cast_possible_truncation)] // ≤ 100
-        let pct = (u64::from(self.next) * 100 / u64::from(self.count.max(1))) as u8;
-        pct
+        (u64::from(self.next) * 100 / u64::from(self.count.max(1))) as u8
     }
 }
 
@@ -1190,6 +1195,11 @@ pub(crate) struct NetworkClient {
     /// When voice last left, and when the run of it began: reports are
     /// only missed while we have been sending for a while.
     voice_sent: Option<Instant>,
+    /// When our share or camera last sent a frame: the 2 s sample
+    /// measures the uplink for it.
+    video_sent: Option<Instant>,
+    /// Receive errors in a row, logged once (P3-13).
+    recv_errors: u64,
     /// Where each voice packet is packed (`send_voice_frame`).
     voice_buf: Vec<u8>,
     voice_since: Option<Instant>,
@@ -1294,6 +1304,8 @@ impl NetworkClient {
             last_report: now,
             quiet_reports: false,
             voice_sent: None,
+            video_sent: None,
+            recv_errors: 0,
             voice_buf: Vec::with_capacity(protocol::VOICE_MTU_BUDGET),
             voice_since: None,
             reports_stalled: false,
@@ -1315,6 +1327,10 @@ impl NetworkClient {
         match self.udp.recv_batch(|d| self.driver.handle_datagram(now, d)) {
             Ok(outcome) => {
                 self.backlog = !outcome.drained;
+                if self.recv_errors > 1 {
+                    warn!("UDP receive works again after {} errors", self.recv_errors);
+                }
+                self.recv_errors = 0;
                 if outcome.drained
                     && let Some(w) = self.inbound.as_mut()
                 {
@@ -1322,7 +1338,13 @@ impl NetworkClient {
                 }
             }
             Err(e) => {
-                warn!("UDP receive error: {e}");
+                // The first of a run is said; the rest are counted and
+                // said when receiving works again (P3-13): a warning per
+                // loop pass filled the log.
+                if self.recv_errors == 0 {
+                    warn!("UDP receive error: {e}");
+                }
+                self.recv_errors += 1;
                 self.backlog = false;
                 if let Some(w) = self.inbound.as_mut() {
                     w.drained();
@@ -1343,6 +1365,22 @@ impl NetworkClient {
         }
 
         self.flush();
+    }
+
+    /// Whether the 2 s sample has a reader, so the thread wakes for it:
+    /// the UI on screen, our voice (a stalled report holds its ladder
+    /// down), our video (its uplink line), or a transfer to watch for a
+    /// stall. Hidden and idle, the thread woke every 2 s for a sample
+    /// nobody took (P2-50).
+    fn stats_wanted(&self, now: Instant) -> bool {
+        let recent =
+            |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < VOICE_RUN_GAP);
+        UI_VISIBLE.load(Ordering::Relaxed)
+            || recent(self.voice_sent)
+            || recent(self.video_sent)
+            || !self.incoming_blobs.is_empty()
+            || !self.incoming_images.0.is_empty()
+            || !self.downloads.running.is_empty()
     }
 
     /// Push everything the driver produced onto the wire.
@@ -1366,7 +1404,11 @@ impl NetworkClient {
     /// Without the inbound wake nothing announces a datagram, and the
     /// socket is polled every [`BUSY_TICK`].
     pub fn loop_wait(&mut self, now: Instant) -> Duration {
-        let mut due = self.last_stats_check + NETWORK_STATS_INTERVAL;
+        let mut due = if self.stats_wanted(now) {
+            self.last_stats_check + NETWORK_STATS_INTERVAL
+        } else {
+            now + Duration::from_hours(1)
+        };
         if self.telemetry_enabled && telemetry_allowed() && self.phase == Phase::Admitted {
             due = due.min(self.last_telemetry + TELEMETRY_INTERVAL);
         }
@@ -1560,9 +1602,15 @@ impl NetworkClient {
     /// Samples at or above [`LINK_LOG_LOSS_PCT`] are also written to the
     /// log. Loss here is the transport's own accounting (packets it
     /// declared lost); the media paths never act on it.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     fn sample_link_stats(&mut self, now: Instant) {
         if now.duration_since(self.last_stats_check) < NETWORK_STATS_INTERVAL {
+            return;
+        }
+        if !self.stats_wanted(now) {
+            // Nobody reads it: only the baseline moves, so the next
+            // sample that is read covers its own two seconds.
+            self.last_stats_check = now;
+            self.stats_baseline = self.driver.stats(self.server).or(self.stats_baseline);
             return;
         }
         let interval = now.duration_since(self.last_stats_check).as_secs_f64();
@@ -1629,7 +1677,6 @@ impl NetworkClient {
                 );
                 self.reports_stalled = true;
             }
-            #[allow(clippy::cast_sign_loss)] // both non-negative by construction
             self.message_queue.push(Hot::VoiceReceiverReport {
                 loss_pct: UPLINK_LOSS_CLAMP_PCT as u32,
                 rtt_ms: rtt_ms.max(0.0) as u32,
@@ -1667,7 +1714,6 @@ impl NetworkClient {
         }
     }
 
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     fn maybe_send_telemetry(&mut self, now: Instant) {
         if !self.telemetry_enabled
             || !telemetry_allowed()
@@ -2045,7 +2091,6 @@ impl NetworkClient {
                     self.reports_stalled = false;
                 }
                 let exercised = expected >= VOICE_REPORT_MIN_PACKETS;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let loss_pct = if expected == 0 {
                     0
                 } else {
@@ -2302,6 +2347,13 @@ impl NetworkClient {
             }
             ServerMessage::BlobMissing { blob_id } => {
                 self.forget_incoming_blob(&blob_id);
+                // A streamed download the server cannot (or will not)
+                // serve ends here: it waited for ever (P2-19).
+                if let Some(d) = self.downloads.running.remove(&blob_id) {
+                    d.abandon();
+                    self.message_queue
+                        .push(NetworkMessage::DownloadFailed { blob_id });
+                }
                 self.message_queue
                     .push(NetworkMessage::BlobMissing { blob_id });
             }
@@ -2425,6 +2477,10 @@ impl NetworkClient {
             ServerMessage::Recordings { items, more } => {
                 self.message_queue
                     .push(NetworkMessage::Recordings { items, more });
+            }
+            ServerMessage::RecordingTranscript { rec_id, files } => {
+                self.message_queue
+                    .push(NetworkMessage::RecordingTranscript { rec_id, files });
             }
             ServerMessage::BlobPart {
                 blob_id,
@@ -2696,7 +2752,6 @@ impl NetworkClient {
         let mut report = |upload: UploadKey, id: UploadId| {
             let progress = driver.upload_progress(*server, id);
             let pct = match progress {
-                #[allow(clippy::cast_possible_truncation)]
                 Some((written, total)) if total > 0 => (written * 100 / total) as u8,
                 // Nothing to send, or retired: fully acknowledged.
                 _ => 100,
@@ -2800,22 +2855,26 @@ impl NetworkClient {
         let Some(d) = self.downloads.running.remove(&blob_id) else {
             return;
         };
-        let path = match d.finish() {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("Download not closed: {e}");
-                self.message_queue
-                    .push(NetworkMessage::DownloadFailed { blob_id });
-                return;
-            }
-        };
         let Some(tx) = self.self_tx.clone() else {
+            d.abandon();
             return;
         };
+        // Closed, synced and checked on a worker: a sync of a third of
+        // a gigabyte can take hundreds of milliseconds on a phone, and
+        // the network thread carries voice (P2-51).
         let spawned = thread::Builder::new()
             .name("download-check".into())
             .spawn(move || {
-                let ok = crate::downloads::check(&path, &blob_id);
+                let (path, ok) = match d.finish() {
+                    Ok(path) => {
+                        let ok = crate::downloads::check(&path, &blob_id);
+                        (path, ok)
+                    }
+                    Err(e) => {
+                        warn!("Download not closed: {e}");
+                        (std::path::PathBuf::new(), false)
+                    }
+                };
                 tx.send(NetworkControl::DownloadChecked { blob_id, path, ok })
                     .ok();
             });
@@ -2892,6 +2951,23 @@ impl NetworkClient {
             warn!("Fetched file dropped: nothing more of it came");
             self.message_queue
                 .push(NetworkMessage::BlobFailed { blob_id });
+        }
+        // A streamed download with nothing for a minute has stalled:
+        // failed, so Save works again, instead of a ring for ever (P2-19).
+        let stalled: Vec<[u8; 32]> = self
+            .downloads
+            .running
+            .iter()
+            .filter(|(_, d)| now.duration_since(d.last_part) >= DOWNLOAD_STALL)
+            .map(|(id, _)| *id)
+            .collect();
+        for blob_id in stalled {
+            if let Some(d) = self.downloads.running.remove(&blob_id) {
+                warn!("A download stalled: nothing of it came for {DOWNLOAD_STALL:?}");
+                d.abandon();
+                self.message_queue
+                    .push(NetworkMessage::DownloadFailed { blob_id });
+            }
         }
     }
 
@@ -3142,6 +3218,7 @@ impl NetworkClient {
         timestamp_ms: u32,
         data: &[u8],
     ) {
+        self.video_sent = Some(now);
         if is_keyframe {
             self.driver.video_new_group(now, self.server, OWN_TRACK);
         }
@@ -3215,6 +3292,7 @@ impl NetworkClient {
         timestamp_ms: u32,
         data: &[u8],
     ) {
+        self.video_sent = Some(now);
         let track = protocol::recording::CAMERA_UPLINK_TRACK;
         if is_keyframe {
             self.driver.video_new_group(now, self.server, track);
@@ -3422,8 +3500,8 @@ pub enum NetworkControl {
         size: u64,
         path: std::path::PathBuf,
     },
-    /// Stop a streamed download; its file is left for the app to
-    /// delete.
+    /// Stop a streamed download: the server's stream ends and the
+    /// partial file is deleted.
     CancelDownload {
         blob_id: protocol::BlobId,
     },
@@ -3672,8 +3750,15 @@ fn handle_control(
             }
         }
         NetworkControl::CancelDownload { blob_id } => {
-            if let Some(c) = client {
-                c.downloads.running.remove(&blob_id);
+            if let Some(c) = client
+                && let Some(d) = c.downloads.running.remove(&blob_id)
+            {
+                // Asked again from its end, the server's download reads
+                // nothing more and ends: without this the rest of the
+                // file came down for nothing (P1-23). Every server that
+                // streams downloads answers it so.
+                let offset = d.abandon();
+                c.send_control(now, &ClientMessage::FetchBlobFrom { blob_id, offset });
             }
         }
         NetworkControl::DownloadChecked { blob_id, path, ok } => {

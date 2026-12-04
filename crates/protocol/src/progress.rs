@@ -16,9 +16,7 @@ pub const LEVEL_COST_EXPONENT: f64 = 1.5;
 pub fn cost_of_level(level: u16) -> u64 {
     let cost = LEVEL_COST_BASE * f64::from(level).powf(LEVEL_COST_EXPONENT);
     // Rounded and never below 1: the curve is monotone and finite.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cost = cost.round().max(1.0) as u64;
-    cost
+    cost.round().max(1.0) as u64
 }
 
 /// Total xp at which `level` is reached (level 1 = 0 xp).

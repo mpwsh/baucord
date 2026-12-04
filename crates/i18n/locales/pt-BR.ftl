@@ -26,7 +26,7 @@ tab-credits = Créditos
 tab-about = Sobre
 save-and-close = Salvar e fechar
 # Settings' footer: leave without keeping what was changed since it opened.
-settings-close = Fechar
+settings-close = Fechar sem salvar
 reset-defaults = Restaurar padrões
 reset-confirm-body = Todas as configurações voltam ao padrão, inclusive seus servidores salvos, apelido e foto.
 reset-confirm = Restaurar tudo
@@ -37,21 +37,20 @@ language-system = Padrão do sistema
 language-note = Aplica-se na hora. O histórico do chat mantém o idioma original.
 # ── Server config (connect + settings) ──────────────────────────────────
 invite-code = Código de convite
-invite-code-placeholder = ex. K7FQ-2MX9-ABCD — só é preciso na primeira vez
+invite-code-placeholder = ex. K7FQ-2MX9-ABCD
 server-invite-note = Enviado uma vez, na sua primeira visita; depois a chave deste dispositivo é o login.
 settings-server = Servidor
 tab-servers = Servidores
 server-name = Nome
-server-ip = IP / host
+server-ip = Endereço IP
 server-port = Porta
 server-default = Padrão
 server-add = Adicionar servidor
 server-remove = Remover
 server-manage = Gerenciar servidores
 server-new-name = Novo servidor
-server-fingerprint = Identidade do servidor (SHA256:…, do convite; aprendida na primeira conexão)
-server-config-note =
-    A identidade é aprendida na primeira conexão e fixada; cole-a do log de inicialização do servidor para verificá-lo antes. Vale na próxima conexão.
+server-fingerprint = Identidade do servidor
+server-config-note = É aprendida na primeira conexão e fixada. Para verificar o servidor antes, cole o SHA256:… ou a string de convite do log de inicialização do servidor. Vale na próxima conexão.
 
 # ── Veredictos de admissão (cartão de conexão) ──────────────────────────
 connect-need-invite = Este servidor ainda não conhece este dispositivo. Digite o código de convite que você recebeu e aperte Conectar.
@@ -59,9 +58,9 @@ connect-invite-expired = Esse código de convite expirou — peça um novo.
 connect-invite-revoked = Esse código de convite foi revogado — peça um novo.
 connect-invite-exhausted = Esse código de convite já foi usado — peça um novo.
 connect-invite-unknown = Esse não é um código de convite válido. Confira e tente de novo.
-connect-key-retired = Este dispositivo foi desvinculado do seu usuário neste servidor. Peça a um admin para vinculá-lo de novo, ou regenere sua identidade em Configurações para começar como um novo usuário.
+connect-key-retired = Este dispositivo foi desvinculado do seu usuário neste servidor. Peça a um admin para vinculá-lo de novo; regenerar sua identidade em Configurações faz de você um novo usuário em todos os servidores.
 connect-name-in-use = Esse apelido já está em uso neste servidor agora — escolha outro.
-error-invite-code-malformed = Isso não parece um código nem um link de convite.
+error-invite-code-malformed = Isso não é um código de convite. Um código é assim: K7FQ-2MX9-ABCD.
 error-no-identity = Não foi possível carregar sua chave de identidade ({ $path }). Corrija ou apague o arquivo e reinicie.
 error-banned = Você está banido deste servidor{ $until }{ $reason }
 ban-for = por { $left }
@@ -69,7 +68,7 @@ ban-indefinite = indefinidamente
 removed-disconnected = Desconectado por { $by }: { $reason }
 removed-kicked = Expulso por { $by }: { $reason } — você vai precisar de um novo convite para voltar.
 removed-banned = Banido por { $by }{ $until }{ $reason }
-removed-replaced = Você entrou de outro dispositivo ou conexão; esta foi encerrada.
+removed-replaced = Você se conectou de outro lugar, então esta sessão foi encerrada.
 banner-not-persistent = Este servidor não guarda nada entre reinícios: cargos, convites e banimentos duram até ele parar.
 
 # ── Convites (/invite no compositor) ────────────────────────────────────
@@ -77,7 +76,10 @@ chat-invite-created = Código de convite { $code } (copiado) — { $role }, { $e
 chat-invite-usage = Uso: /invite [guest|member|organizer] [24h|7d] [usos]
 chat-invite-no-permission = Você não pode criar esse convite aqui.
 chat-invite-role-not-allowed = Códigos de convite não podem dar esse cargo.
-invite-uses = { $count } uso(s)
+invite-uses = { $count ->
+    [one] { $count } uso
+   *[other] { $count } usos
+}
 invite-uses-unlimited = usos ilimitados
 invite-expires-in = expira em { $left }
 invite-never-expires = nunca expira
@@ -96,10 +98,19 @@ chat-server-muted-locked = O servidor silenciou você; poderá reativar o microf
 chat-your-roles-changed = Seus cargos agora são: { $roles }
 roles-none = nenhum
 reason-none = (sem motivo)
-chat-admin-users-header = { $count } usuário(s) registrados:
+chat-admin-users-header = { $count ->
+    [one] { $count } usuário registrado:
+   *[other] { $count } usuários registrados:
+}
 chat-admin-list-more = … e mais { $count }. O painel de administração mostra todos.
-chat-admin-restrictions-header = { $count } restrição(ões):
-chat-admin-invites-header = { $count } convite(s):
+chat-admin-restrictions-header = { $count ->
+    [one] { $count } restrição:
+   *[other] { $count } restrições:
+}
+chat-admin-invites-header = { $count ->
+    [one] { $count } convite:
+   *[other] { $count } convites:
+}
 restricted-voice = O servidor silenciou você{ $until }{ $reason }
 restricted-text = Você não pode escrever no chat{ $until }{ $reason }
 restricted-dm = Você não pode enviar mensagens diretas{ $until }{ $reason }
@@ -121,18 +132,20 @@ identity-header = Identidade
 identity-export = Exportar
 identity-import = Importar
 identity-regenerate = Regenerar
-identity-note = A chave deste dispositivo é quem você é em todos os servidores. Exporte-a para ser o mesmo usuário em outra máquina; Importar substitui a chave deste dispositivo; Regenerar cria uma nova (novo usuário — você vai precisar de um convite).
+identity-note = A chave deste dispositivo é quem você é em todos os servidores. Exporte-a para ser o mesmo usuário em outra máquina. Importar substitui a chave deste dispositivo; Regenerar cria uma nova, um usuário novo que precisa de um convite. Desfazer traz a chave anterior de volta.
 identity-missing = sem chave de identidade
 identity-exported = Identidade exportada.
 identity-imported = Identidade importada. Reconecte para usá-la.
 identity-regenerated = Nova identidade criada. A próxima conexão precisa de um convite.
+identity-undo = Desfazer
+identity-restored = Identidade anterior restaurada. Reconecte para usá-la.
 
 # ── Sidebar ─────────────────────────────────────────────────────────────
 users-count = Usuários: { $count }
 status-connected = Conectado
 status-disconnected = Desconectado
 mute = Silenciar
-unmute = Ativar som
+unmute = Ativar microfone
 deafen = Ensurdecer
 undeafen = Reativar áudio
 share-screen = Compartilhar tela
@@ -147,6 +160,7 @@ tile-watch-tip = Assistir à transmissão
 tile-watching-tip = Abrir a transmissão
 stream-stats-quality = { $quality } · { $viewers } assistindo
 stream-stats-frame = { $kb }KB · { $ms }ms cod
+stream-watching = Sua transmissão · { $count } assistindo
 stream-stats-degraded = { $fps }% fps · perda { $loss }%
 latency-line = Áudio: { $audio } | Rede: { $network }
 latency-net-loss = { $rtt }ms · { $loss }% perda
@@ -155,7 +169,6 @@ latency-unit = Mb
 
 # ── Chat ────────────────────────────────────────────────────────────────
 send = Enviar
-disconnect-reason-user = Usuário desconectado
 chat-user-joined = { $name } entrou
 chat-user-joined-channel = { $name } entrou em { $channel }
 chat-user-moved = { $name } passou para { $channel }
@@ -165,7 +178,7 @@ chat-share-started = Compartilhamento de tela iniciado ({ $quality })
 chat-share-stopped = Compartilhamento de tela encerrado
 chat-peer-sharing = { $name } começou a compartilhar a tela
 chat-peer-stopped-sharing = { $name } parou de compartilhar a tela
-chat-watching = Assistindo à tela de { $name }...
+chat-watching = Assistindo à tela de { $name }…
 chat-stopped-watching = Parou de assistir a { $name }.
 chat-mic-connected = Microfone conectado: { $name }
 chat-mic-disconnected = Microfone desconectado: { $name }
@@ -178,7 +191,7 @@ chat-output-default-changed = Saída padrão alterada para: { $name }
 unknown-device = dispositivo desconhecido
 
 # ── Tray & viewer ───────────────────────────────────────────────────────
-tray-show = Mostrar
+tray-show = Mostrar o baucord
 tray-quit = Sair
 tray-tip-muted = baucord — silenciado
 tray-tip-deafened = baucord — ensurdecido
@@ -192,7 +205,7 @@ viewer-stats = { $res } { $fps }fps { $kbps }KB/s { $mb }MB | buf { $depth }/{ $
 # ── Audio panel ─────────────────────────────────────────────────────────
 audio-input-device = Microfone
 audio-output-device = Saída
-audio-input-header = ENTRADA
+audio-input-header = Entrada
 audio-capture-level = Nível
 audio-input-gain = Ganho
 audio-input-sensitivity = Sensibilidade
@@ -200,9 +213,9 @@ audio-gate-hint = Áudio abaixo da linha vermelha não será transmitido
 audio-test-mic = Testar microfone
 audio-stop-testing = Parar teste
 audio-test-hint = Ouça seu próprio microfone (outras pessoas não vão ouvir você)
-audio-testing-hint = Ouvindo seu microfone... outras pessoas não podem ouvir você
+audio-testing-hint = Ouvindo seu microfone… outras pessoas não podem ouvir você
 audio-testing-hint-delayed = Diga algo: você vai ouvir meio segundo depois. Outras pessoas não podem ouvir você
-audio-output-header = SAÍDA
+audio-output-header = Saída
 audio-master-volume = Volume
 audio-system-default = Padrão do sistema
 audio-output-device-android = Tocar o som no
@@ -225,11 +238,11 @@ action-toggle-share = Alternar compartilhamento de tela
 action-push-to-talk = Pressionar para falar
 
 # ── Keybinds panel ──────────────────────────────────────────────────────
-keybinds-hint = Clique em Gravar e pressione uma combinação de teclas. Esc cancela, Backspace limpa.
+keybinds-hint = Clique no botão de uma ação e pressione as teclas. Esc cancela, Backspace limpa.
 keybinds-access = O macOS só deixa o baucord ver seus atalhos enquanto você está em outro app com a permissão de Acessibilidade. Até lá, uma tecla atribuída continua funcionando, mas o macOS a tira do app em que você está: ela não digita nada ali.
 keybinds-access-ask = Permitir nos Ajustes do Sistema…
 keybind-not-set = Não definido
-keybind-press-combo = Pressione uma combinação de teclas...
+keybind-press-combo = Pressione uma combinação de teclas…
 
 # ── Screen share dialog ─────────────────────────────────────────────────
 monitor = Monitor
@@ -247,44 +260,51 @@ about-running-from = Executando de:
 about-config-file = Arquivo de configuração:
 about-open-config = Abrir pasta de configuração
 about-built-with = FEITO COM
-tech-rust = Rust - Linguagem de programação
-tech-quinn = quinn-proto - Transporte QUIC
-tech-ffmpeg = FFmpeg - Codificação/decodificação de vídeo
-tech-xcap = Xcap - Captura de tela
-tech-cpal = CPAL - E/S de áudio
-tech-opus = Opus - Codec de áudio
-tech-rnnoise = RNNoise - Supressão de ruído
-tech-rubato = Rubato - Reamostragem de áudio
+tech-rust = Rust — linguagem de programação
+tech-quinn = quinn-proto — transporte QUIC
+tech-ffmpeg = FFmpeg — codificação e decodificação de vídeo
+tech-xcap = Xcap — captura de tela
+tech-cpal = CPAL — E/S de áudio
+tech-opus = Opus — codec de áudio
+tech-rnnoise = RNNoise — supressão de ruído
+tech-rubato = Rubato — reamostragem de áudio
 
 # ── Update flow ─────────────────────────────────────────────────────────
-splash-checking = Verificando atualizações...
-update-available-heading = Nova versão disponível!
+splash-checking = Verificando atualizações…
+update-available-heading = Nova versão disponível
 update-version-info =
     Sua versão: { $current }
     Versão mais recente: { $latest }
-update-skip = Pular
+update-skip = Agora não
 update-now = Atualizar
-update-downloading-heading = Baixando atualização v{ $version }...
-update-progress = Baixando... { $percent }%
-update-downloaded-heading = Atualização baixada!
+update-downloading-heading = Baixando atualização v{ $version }…
+update-progress = Baixando… { $percent }%
+update-downloaded-heading = Atualização baixada
 update-ready-info = Pronto para instalar. O aplicativo será reiniciado automaticamente.
 update-not-now = Agora não
 # Rendered in an FLTK label — the code escapes '&' before display.
 update-install-restart = Instalar e reiniciar
 update-failed-heading = Falha no download
-update-continue = Continuar
+update-failed-body = Verifique sua conexão e tente de novo.
+update-continue = Continuar sem atualizar
 cancel = Cancelar
 
 # ── Errors & shared ─────────────────────────────────────────────────────
-error-invalid-address = Endereço inválido (use ip:porta)
-error-screen-share = Compartilhamento de tela: { $error }
+error-invalid-address = Informe o endereço IP e a porta do servidor em Configurações, na aba Servidores.
+voice-failed-playback = Não foi possível abrir os alto-falantes ou fones. Escolha uma saída em Configurações, na aba Áudio.
+voice-failed-microphone = Não foi possível abrir o microfone. Verifique se o baucord pode usá-lo, ou escolha outro em Configurações, na aba Áudio.
+voice-failed-input = Não foi possível mudar para esse microfone. Escolha outro em Configurações, na aba Áudio.
+voice-failed-output = Não foi possível mudar para essa saída. Escolha outra em Configurações, na aba Áudio.
+share-failed-capture = Não foi possível capturar sua tela. Verifique se o baucord pode gravá-la e compartilhe de novo.
+share-failed-encoder = Não foi possível iniciar um codificador de vídeo. Escolha outro em Configurações, na aba Stream.
+stream-failed-decoder = Esta transmissão não pode ser exibida neste dispositivo.
 fallback-username = Usuário{ $id }
 unknown = Desconhecido
 
 # ── Chat input, image attach & context menus ────────────────────────────
 chat-emoji-tooltip = Emojis — ou digite códigos :nome: como :joy:
-chat-attach-tooltip = Envie uma imagem do seu computador
-chat-clear-tooltip = Limpar o chat (só para você)
+chat-attach-tooltip = Anexar um arquivo ou uma imagem
+chat-clear-tooltip = Limpar o chat neste dispositivo
 chat-image-load-error = Não foi possível carregar a imagem: { $error }
 chat-image-undisplayable = { $name } enviou uma imagem que não pôde ser exibida
 image-preview-title = Enviar imagem
@@ -307,7 +327,7 @@ image-save-filter-gif = Imagem GIF
 image-save-filter-jpeg = Imagem JPEG
 
 # ── Adições da migração para Slint ──────────────────────────────────────
-tech-slint = Slint - Interface de usuário
+tech-slint = Slint — interface de usuário
 chat-image-too-large = A imagem é grande demais para enviar ({ $kb } KB após redimensionar)
 chat-image-save-error = Não foi possível salvar a imagem: { $error }
 chat-downloading-image = Baixando imagem…
@@ -322,20 +342,20 @@ share-everyone = Todos
 chat-channels-updated = os canais de voz foram atualizados
 
 # Fixação da identidade do servidor (1.0)
-error-identity-changed = A identidade do servidor mudou: esperado { $expected }, recebido { $observed }. Nada foi enviado. Se o administrador trocou a chave de propósito, edite a identidade do servidor nas Configurações (ou limpe-a) e conecte novamente.
+error-identity-changed = A identidade deste servidor mudou, então nada foi enviado. Esperado { $expected }, recebido { $observed }. Se o admin confirmar a chave nova, limpe a identidade em Configurações, na aba Servidores, e conecte de novo.
 chat-identity-pinned = Identidade do servidor fixada: { $fingerprint }
 
 # Resultados de conexão (1.0.1). Curtos, no idioma do usuário; o motivo
 # técnico fica no baucord.log.
 error-lost-timeout = Conexão perdida — o servidor não responde. Verifique sua internet.
 error-lost-reset = Conexão perdida — o servidor encerrou a sessão depois que sua conexão ficou muda.
-error-lost-unreachable = Não dá para alcançar o servidor agora — sua conexão está perdendo pacotes.
-error-lost-generic = Conexão perdida.
-error-lost-gave-up = A reconexão automática desistiu; clique em Conectar para tentar de novo.
+error-lost-unreachable = Não dá para alcançar o servidor. Confira o endereço e a porta dele, e a sua conexão.
+error-lost-generic = Conexão perdida. Aperte Conectar para tentar de novo.
+error-lost-gave-up = A reconexão automática desistiu; aperte Conectar para tentar de novo.
 error-reconnecting = Reconectando em { $secs } s…
 error-refused-full = O servidor está cheio no momento.
 error-refused-rate-limited = Muitas tentativas falhas — espere um minuto e tente de novo.
-error-outdated = Esta versão do baucord não combina com o servidor. Atualize o baucord e tente de novo.
+error-outdated = O baucord e este servidor usam versões diferentes. Atualize o baucord; se já estiver atualizado, é o servidor que precisa de atualização.
 error-local = Não foi possível iniciar a conexão: { $detail }
 error-lost-restart = O servidor está reiniciando.
 error-lost-full = O servidor está cheio no momento.
@@ -348,6 +368,7 @@ chat-history-loaded = { $count } mensagem(ns) anteriores{ $more ->
 chat-history-unavailable = O histórico não está disponível agora; tente de novo em { $secs } s.
 chat-edited-mark = (editado)
 chat-deleted-placeholder = Mensagem apagada
+chat-too-long = As mensagens têm até { $max } caracteres. Encurte e envie de novo.
 chat-message-edited = A mensagem #{ $id } foi editada: { $text }
 chat-rate-limited = Devagar: o chat tem limite; tente de novo em { $secs } s.
 chat-level-up = Subiu de nível! Agora você é nível { $level } ({ $xp } xp).
@@ -379,14 +400,14 @@ role-member = Membro
 role-organizer = Organizador
 role-admin = Admin
 tooltip-level = Nível { $level }
-tile-level = Lvl { $level }
+tile-level = Nv. { $level }
 card-xp-line = { $have } / { $need } xp para o nível { $next }
 tooltip-telemetry-age = Telemetria { $ago }
 tooltip-no-telemetry = Ainda não chegou telemetria dessa pessoa.
 moderation-duration = Duração
 moderation-reason = Motivo
-moderation-reason-placeholder = Opcional — é mostrado à pessoa e fica no registro
-server-not-persistent-note = Este servidor não guarda alterações. Papéis, banimentos e convites duram até ele reiniciar.
+moderation-reason-placeholder = Opcional — é mostrado à pessoa e fica na auditoria
+server-not-persistent-note = Este servidor não guarda nada entre reinícios: papéis, convites e banimentos duram até ele parar.
 mod-title-mute-voice = Silenciar a voz de { $name }?
 mod-title-mute-chat = Silenciar { $name } no chat?
 mod-title-disconnect = Desconectar { $name }?
@@ -394,8 +415,8 @@ mod-title-kick = Expulsar { $name }?
 mod-title-ban = Banir { $name }?
 mod-hint-mute-voice = Continua conectado; o servidor descarta a voz até o silenciamento acabar.
 mod-hint-mute-chat = Continua conectado; o servidor descarta mensagens e imagens até o silenciamento acabar.
-mod-hint-disconnect = A conexão é fechada. Voltar é um clique.
-mod-hint-kick = A conexão é fechada e este dispositivo é esquecido: precisa de um convite novo para voltar.
+mod-hint-disconnect = A conexão é fechada. A pessoa pode reconectar em seguida.
+mod-hint-kick = A conexão é fechada, e os dispositivos e papéis da pessoa são esquecidos: ela precisa de um convite novo para voltar.
 mod-hint-ban = A conexão é fechada, e o usuário, o dispositivo e o endereço são recusados até o banimento acabar.
 mod-confirm-mute = Silenciar { $name }
 mod-confirm-disconnect = Desconectar { $name }
@@ -414,7 +435,7 @@ menu-edit-message = Editar mensagem
 menu-delete-message = Apagar mensagem
 chat-editing = Editando sua mensagem — Enter salva, Esc cancela
 chat-new-messages = { $count ->
-    [one] 1 mensagem nova
+    [one] { $count } mensagem nova
    *[other] { $count } mensagens novas
 }
 chat-load-earlier = Carregar mensagens anteriores
@@ -425,7 +446,7 @@ chat-edit-not-applied = O servidor não aplicou a edição — a mensagem pode s
 chat-delete-not-applied = O servidor não apagou a mensagem — ela pode ser velha demais para mudar.
 confirm-delete-message-title = Apagar esta mensagem?
 confirm-delete-message-body = Ela é removida para todos.
-confirm-delete-message-body-admin = Ela é removida para todos; o registro de auditoria guarda uma linha.
+confirm-delete-message-body-admin = Ela é removida para todos; a auditoria guarda uma linha.
 confirm-delete-message = Apagar mensagem
 confirm-clear-chat-title = Limpar este chat?
 confirm-clear-chat-body = As mensagens saem só deste dispositivo; os outros continuam com as deles.
@@ -472,7 +493,6 @@ channel-join = Entrar no canal
 
 # ── Configurações: aba de perfil, adições em geral ─────────────────────
 tab-profile = Perfil
-identity-regenerate-confirm = Regenerar — usuário novo, tem certeza?
 profile-lead = Como você aparece para os outros.
 profile-no-name = Ainda sem apelido
 profile-nickname-hint = Renomeia você para todos enquanto conectado.
@@ -503,6 +523,7 @@ debug-log-header = Registro
 debug-send-log = Enviar registro ao servidor
 debug-copy-log = Copiar registro
 debug-clear-log = Limpar registro
+debug-clear-log-confirm = Limpar registro — não dá para desfazer
 debug-send-hint = Copiar coloca o final do registro na área de transferência; Enviar manda até 2 MB dele ao admin do servidor conectado, uma vez a cada 10 minutos.
 debug-tail-label = Últimas 100 linhas
 debug-tail-empty = O registro está vazio.
@@ -529,7 +550,7 @@ sounds-viewer-joined = Alguém começa a assistir sua transmissão
 sounds-viewer-joined-hint = Mais suave, e só você ouve.
 sounds-mute-toggle = Você se silencia ou ensurdece
 sounds-mute-toggle-hint = Uma nota suave: mais grave ao silenciar, mais aguda ao voltar.
-sounds-enabled = Ativar sons
+sounds-enabled = Tocar sons
 sounds-join-leave = Alguém entra ou sai do seu canal
 files-header = Arquivos
 files-note = As configurações, a chave de identidade e o avatar ficam nesta pasta.
@@ -650,7 +671,7 @@ invite-uses-label = Usos
 invite-create = Criar convite
 invite-copy = Copiar código
 invite-close = Fechar
-menu-save-file = Salvar arquivo…
+menu-save-file = Salvar arquivo
 file-save = Salvar
 file-uploading-pct = Enviando
 file-downloading-pct = Baixando
@@ -770,25 +791,23 @@ admin-standing-above-members = acima dos membros
 admin-standing-above-guests = acima dos convidados
 admin-role-badge = Distintivo
 admin-confirm-disconnect = Desconectar { $name }?
-admin-confirm-disconnect-text = A pessoa pode reconectar em seguida. O motivo é mostrado a ela e fica na auditoria.
+admin-confirm-disconnect-text = A pessoa pode reconectar em seguida.
 admin-confirm-kick = Expulsar { $name }?
-admin-confirm-kick-text = As chaves e os papéis são esquecidos: será preciso um novo convite para voltar. O motivo é mostrado à pessoa e fica na auditoria.
+admin-confirm-kick-text = As chaves e os papéis são esquecidos: será preciso um novo convite para voltar.
 admin-confirm-ban = Banir { $name }?
-admin-confirm-ban-text = A pessoa é desconectada e recusada daqui em diante, por identidade e endereço, até o banimento ser removido. O motivo é mostrado a ela e fica na auditoria.
+admin-confirm-ban-text = A pessoa é desconectada e recusada daqui em diante, por identidade e endereço, até o banimento ser removido.
 admin-confirm-purge = Purgar { $name }?
-admin-confirm-purge-text = Apaga o usuário por completo — conta, chaves, papéis e cada mensagem que escreveu — como se nunca tivesse entrado. Não dá para desfazer. É para fantasmas e spam; se a pessoa pode voltar, prefira banir.
+admin-confirm-purge-text = Exclui a conta, as chaves, os papéis e cada mensagem que a pessoa escreveu. Não dá para desfazer. Se ela pode voltar, prefira banir.
 admin-confirm-reset-profile = Redefinir o perfil de { $name }?
 admin-confirm-reset-profile-text = Limpa a cor e o estilo do nome e a foto. A pessoa pode definir de novo depois.
 admin-confirm-delete-role = Excluir o papel { $name }?
 admin-confirm-delete-role-text = Quem o tem perde agora; os outros papéis ficam.
 admin-confirm-delete-channel = Excluir o canal { $name }?
-admin-confirm-delete-channel-text = Quem está nele vai para o canal padrão.
+admin-confirm-delete-channel-text = Todos que estão nele vão para o canal principal.
 admin-confirm-delete-file = Excluir este arquivo?
 admin-confirm-delete-file-text = É removido do servidor; as mensagens que o publicaram mantêm o cartão, mas Salvar dirá que ele se foi.
 admin-confirm-revoke = Revogar o convite { $code }?
 admin-confirm-revoke-text = O código deixa de admitir alguém. Quem já entrou fica.
-admin-confirm-lift = Remover esta restrição?
-admin-confirm-lift-text = Termina agora, e a auditoria registra quem removeu.
 admin-col-when = QUANDO
 admin-col-who = QUEM
 admin-col-what = O QUÊ
@@ -818,7 +837,7 @@ admin-act-channel-delete = excluiu um canal
 admin-act-blob-delete = excluiu um arquivo
 file-download-broken = O download de { $name } falhou; tente de novo
 file-open = Abrir
-file-save-again = Baixar de novo
+file-save-again = Salvar de novo
 file-gone = Esse arquivo não está mais na sua pasta Downloads
 file-shown-in-folder = { $name } pode executar programas, então a pasta dele é aberta: inicie-o de lá se confiar nele.
 file-open-error = Não foi possível abrir o arquivo: { $error }
@@ -870,7 +889,7 @@ account-delete-header = Excluir sua conta
 account-delete-lead = Sua conta em { $server }.
 account-delete-note = Remove sua conta neste servidor e tudo o que você publicou nele: mensagens, arquivos, mensagens diretas. Não dá para desfazer. Para entrar de novo você vai precisar de um convite novo.
 account-delete = Excluir minha conta
-account-delete-confirm = Excluir tudo — tem certeza?
+account-delete-confirm = Excluir tudo — não dá para desfazer
 account-deleting = Excluindo…
 account-delete-last-admin = Você é o único admin deste servidor. Torne outra pessoa admin primeiro e depois exclua sua conta.
 account-deleted = Sua conta em { $server } foi excluída, com tudo o que você publicou nele. Para entrar de novo você vai precisar de um convite novo.
@@ -901,7 +920,7 @@ terms-link = termos e condições
 activity-show = Atividade
 activity-hide = Voltar às mensagens
 activity-empty-title = Nenhuma atividade ainda
-activity-empty = Entradas, saídas, mudanças de sala e telas compartilhadas aparecem aqui enquanto você está conectado.
+activity-empty = Entradas, saídas, mudanças de canal e telas compartilhadas aparecem aqui enquanto você está conectado.
 
 # ── Configurações → Licenças de código aberto (1.2) ────────────────────
 tab-licenses = Licenças
@@ -910,7 +929,7 @@ licenses-lead = baucord é software livre sob a Apache License 2.0, feito sobre 
 licenses-section-components = Componentes
 licenses-section-crates = Crates do Rust ({ $count })
 licenses-crates-count = { $count ->
-    [one] 1 crate
+    [one] { $count } crate
    *[other] { $count } crates
 }
 licenses-used-by = Usado por: { $crates }
@@ -934,8 +953,9 @@ deny-not-permitted = você não tem permissão
 channel-deny-missing = Esse canal não existe mais.
 channel-deny-not-permitted = Você não tem permissão para entrar nesse canal.
 upload-deny-too-large = o arquivo é maior do que este servidor aceita
-upload-deny-bad-type = só são aceitas imagens PNG, JPEG e WebP
-upload-deny-damaged = o arquivo chegou corrompido
+upload-deny-bad-type = só são aceitas imagens PNG, JPEG, WebP e GIF
+upload-deny-bad-type-avatar = a foto de perfil precisa ser PNG, JPEG ou WebP
+upload-deny-damaged = o arquivo chegou corrompido; tente de novo
 upload-deny-refused = o servidor recusou o arquivo
 upload-deny-quota = você já usou sua cota de envios de hoje
 upload-deny-full = o servidor não tem mais espaço para arquivos
@@ -956,7 +976,7 @@ admin-error-no-role = esse cargo não existe
 admin-error-no-channel = esse canal não existe
 admin-error-outranked = a pessoa tem o seu nível ou um maior
 admin-error-last-admin = o último administrador continua administrador
-admin-error-yourself = não em você mesmo
+admin-error-yourself = você não pode fazer isso consigo mesmo
 
 # ── Configurações → Stream (1.4.0): como o compartilhamento de tela começa; só desktop ─
 tab-stream = Stream
@@ -976,7 +996,7 @@ stream-sharing-header = Compartilhar
 stream-pointer = Mostrar o ponteiro
 stream-pointer-hint = Desligue se aparecer no lugar errado.
 stream-gpu-header = Prioridade de codificação da transmissão
-stream-gpu-priority = Ativada
+stream-gpu-priority = Priorizar a transmissão sobre os jogos
 stream-gpu-priority-hint = Roda a captura e a codificação da transmissão na frente dos jogos na GPU.
 
 ## 1.5: recording, the channel timer, the view bar, Channel view, cameras
@@ -988,8 +1008,10 @@ recording-stop-title = Parar de gravar { $channel }?
 recording-stop-body = O arquivo vai para todos que estiveram no canal durante a gravação.
 recording-tip = Gravando, iniciado por { $name } · { $elapsed }
 recording-joined-toast = Este canal está sendo gravado.
-recording-ready = Sua gravação de { $channel } está pronta, nas DMs de Servidor.
+recording-ready = Sua gravação de { $channel } está pronta em Mensagens, em Servidor.
 recording-card = Gravação de { $channel }, { $duration }, iniciada por { $name }
+recording-transcript-ready = A transcrição de { $channel } está pronta em Mensagens, em Servidor.
+recording-transcript-card = Transcrição de { $channel }: quem disse o quê e quando. Texto, JSON e legendas.
 recording-not-in-channel = Entre em um canal de voz para gravá-lo.
 activity-recording-started = { $name } começou a gravar { $channel }
 activity-recording-stopped-by = { $name } parou de gravar { $channel } depois de { $duration }
@@ -1008,11 +1030,11 @@ recording-denied-not-recording = Este canal não está sendo gravado.
 recording-denied-unavailable = Este servidor não grava.
 recording-denied-busy = Há gravações demais em andamento neste servidor. Tente mais tarde.
 recording-denied-storage = O servidor está sem espaço para gravações.
-recording-denied-old-clients = Alguém neste canal usa uma versão do baucord que não consegue mostrar que está sendo gravado.
+recording-denied-old-clients = Alguém neste canal usa um baucord antigo que não consegue mostrar que há gravação. Peça para atualizar e tente de novo.
 server-conv = Servidor
 server-conv-lead = As gravações em que você esteve chegam aqui. Só quem foi gravado pode baixá-las.
 server-conv-read-only = Servidor só envia; respostas aqui não chegam a ninguém.
-download-failed = Não foi possível baixar { $name }.
+download-failed = Não foi possível baixar { $name }. Tente de novo.
 admin-act-recording-start = começou a gravar
 admin-act-recording-stop = parou de gravar
 admin-act-recording-fail = uma gravação falhou
@@ -1028,20 +1050,20 @@ inbox-date = { $day } { $month }
 inbox-date-year = { $day } { $month } { $year }
 view-list = Lista de canais
 view-stage = Visão do canal
-view-stage-none = Visão do canal (entre em um canal de voz)
+view-stage-none = Visão do canal — entre em um canal de voz primeiro
 chat-hide = Ocultar o chat
 view-chat = Chat
 view-dms = Mensagens
 stage-empty = Ainda não tem mais ninguém aqui.
 camera-on = Ligar a câmera
 camera-off = Desligar a câmera
-dm-list-empty = Ainda não há mensagens diretas.
-camera-denied = Sua câmera não pode ser ligada aqui.
+dm-list-empty = Ainda não há mensagens diretas. Escolha Mensagem no menu de alguém para começar uma.
+camera-denied = Não dá para ligar a câmera neste canal. Tente outro canal ou fale com um admin.
 camera-join-first = Entre em um canal de voz para ligar a câmera.
 camera-none = Nenhuma câmera foi encontrada.
 camera-not-allowed = O baucord não tem acesso à câmera. Permita nas configurações de privacidade do sistema.
 camera-unsupported = Ainda não dá para enviar a câmera deste dispositivo.
-camera-failed = A câmera parou de funcionar.
+camera-failed = A câmera não iniciou ou parou. Feche outros apps que a usam e tente de novo.
 tab-camera = Câmera
 camera-lead = A câmera que você envia em um canal de voz pelo botão de câmera, ao lado de compartilhar tela.
 camera-device = Câmera
@@ -1054,4 +1076,4 @@ camera-mirror = Espelhar minha imagem
 camera-mirror-hint = Seu quadro mostra você como um espelho. Os outros sempre veem você do lado certo.
 camera-quality = Qualidade
 camera-quality-default = { $size } (padrão)
-camera-quality-hint = A maior imagem que você envia; ela diminui sozinha, até 480p no mínimo, quando quem assiste perde pacotes. Sua câmera envia no máximo o que ela tem.
+camera-quality-hint = A maior imagem que você envia. Ela diminui sozinha, até 480p no mínimo, quando quem assiste perde pacotes.

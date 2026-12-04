@@ -150,7 +150,11 @@ impl AudioOutput {
         let (ring_producer, ring_consumer) = RingBuffer::new(ring_size);
         // Wake latch: playback callback pings this after draining the ring;
         // the worker refills on it and on nothing else (review P1-4).
-        let (wake_tx, wake_rx) = crate::latch::latch();
+        // The callback's ring is gated: silent while the worker rests
+        // with nothing to play (P2-44). The stop's and the packets' are
+        // not.
+        let (stop_ring, wake_rx) = crate::latch::latch();
+        let wake_tx = stop_ring.gated();
 
         Ok(Self {
             cpal,
@@ -167,7 +171,7 @@ impl AudioOutput {
             ring_producer: Some(ring_producer),
             ring_consumer: Some(ring_consumer),
             ring_capacity: ring_size,
-            stop_ring: Some(wake_tx.clone()),
+            stop_ring: Some(stop_ring),
             wake_tx: Some(wake_tx),
             wake_rx: Some(wake_rx),
             callback_frames: Arc::new(AtomicUsize::new(0)),
@@ -226,6 +230,12 @@ impl AudioOutput {
         {
             false
         }
+    }
+
+    /// A ring for whoever feeds the worker (the packets, the chimes):
+    /// it wakes a worker resting with nothing to play, and nothing else.
+    pub(crate) fn doorbell(&self) -> Option<Ring> {
+        self.stop_ring.clone()
     }
 
     pub fn output_gain_handle(&self) -> Arc<AtomicU32> {
@@ -489,7 +499,6 @@ impl AudioOutput {
             move |data: &mut [T], _: &_| {
                 if !promoted {
                     promoted = true;
-                    #[allow(clippy::cast_possible_truncation)]
                     crate::platform::promote_callback_thread(HOP as u32, sample_rate);
                 }
                 // The ring into the buffer, the voice on the front pair
@@ -506,8 +515,13 @@ impl AudioOutput {
             },
             // Counted, not logged, and not as underruns (see the same
             // closure in `input.rs`; review 2026-10, P3-33).
+            // An invalidated stream is reopened as a lost device is
+            // (the same closure in `input.rs`).
             move |err| {
-                if matches!(err.kind(), cpal::ErrorKind::DeviceNotAvailable) {
+                if matches!(
+                    err.kind(),
+                    cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+                ) {
                     stats_err.flag(crate::stats::Health::OutputFailed);
                 } else {
                     stats_err.output_errors.fetch_add(1, Ordering::Relaxed);
@@ -523,6 +537,15 @@ impl AudioOutput {
         crate::platform::spawn_named("voice-output", move || worker_loop(parts))
     }
 }
+
+/// A received packet older than this when the worker drains it is
+/// dropped, not played.
+const STALE_PACKET: Duration = Duration::from_millis(500);
+
+/// The resting worker's wait: the wakes left in a silent room (two a
+/// second, from a hundred), and the latest a microphone test's first
+/// frame is picked up.
+const RESTING_WAIT: Duration = Duration::from_millis(500);
 
 /// Everything the output worker owns, bundled so `spawn_worker` stays
 /// under the argument-count lint without losing the names.
@@ -608,11 +631,12 @@ fn worker_loop(parts: WorkerParts) {
     let mut next_tick = Instant::now();
     // A microphone test's voice waits here on a phone (`loopback`).
     let mut loopback = LoopbackDelay::new(LOOPBACK_DELAY);
+    // Resting: nothing to play, the device callback's ring silent.
+    let mut resting = false;
 
     // Audio-class scheduling: MMCSS "Pro Audio" on Windows, real-time
     // policy on macOS/Linux, nice −16 on Android. This thread now
     // decodes every peer, so it needs the priority more than it used to.
-    #[allow(clippy::cast_possible_truncation)]
     let _rt = crate::platform::promote_current_thread(HOP as u32, OPUS_SAMPLE_RATE);
 
     debug!("Output worker started (device {device_sample_rate}Hz, resample={needs_resample})");
@@ -620,6 +644,12 @@ fn worker_loop(parts: WorkerParts) {
         // Drain ALL inbound packets into the jitter buffer. Arrival was
         // stamped at intake; the packet buffers sort by sequence.
         while let Ok((packet, arrival)) = packet_rx.try_recv() {
+            // Queued while no output was open (a device change, a
+            // phone's move between rooms): played now it would be old
+            // news, half a second and more late (P3-19).
+            if arrival.elapsed() > STALE_PACKET {
+                continue;
+            }
             jitter_buffer.push_packet(packet, arrival);
         }
         let now = Instant::now();
@@ -767,7 +797,6 @@ fn worker_loop(parts: WorkerParts) {
         // Wall time of one refill pass (decode + mix + limit). Replaces
         // the old per-packet decode timing; the same `last_decode_us`
         // slot is reused so the debug overlay keeps working.
-        #[allow(clippy::cast_possible_truncation)]
         stats
             .last_decode_us
             .store(t_hop.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -780,7 +809,6 @@ fn worker_loop(parts: WorkerParts) {
         // 10 ms that went by since the last.
         let now = Instant::now();
         if now >= next_tick {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {
                 stats
                     .jitter_buffer_occupancy_ms
@@ -824,9 +852,30 @@ fn worker_loop(parts: WorkerParts) {
             }
         }
 
+        // Nothing to play and nothing coming: rest. The device plays the
+        // ring out and then silence without waking us; a packet, a
+        // chime or a stop does (P2-44). What arrived as we decided is
+        // looked at once more, after the flag is up.
+        let rest =
+            !mix_streams && playing.is_none() && loopback.is_empty() && jitter_buffer.is_quiet();
+        if rest != resting {
+            wake_rx.set_resting(rest);
+            resting = rest;
+        }
+        if resting && (!packet_rx.is_empty() || !sound_rx.is_empty()) {
+            continue;
+        }
+
         // Wait for the device to consume audio: its callback rings the
-        // latch after every drain, and a stop rings it too.
-        if !wake_rx.wait(crate::platform::LATCH_SAFETY_WAIT) {
+        // latch after every drain, and a stop rings it too. Resting, a
+        // longer wait: a microphone test's first frame, which nothing
+        // rings for, is picked up by it.
+        let wait = if resting {
+            RESTING_WAIT
+        } else {
+            crate::platform::LATCH_SAFETY_WAIT
+        };
+        if !wake_rx.wait(wait) {
             break;
         }
     }

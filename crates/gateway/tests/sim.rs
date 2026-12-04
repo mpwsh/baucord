@@ -319,6 +319,47 @@ fn a_bot_is_admitted_by_invite_and_gets_the_room_as_ready() {
 }
 
 #[test]
+fn a_server_stopping_for_a_restart_leaves_the_bot_to_reconnect() {
+    let mut world = World::new();
+    let mut ana = world.person("ana");
+    let key = Arc::new(ClientKey::generate());
+    let code = world.member_code.clone();
+    let bot = world.bot("MusicBot", Some(&code), key);
+    let mut out = Vec::new();
+    world.wait_bot(bot, &mut out, &mut [&mut ana], |o| {
+        matches!(o, Outbound::Dispatch { t: "READY", .. })
+    });
+    let now = world.net.now();
+    world
+        .net
+        .host_mut::<ChatServer>(world.server)
+        .expect("server")
+        .begin_shutdown(now, protocol::SERVER_RESTART_REASON);
+    world.wait_bot(bot, &mut out, &mut [&mut ana], |o| {
+        matches!(
+            o,
+            Outbound::Status {
+                t: "DISCONNECTED",
+                ..
+            }
+        )
+    });
+    let ended = world
+        .net
+        .host_mut::<Session>(bot)
+        .expect("bot")
+        .ended()
+        .expect("the session ended");
+    assert!(
+        ended.transient,
+        "a restart is worth reconnecting to: {}",
+        ended.reason
+    );
+    let gone = status(&out, "DISCONNECTED").expect("DISCONNECTED");
+    assert_eq!(gone["reconnecting"], true);
+}
+
+#[test]
 fn chat_flows_both_ways_with_names() {
     let mut world = World::new();
     let mut ana = world.person("ana");

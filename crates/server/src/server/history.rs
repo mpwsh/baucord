@@ -56,7 +56,6 @@ impl ChatServer {
             return true;
         }
         // Milliseconds until one token is back.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let retry_ms = ((1.0 - *tokens) * per_secs as f64 / burst * 1000.0).ceil() as u32;
         info!(
             "{} ({client:#x}) chat rate limited; retry in {retry_ms} ms",
@@ -517,6 +516,16 @@ impl ChatServer {
         }
         for (blob, count) in released {
             self.blob_ref(blob, -i32::try_from(*count).unwrap_or(i32::MAX));
+            // A pruned recording's file: who may fetch it, and which
+            // recording it was, went with its row. They stayed here
+            // until a restart (P2-11).
+            if self.recording_access.remove(blob).is_some() {
+                self.recording_blob_of.retain(|_, b| b != blob);
+                self.recording_files.retain(|_, files| {
+                    files.retain(|f| f.blob_id != *blob);
+                    !files.is_empty()
+                });
+            }
         }
         self.forget_pruned_files(files);
     }
@@ -571,6 +580,19 @@ impl ChatServer {
             .restrictions
             .retain(|r| r.user_id.as_ref() != Some(user_id));
         self.policy.xp.remove(user_id);
+        // What they could fetch of recordings. The rows go with the
+        // user in the database (`recording_access` cascades); the
+        // tick's own copy kept them, so the same key back under a new
+        // account could fetch the old files until a restart.
+        for allowed in self.recording_access.values_mut() {
+            allowed.remove(user_id);
+        }
+        for recording in self.recordings.values_mut() {
+            recording.participants.remove(user_id);
+        }
+        for recording in self.finishing.values_mut() {
+            recording.participants.remove(user_id);
+        }
         // Their files (spec §8). Files are shared by content: someone
         // else's post or avatar may be the same one. What nothing points
         // at goes now; the rest stays, without an uploader, and loses

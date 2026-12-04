@@ -106,34 +106,38 @@ impl FileMeta {
         human_size(u64::from(self.size))
     }
 
-    /// A short type word for the card: the subtype in caps (`PDF`,
-    /// `ZIP`), or the name's extension when the type is generic.
+    /// A short type word for the card, at most five letters: the
+    /// name's extension in caps (`PDF`, `TXT`, `VTT`), else the type's
+    /// subtype (`PNG`), else `FILE`. The type alone read badly: a
+    /// transcript's `text/plain; charset=utf-8` came out as
+    /// `PLAIN; CHARSET=UTF-8`, too wide for the tile.
     #[must_use]
     pub fn kind_text(&self) -> String {
+        let short = |word: &str| {
+            (!word.is_empty() && word.len() <= 5 && word.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then(|| word.to_ascii_uppercase())
+        };
         let ext = std::path::Path::new(&self.name)
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty() && e.len() <= 8);
-        let generic = self.mime == "application/octet-stream" || self.mime.is_empty();
-        match (ext, generic) {
-            (Some(ext), true) => ext.to_ascii_uppercase(),
-            (_, true) => "FILE".to_string(),
-            (_, false) => self
-                .mime
-                .rsplit('/')
-                .next()
-                .unwrap_or("file")
-                .trim_start_matches("x-")
-                .trim_start_matches("vnd.")
-                .to_ascii_uppercase(),
-        }
+            .and_then(short);
+        let subtype = || {
+            let essence = self.mime.split(';').next().unwrap_or("").trim();
+            let sub = essence.rsplit('/').next().unwrap_or("");
+            let sub = sub.trim_start_matches("x-").trim_start_matches("vnd.");
+            match sub {
+                "plain" => Some("TXT".to_string()),
+                "octet-stream" => None,
+                other => short(other),
+            }
+        };
+        ext.or_else(subtype).unwrap_or_else(|| "FILE".to_string())
     }
 }
 
 /// `1.2 MB`, `640 KB`, `12 B` — the client's twin of the server's.
 #[must_use]
 pub fn human_size(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
     let b = bytes as f64;
     if bytes >= 1 << 30 {
         format!("{:.1} GB", b / f64::from(1u32 << 30))
@@ -911,6 +915,28 @@ mod tests {
             ..file
         };
         assert_eq!(raw.kind_text(), "BIN");
+        let transcript = FileMeta {
+            name: "General_2026-12-03_19-24-43Z_0h11m02s.txt".into(),
+            mime: "text/plain; charset=utf-8".into(),
+            ..raw
+        };
+        assert_eq!(
+            transcript.kind_text(),
+            "TXT",
+            "the extension, not the MIME parameters"
+        );
+        let unnamed = FileMeta {
+            name: "notes".into(),
+            mime: "text/plain; charset=utf-8".into(),
+            ..raw
+        };
+        assert_eq!(unnamed.kind_text(), "TXT");
+        let long = FileMeta {
+            name: "archive".into(),
+            mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
+            ..raw
+        };
+        assert_eq!(long.kind_text(), "FILE", "never wider than the tile");
         assert_eq!(human_size(640 * 1024), "640 KB");
         // A deleted card keeps its header.
         assert!(h.delete_message(1).is_some());

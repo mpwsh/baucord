@@ -109,8 +109,14 @@ impl ChatServer {
                 },
                 self.now + PIECE_DEADLINE,
             );
-            self.waiting
-                .insert(ask, Waiting::BlobRange { client, blob_id });
+            self.waiting.insert(
+                ask,
+                Waiting::BlobRange {
+                    client,
+                    blob_id,
+                    offset: d.next,
+                },
+            );
             if let Some(d) = self.downloads.get_mut(&key) {
                 d.reading = true;
             }
@@ -122,12 +128,20 @@ impl ChatServer {
         &mut self,
         client: ClientId,
         blob_id: BlobId,
+        read_at: u64,
         outcome: Outcome,
     ) {
         let key = (client, blob_id);
         let Some(d) = self.downloads.get(&key).copied() else {
             return;
         };
+        if d.next != read_at {
+            // The download was asked for again from elsewhere while this
+            // piece was read (`handle_fetch_blob_from` started its own
+            // read at once): these bytes went out under the new offset,
+            // at the wrong place in the file.
+            return;
+        }
         match outcome {
             Outcome::Answered(Answer::BlobRange(Some((bytes, total)))) => {
                 let offset = d.next;

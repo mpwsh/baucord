@@ -99,8 +99,8 @@ review P1-22). With the server's socket wait capped at 1 s (review
 P1-2), a change reaches live sessions within about 3 s.
 Migrations are forward-only, recorded in `schema_version`; a downgrade
 refuses to start rather than guess. Since migration 7 (columns dropped,
-§2) — and migration 8, recordings, 1.5 — going back to an older server means restoring a backup taken before
-the upgrade.
+§2) — and migration 8, recordings, 1.5, and 9, transcripts, 1.6.0 — going back to an older server means
+restoring a backup taken before the upgrade.
 
 ### 1.1 Persistence on and off
 
@@ -156,9 +156,18 @@ user_channels:                        # `channels:` stays the hot-reloaded base 
   temporary_after_min: 30             # empty user channels are deleted after this
   afk_channel: AFK                    # where idle people are moved (a config channel)
   afk_after_min: 30                   # default idle timeout; a channel may set its own
+recording:                            # voice recording (1.5; §12), needs persistence on
+  enabled: true
+  sample_rate_hz: 48000
+  max_minutes: 240
+  max_concurrent: 2
+  total_cap_gb: 10                    # recordings only; files.total_cap_gb leaves them out
+  retain_days: 30
+  transcribe: false                   # 1.6.0
 limits:
   max_sharers: 8                      # relay egress guards (§13), not user policy
   max_viewers_per_stream: 16
+  max_cameras_per_channel: 12         # cameras on at once in one channel (1.5)
   chat: { burst: 5, per_secs: 5 }     # per-user chat rate limit
 ```
 
@@ -215,9 +224,15 @@ channel's name, start, duration, who started and stopped it, why it
 ended, its size and blob) and `recording_access (rec_id, user_id,
 seen)` — one row per person recorded, written as they are placed in
 the channel, so a crash loses no participant — and seeds the
-`recorder` role (`record`, rank 5, icon `mic`). The schema is at
-version 8; a server older than that refuses the database; going back
-means restoring a backup.
+`recorder` role (`record`, rank 5, icon `mic`). Migration 9
+(`0009_transcripts`, 1.6.0) adds `recording_files (rec_id, blob_id,
+name, mime, size)`: a transcribed recording's transcript, three blobs
+(text, JSON, captions), each holding one reference through its row,
+fetchable by the recording's `recording_access`, and deleted with the
+recording (`ON DELETE CASCADE`; the retention pass gives their
+references up as it does the WAV's). The schema is at version 9; a
+server older than that refuses the database; going back means
+restoring a backup.
 
 ### 2.1 Ids and keys
 

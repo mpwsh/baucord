@@ -11,11 +11,13 @@
 //! bytes are served to its participants alone
 //! ([`ChatServer::may_fetch`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
-use protocol::recording::{RecordingDenyReason, RecordingItem, RecordingStopReason};
+use protocol::recording::{
+    RecordingDenyReason, RecordingItem, RecordingStopReason, TranscriptFile,
+};
 use protocol::{features, permissions, BlobId, ClientId, ServerMessage, UserId};
 
 use super::{ChatServer, Waiting};
@@ -39,6 +41,10 @@ pub(super) struct ActiveRecording {
     pub by: UserId,
     pub by_name: String,
     pub participants: HashSet<UserId>,
+    /// Every session placed in it, by name, for its transcript.
+    pub voices: HashMap<ClientId, (String, UserId)>,
+    /// It is being transcribed (`recording.transcribe`).
+    pub transcribed: bool,
 }
 
 /// A recording that ended and waits for its file.
@@ -62,10 +68,12 @@ impl ChatServer {
             .and_then(|i| u16::try_from(i).ok())
     }
 
-    fn channel_name_of(&self, channel_id: u16) -> Option<String> {
+    /// Borrowed: `recording_in` runs per recorded voice packet, and
+    /// made a `String` each time (P3-6).
+    fn channel_name_of(&self, channel_id: u16) -> Option<&str> {
         self.channel_list
             .get(usize::from(channel_id))
-            .map(|c| c.name.trim().to_string())
+            .map(|c| c.name.trim())
     }
 
     /// The recording running in `channel_id`, if any.
@@ -152,7 +160,7 @@ impl ChatServer {
             .get(&channel_id)
             .cloned()
             .unwrap_or_default();
-        let Some(channel) = self.channel_name_of(channel_id) else {
+        let Some(channel) = self.channel_name_of(channel_id).map(str::to_string) else {
             return;
         };
         let Some(spool) = self.spool_dir.clone() else {
@@ -166,6 +174,11 @@ impl ChatServer {
             .iter()
             .filter_map(|m| self.user_of.get(m).copied())
             .collect();
+        let voices: HashMap<ClientId, (String, UserId)> = members
+            .iter()
+            .filter_map(|m| Some((*m, (self.username_of(*m), *self.user_of.get(m)?))))
+            .collect();
+        let transcribed = cfg.transcribe;
         self.persist.begin_group();
         self.persist.send(Command::InsertRecording(RecordingRow {
             rec_id,
@@ -185,11 +198,13 @@ impl ChatServer {
             crate::recorder::spool_path(&spool, rec_id),
             cfg.sample_rate_hz,
             self.now,
+            transcribed,
         );
         info!(
-            "{by_name} ({client:#x}) started recording '{channel}' (#{rec_id}, {} Hz, {} people)",
+            "{by_name} ({client:#x}) started recording '{channel}' (#{rec_id}, {} Hz, {} people{})",
             cfg.sample_rate_hz,
-            participants.len()
+            participants.len(),
+            if transcribed { ", transcribed" } else { "" }
         );
         self.recordings.insert(
             rec_id,
@@ -201,6 +216,8 @@ impl ChatServer {
                 by,
                 by_name: by_name.clone(),
                 participants,
+                voices,
+                transcribed,
             },
         );
         self.refresh_recording_tap();
@@ -253,6 +270,9 @@ impl ChatServer {
         let duration_ms =
             u64::try_from(self.now.duration_since(rec.started).as_millis()).unwrap_or(u64::MAX);
         let parking = reason == RecordingStopReason::ServerRestart;
+        let transcript = (rec.transcribed && !parking)
+            .then(|| self.transcript_order(&rec, duration_ms))
+            .flatten();
         self.recorder.close(
             rec_id,
             self.now,
@@ -261,6 +281,7 @@ impl ChatServer {
             } else {
                 self.blobs_dir.clone()
             },
+            transcript,
         );
         info!(
             "recording #{rec_id} of '{}' ended after {} ({}{})",
@@ -323,12 +344,14 @@ impl ChatServer {
         let Some(user) = self.user_of.get(&client).copied() else {
             return;
         };
-        let Some(name) = self.channel_name_of(channel_id) else {
+        let Some(name) = self.channel_name_of(channel_id).map(str::to_string) else {
             return;
         };
+        let speaker = self.username_of(client);
         let Some(rec) = self.recordings.values_mut().find(|r| r.channel == name) else {
             return;
         };
+        rec.voices.entry(client).or_insert((speaker, user));
         if rec.participants.insert(user) {
             let rec_id = rec.rec_id;
             self.persist.send(Command::GrantRecording {
@@ -336,6 +359,45 @@ impl ChatServer {
                 users: vec![user],
             });
         }
+    }
+
+    /// What the transcriber needs to write `rec`'s transcript: its
+    /// speakers by name, the blob store, and the files' name (the
+    /// recording's). `None` without a blob store.
+    fn transcript_order(
+        &self,
+        rec: &ActiveRecording,
+        duration_ms: u64,
+    ) -> Option<crate::recorder::TranscriptOrder> {
+        use crate::recorder::transcript::{About, Speaker};
+        let spool = self.spool_dir.clone()?;
+        let blobs = self.blobs_dir.clone()?;
+        let file = protocol::recording::file_name(&rec.channel, rec.started_wall, duration_ms);
+        let stem = file.strip_suffix(".wav").unwrap_or(&file).to_string();
+        let mut speakers: Vec<Speaker> = rec
+            .voices
+            .iter()
+            .map(|(client, (name, user_id))| Speaker {
+                client: *client,
+                name: name.clone(),
+                user_id: *user_id,
+            })
+            .collect();
+        speakers.sort_by_key(|s| s.name.to_lowercase());
+        Some(crate::recorder::TranscriptOrder {
+            about: About {
+                rec_id: rec.rec_id,
+                server: self.config.server.name.clone(),
+                channel: rec.channel.clone(),
+                started_at: rec.started_wall,
+                duration_ms,
+                model: transcript_model().to_string(),
+            },
+            speakers,
+            blobs,
+            spool,
+            stem,
+        })
     }
 
     /// Whether a session may join a channel that is recording: only a
@@ -398,7 +460,7 @@ impl ChatServer {
         }
     }
 
-    fn recorder_event(&mut self, event: RecEvent) {
+    pub(super) fn recorder_event(&mut self, event: RecEvent) {
         match event {
             RecEvent::Finished {
                 rec_id,
@@ -433,7 +495,62 @@ impl ChatServer {
                 }
             }
             RecEvent::Parked { .. } => {}
+            RecEvent::Transcript { rec_id, files } => {
+                // After its WAV, so a card is there for it to join.
+                if self.finishing.contains_key(&rec_id) {
+                    self.early_transcripts.insert(rec_id, files);
+                } else {
+                    self.deliver_transcript(rec_id, files);
+                }
+            }
         }
+    }
+
+    /// A recording's transcript is in the blob store (1.6.0): recorded,
+    /// fetchable by the recording's people alone, and sent to those
+    /// online. A recording whose WAV never came (it failed) keeps its
+    /// transcript's rows, listed to nobody.
+    fn deliver_transcript(&mut self, rec_id: u64, files: Vec<TranscriptFile>) {
+        let people: HashSet<UserId> = self
+            .recording_blob_of
+            .get(&rec_id)
+            .and_then(|b| self.recording_access.get(b))
+            .cloned()
+            .unwrap_or_default();
+        let created_at = self.wall_now();
+        self.persist.send(Command::AddRecordingFiles {
+            rec_id,
+            files: files.clone(),
+            created_at,
+        });
+        for file in &files {
+            let meta = self
+                .policy
+                .blobs
+                .entry(file.blob_id)
+                .or_insert_with(|| BlobMeta {
+                    mime: file.mime.clone(),
+                    size: u32::try_from(file.size).unwrap_or(u32::MAX),
+                    name: file.file_name.clone(),
+                    created_by: None,
+                    created_at,
+                    refs: 0,
+                });
+            meta.refs = meta.refs.saturating_add(1);
+            self.recording_access
+                .entry(file.blob_id)
+                .or_default()
+                .extend(people.iter().copied());
+        }
+        info!(
+            "recording #{rec_id}: transcript ready ({} files); sent to {} people",
+            files.len(),
+            people.len()
+        );
+        self.recording_files.insert(rec_id, files.clone());
+        let msg = ServerMessage::RecordingTranscript { rec_id, files };
+        let sessions: Vec<ClientId> = people.iter().flat_map(|u| self.sessions_of(u)).collect();
+        self.send_to(&sessions, &msg);
     }
 
     /// The file is in the blob store: its row closes, its people may
@@ -500,6 +617,9 @@ impl ChatServer {
             .flat_map(|u| self.sessions_of(u))
             .collect();
         self.send_to(&sessions, &msg);
+        if let Some(files) = self.early_transcripts.remove(&rec_id) {
+            self.deliver_transcript(rec_id, files);
+        }
     }
 
     /// Whether `client` may have `blob_id`'s bytes: anything but a
@@ -545,6 +665,23 @@ impl ChatServer {
         let kept = items.len();
         protocol::keep_prefix_that_fits(&mut items, protocol::LIST_ITEMS_BUDGET);
         let more = more || items.len() < kept;
+        let transcripts: Vec<ServerMessage> = items
+            .iter()
+            .filter_map(|i| {
+                self.recording_files.get(&i.rec_id).map(|files| {
+                    ServerMessage::RecordingTranscript {
+                        rec_id: i.rec_id,
+                        files: files.clone(),
+                    }
+                })
+            })
+            .collect();
+        // Each listed recording's transcript first (1.6.0): the app
+        // keeps it until the recording's card comes, and shows it right
+        // under it.
+        for msg in &transcripts {
+            self.send_msg(client, msg);
+        }
         self.send_msg(client, &ServerMessage::Recordings { items, more });
     }
 
@@ -553,13 +690,48 @@ impl ChatServer {
         let Some(user) = self.user_of.get(&client).copied() else {
             return;
         };
-        if let Some(blob) = self.recording_blob_of.get(&rec_id)
-            && let Some(set) = self.recording_access.get_mut(blob)
-        {
-            set.remove(&user);
+        let blobs = self
+            .recording_blob_of
+            .get(&rec_id)
+            .into_iter()
+            .copied()
+            .chain(
+                self.recording_files
+                    .get(&rec_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|f| f.blob_id),
+            )
+            .collect::<Vec<_>>();
+        for blob in &blobs {
+            if let Some(set) = self.recording_access.get_mut(blob) {
+                set.remove(&user);
+            }
         }
         self.persist
             .send(Command::RemoveRecordingAccess { rec_id, user });
+        // Nobody left who may fetch it: the store deletes it and its
+        // files (P2-12), and it is forgotten here on the same rule.
+        let unreachable = !blobs.is_empty()
+            && blobs
+                .iter()
+                .all(|b| self.recording_access.get(b).is_none_or(HashSet::is_empty));
+        if unreachable {
+            for blob in &blobs {
+                self.recording_access.remove(blob);
+                // The store took the recording's reference off; the
+                // count here follows without writing it back.
+                match self.policy.blobs.get_mut(blob) {
+                    Some(meta) if meta.refs > 1 => meta.refs -= 1,
+                    Some(_) => {
+                        self.forget_blob(blob);
+                    }
+                    None => {}
+                }
+            }
+            self.recording_blob_of.remove(&rec_id);
+            self.recording_files.remove(&rec_id);
+        }
     }
 
     /// `MarkRecordingsSeen`.
@@ -598,5 +770,17 @@ impl ChatServer {
         for rec_id in ids {
             self.end_recording(rec_id, RecordingStopReason::ServerRestart, None);
         }
+    }
+}
+
+/// What made a transcript, for its JSON.
+fn transcript_model() -> &'static str {
+    #[cfg(feature = "transcribe")]
+    {
+        crate::recorder::transcribe::MODEL
+    }
+    #[cfg(not(feature = "transcribe"))]
+    {
+        "none"
     }
 }

@@ -36,10 +36,6 @@ impl<'a> SettingsSurface<'a> {
         self.0.global::<SettingsLogic>()
     }
 
-    fn tr(self) -> ui::Tr<'a> {
-        self.0.global::<ui::Tr>()
-    }
-
     /// Select a nav tab (`TAB_*`).
     pub(crate) fn set_tab(self, tab: i32) {
         let s = self.0.global::<State>();
@@ -609,6 +605,11 @@ pub fn open_on(app: &mut AppState, tab: Option<i32>) {
     if let Some(tab) = tab {
         sf.set_tab(tab);
     }
+    // Reopened on the Camera tab: its lists, as a tab change gets them
+    // (P3-16).
+    if surface(app).tab() == TAB_CAMERA {
+        refresh_cameras(app);
+    }
     // Opened on the Audio tab: its microphone now, not a tick later —
     // and only once the tab asked for is the one selected, or a look
     // at the servers would open the microphone the Audio tab was left
@@ -664,8 +665,8 @@ macro_rules! switches {
 
 /// Fill every `SettingsState` property from current settings + devices.
 pub fn populate(app: &mut AppState) {
+    // The page's Tr is the main window's, filled with it (`push_tr`).
     let sf = surface(app);
-    app::fill_tr(&sf.tr());
     let s = sf.state();
     let settings = &app.settings;
 
@@ -680,7 +681,7 @@ pub fn populate(app: &mut AppState) {
     s.set_languages(ModelRc::new(VecModel::from(langs)));
     s.set_language_index(i32::try_from(lang_index).unwrap_or(0));
     s.set_identity_status("".into());
-    s.set_identity_regenerate_armed(false);
+    s.set_identity_undo(false);
     s.set_account_delete_armed(false);
     s.set_account_status("".into());
     refresh_identity(app);
@@ -1154,6 +1155,7 @@ fn wire(sf: SettingsSurface<'_>) {
                 stop_camera_preview(app);
             } else {
                 surface(app).state().set_camera_previewing(true);
+                app.sync_self_view();
                 // A camera already on in a call shows here as it is.
                 if !app.session_camera_sending() {
                     app.start_camera_thread(false);
@@ -1277,7 +1279,7 @@ fn wire(sf: SettingsSurface<'_>) {
                 address: String::new(),
                 invite_code: None,
                 fingerprint: None,
-                channel_passwords: std::collections::HashMap::new(),
+                channel_passwords: std::collections::BTreeMap::new(),
             });
             app.save_settings();
             let sf = surface(app);
@@ -1414,6 +1416,7 @@ fn wire(sf: SettingsSurface<'_>) {
                     Ok(key) => {
                         app.client_key = Some(key);
                         set_identity_status(app, &t!("identity-imported"));
+                        surface(app).state().set_identity_undo(true);
                         refresh_identity(app);
                     }
                     Err(e) => app.show_error(&e),
@@ -1421,24 +1424,28 @@ fn wire(sf: SettingsSurface<'_>) {
             });
         });
     });
+    // At once, with Undo after: the old key is kept beside the new one
+    // (`identity.key.bak`), so there is nothing to ask first.
     logic.on_identity_regenerate(|| {
-        app::with_current(|app| {
-            let sf = surface(app);
-            let s = sf.state();
-            // First click arms, second acts: a new key is a new user.
-            if !s.get_identity_regenerate_armed() {
-                s.set_identity_regenerate_armed(true);
-                return;
+        app::with_current(|app| match client::config::regenerate_client_key() {
+            Ok(key) => {
+                app.client_key = Some(key);
+                set_identity_status(app, &t!("identity-regenerated"));
+                surface(app).state().set_identity_undo(true);
+                refresh_identity(app);
             }
-            s.set_identity_regenerate_armed(false);
-            match client::config::regenerate_client_key() {
-                Ok(key) => {
-                    app.client_key = Some(key);
-                    set_identity_status(app, &t!("identity-regenerated"));
-                    refresh_identity(app);
-                }
-                Err(e) => app.show_error(&e),
+            Err(e) => app.show_error(&e),
+        });
+    });
+    logic.on_identity_undo(|| {
+        app::with_current(|app| match client::config::restore_previous_client_key() {
+            Ok(key) => {
+                app.client_key = Some(key);
+                set_identity_status(app, &t!("identity-restored"));
+                surface(app).state().set_identity_undo(false);
+                refresh_identity(app);
             }
+            Err(e) => app.show_error(&e),
         });
     });
     // ── This server (1.2): unblock, delete the account ────────────
@@ -1467,12 +1474,6 @@ fn wire(sf: SettingsSurface<'_>) {
         app::with_current(|app| {
             let sf = surface(app);
             sf.state().set_account_delete_armed(false);
-        });
-    });
-    logic.on_identity_regenerate_disarm(|| {
-        app::with_current(|app| {
-            let sf = surface(app);
-            sf.state().set_identity_regenerate_armed(false);
         });
     });
 
@@ -1798,7 +1799,7 @@ fn start_meter_timer(app: &mut AppState) {
                     return;
                 }
                 match sf.tab() {
-                    TAB_DEBUG => refresh_log(app),
+                    TAB_DEBUG => refresh_log_if_changed(app),
                     TAB_AUDIO => {
                         let now = Instant::now();
                         let since = now.duration_since(read_at);
@@ -1862,7 +1863,13 @@ fn pace_meter_timer(app: &mut AppState) -> bool {
     let showing = app::host_visible() && sf.showing();
     let audio = showing && sf.tab() == TAB_AUDIO && sf.section_showing();
     let pace = if audio { METER_TICK } else { IDLE_TICK };
-    if !showing {
+    // Only where a tick reads something: the meters, the log, the
+    // macOS access note. The other tabs ticked every 2 s for nothing
+    // (P2-59).
+    let read = audio
+        || (sf.tab() == TAB_DEBUG && sf.section_showing())
+        || sf.state().get_keybinds_need_access();
+    if !showing || !read {
         // Out of sight there is nothing to read: no tick at all, until
         // `sync_audio_tab` finds the page back (review 2026-10, P3-7).
         app.meter_timer.stop();
@@ -1876,6 +1883,13 @@ fn pace_meter_timer(app: &mut AppState) -> bool {
     // not connected and in the lobby too (`set_audio_tab_open`).
     app.set_audio_tab_open(audio);
     note_meter_run(audio);
+    // Nor does the Camera tab's preview run out of sight: the window
+    // hidden to the tray with Settings open kept the camera on and its
+    // pictures coming for as long as it stayed there. (A camera on in a
+    // call is the call's: `stop_camera_preview` leaves it.)
+    if !showing {
+        stop_camera_preview(app);
+    }
     showing
 }
 
@@ -1921,6 +1935,30 @@ fn test_hint(testing: bool) -> String {
 
 // ── Debug ───────────────────────────────────────────────────────────────
 
+thread_local! {
+    /// The log's size and time when the Debug tab last read it.
+    static LOG_SEEN: std::cell::Cell<Option<(u64, Option<std::time::SystemTime>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The log's size and last write: what says whether it changed.
+fn log_stamp(path: &std::path::Path) -> (u64, Option<std::time::SystemTime>) {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    (logfile::total_len(path), modified)
+}
+
+/// The timer's look at the log: read only if it changed since the last
+/// read. The tab reread 128 KB every 2 s to find the same lines (P2-59).
+fn refresh_log_if_changed(app: &AppState) {
+    let Some(path) = logfile::path() else {
+        return refresh_log(app);
+    };
+    if LOG_SEEN.get() == Some(log_stamp(path)) {
+        return;
+    }
+    refresh_log(app);
+}
+
 /// The Debug tab's log view: where the file is, how big, and its last
 /// lines. A read of the file's last 128 KB; properties are set only
 /// when they changed, so an idle log redraws nothing.
@@ -1932,6 +1970,7 @@ pub fn refresh_log(app: &AppState) {
         return;
     };
     s.set_log_file_available(true);
+    LOG_SEEN.set(Some(log_stamp(path)));
     let line = t!(
         "debug-log-file",
         "path" => path.display().to_string(),
@@ -2525,11 +2564,17 @@ pub(crate) fn camera_heights(app: &AppState, heights: &[u32]) {
     CAMERA_QUALITIES.with(|q| *q.borrow_mut() = choices);
 }
 
-/// Fill the camera picker: "First camera", then what the system has.
+/// Ask the camera thread what cameras there are and what the chosen
+/// one delivers; the picker shows what was known meanwhile.
 fn refresh_cameras(app: &AppState) {
-    let names: Vec<String> = video::camera::list_cameras()
-        .map(|list| list.into_iter().map(|c| c.name).collect())
-        .unwrap_or_default();
+    let known = CAMERA_NAMES.with(|n| n.borrow().clone());
+    camera_list(app, known);
+    probe_camera(app);
+}
+
+/// Fill the camera picker: "First camera", then what the system has
+/// (`CameraEvent::Cameras`).
+pub(crate) fn camera_list(app: &AppState, names: Vec<String>) {
     let s = surface(app).state();
     let mut options: Vec<slint::SharedString> = vec![t!("camera-first").into()];
     options.extend(names.iter().map(|n| n.as_str().into()));
@@ -2544,7 +2589,6 @@ fn refresh_cameras(app: &AppState) {
     s.set_camera_index(i32::try_from(index).unwrap_or(0));
     s.set_camera_found(!names.is_empty());
     CAMERA_NAMES.with(|n| *n.borrow_mut() = names);
-    probe_camera(app);
 }
 
 /// Whether the Camera tab's preview is on.
@@ -2569,20 +2613,15 @@ pub(crate) fn camera_preview_ended(app: &AppState) {
     s.set_camera_previewing(false);
     s.set_camera_has_preview(false);
     s.set_camera_preview(slint::Image::default());
+    app.sync_self_view();
 }
 
 /// A self-view picture, for the preview while it is on.
-pub(crate) fn camera_preview(app: &AppState, pixels: &[u8], width: u32, height: u32) {
+pub(crate) fn camera_preview(app: &AppState, picture: &slint::Image) {
     let s = surface(app).state();
     if !s.get_camera_previewing() {
         return;
     }
-    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
-    let bytes = buffer.make_mut_bytes();
-    if bytes.len() != pixels.len() {
-        return;
-    }
-    bytes.copy_from_slice(pixels);
-    s.set_camera_preview(slint::Image::from_rgba8(buffer));
+    s.set_camera_preview(picture.clone());
     s.set_camera_has_preview(true);
 }

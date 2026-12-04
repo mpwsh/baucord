@@ -14,7 +14,7 @@ use std::time::Duration;
 use log::{info, warn};
 use protocol::permissions::BUILTIN_ROLES;
 use protocol::UserId;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, MAIN_DB};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::{
     AuditRow, BlobRecord, ConvKey, MessageRow, PersistError, ProgressDelta, ReportRow,
@@ -40,10 +40,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_file_references.sql"),
     include_str!("migrations/0007_drop_unused.sql"),
     include_str!("migrations/0008_recordings.sql"),
+    include_str!("migrations/0009_transcripts.sql"),
 ];
 
 /// The schema version this build produces.
-#[allow(clippy::cast_possible_truncation)] // a handful of migrations
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
 /// Tables `check` counts, in the order they are printed.
@@ -180,6 +180,10 @@ impl Drop for WalTidy {
     }
 }
 
+/// What `prune_recordings` let go of: the blobs whose last reference
+/// went (released), and those deleted with them (gone).
+pub type PrunedRecordings = (Vec<[u8; 32]>, Vec<[u8; 32]>);
+
 impl Sqlite {
     /// Open (creating if needed), apply pending migrations, re-sync the
     /// built-in roles, and return the store with the message-id
@@ -279,6 +283,16 @@ impl Sqlite {
             return Err(PersistError::Downgrade {
                 found: version,
                 supported: SCHEMA_VERSION,
+            });
+        }
+        // An older schema is the server's to migrate, not a listing's:
+        // a 1.6.0 `server user list` migrated a database a 1.5.2 server
+        // was still running on, which then refused it at its next start
+        // (P2, DB-12). An empty file is still made a database.
+        if version > 0 && version < SCHEMA_VERSION {
+            return Err(PersistError::Outdated {
+                found: version,
+                wanted: SCHEMA_VERSION,
             });
         }
         if version < SCHEMA_VERSION {
@@ -411,7 +425,9 @@ impl Sqlite {
                           + (SELECT COUNT(*) FROM users u
                              WHERE u.avatar_blob = b.blob_id)
                           + (SELECT COUNT(*) FROM recordings r
-                             WHERE r.blob_id = b.blob_id) AS live
+                             WHERE r.blob_id = b.blob_id)
+                          + (SELECT COUNT(*) FROM recording_files f
+                             WHERE f.blob_id = b.blob_id) AS live
                      FROM blobs b)
                  WHERE refs != live",
             )?;
@@ -437,7 +453,8 @@ impl Sqlite {
             "SELECT (SELECT COUNT(*) FROM messages
                      WHERE blob_id = ?1 AND deleted_at IS NULL)
                   + (SELECT COUNT(*) FROM users WHERE avatar_blob = ?1)
-                  + (SELECT COUNT(*) FROM recordings WHERE blob_id = ?1)",
+                  + (SELECT COUNT(*) FROM recordings WHERE blob_id = ?1)
+                  + (SELECT COUNT(*) FROM recording_files WHERE blob_id = ?1)",
             params![blob_id],
             |r| r.get(0),
         )
@@ -780,14 +797,21 @@ impl Sqlite {
     /// Recordings older than `recording.retain_days` (1.5): their rows,
     /// every recipient's access, and the reference each held on its
     /// file — a file nothing else points at goes now. Returns the files
-    /// deleted.
+    /// whose reference it released (one each), and those deleted.
     ///
     /// # Errors
     /// `SQLite` failure.
-    pub fn prune_recordings(&self, cutoff: WallMs) -> Result<Vec<[u8; 32]>, rusqlite::Error> {
+    pub fn prune_recordings(&self, cutoff: WallMs) -> Result<PrunedRecordings, rusqlite::Error> {
+        // The WAVs and the transcripts' files (1.6.0), which go with
+        // their rows (ON DELETE CASCADE) and give their references up.
         let blobs: Vec<[u8; 32]> = {
             let mut stmt = self.conn.prepare(
-                "SELECT blob_id FROM recordings WHERE started_at < ?1 AND blob_id IS NOT NULL",
+                "SELECT blob_id FROM recordings WHERE started_at < ?1 AND blob_id IS NOT NULL
+                   AND stop_reason IS NOT NULL
+                 UNION ALL
+                 SELECT f.blob_id FROM recording_files f
+                   JOIN recordings r ON r.rec_id = f.rec_id
+                 WHERE r.started_at < ?1 AND r.stop_reason IS NOT NULL",
             )?;
             stmt.query_map(params![ordered(cutoff)], |r| r.get(0))?
                 .collect::<Result<_, _>>()?
@@ -798,7 +822,7 @@ impl Sqlite {
             |r| r.get(0),
         )?;
         if finished == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let tx = self.scope()?;
         tx.execute(
@@ -813,7 +837,7 @@ impl Sqlite {
         }
         tx.commit()?;
         let mut gone = Vec::new();
-        for blob in blobs {
+        for blob in blobs.iter().copied() {
             let refs: Option<i64> = self
                 .conn
                 .query_row(
@@ -827,7 +851,7 @@ impl Sqlite {
                 gone.push(blob);
             }
         }
-        Ok(gone)
+        Ok((blobs, gone))
     }
 
     /// Unreferenced blobs older than the file window (spec §7): the
@@ -909,18 +933,29 @@ impl Sqlite {
             )?);
         }
         if let Some(cutoff) = cutoff(now, retention.telemetry_days) {
-            pruned.removed += count(self.conn.execute(
-                "DELETE FROM telemetry_samples WHERE ts < ?1",
-                params![ordered(cutoff)],
-            )?);
-            pruned.removed += count(self.conn.execute(
-                "DELETE FROM telemetry_events WHERE ts < ?1",
-                params![ordered(cutoff)],
-            )?);
+            // Rows go in in time order, so what is past the window is a
+            // rowid range: the only index is `(user_id, ts)`, and `ts <`
+            // read the whole table every hour on the thread every read
+            // waits for (98 ms for 600,000 rows; this is ~1 ms, P2-56).
+            for table in ["telemetry_samples", "telemetry_events"] {
+                pruned.removed += count(self.conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE rowid < COALESCE(
+                           (SELECT rowid FROM {table} WHERE ts >= ?1 ORDER BY rowid LIMIT 1),
+                           (SELECT MAX(rowid) + 1 FROM {table}))"
+                    ),
+                    params![ordered(cutoff)],
+                )?);
+            }
         }
         if let Some(cut) = cutoff(now, retention.recording_days) {
-            let gone = self.prune_recordings(cut)?;
+            // The tick takes the recordings' references off its counts
+            // too: they were left on, and every pruned WAV and
+            // transcript was a false "pruned while 1 post(s) took it up
+            // again" warning (P2-11).
+            let (released, gone) = self.prune_recordings(cut)?;
             pruned.removed += gone.len() as u64;
+            pruned.released.extend(released.into_iter().map(|b| (b, 1)));
             pruned.files.extend(gone);
         }
         if let Some(cut) = cutoff(now, retention.file_days) {
@@ -1821,7 +1856,53 @@ impl Sqlite {
             "UPDATE audit SET actor_user_id = NULL WHERE actor_user_id = ?1",
             params![user_id],
         )?;
+        // The recordings they were in (P1-14): their id and name come
+        // off the ones they started or stopped, and one nobody else may
+        // fetch any more goes now, with its files, not at retention.
+        let theirs: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT rec_id FROM recording_access WHERE user_id = ?1")?;
+            stmt.query_map(params![user_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE recordings SET started_by = NULL, starter = '' WHERE started_by = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "UPDATE recordings SET stopped_by = NULL WHERE stopped_by = ?1",
+            params![user_id],
+        )?;
         tx.execute("DELETE FROM users WHERE user_id = ?1", params![user_id])?;
+        let mut unreachable_files: Vec<[u8; 32]> = Vec::new();
+        for rec_id in theirs {
+            let orphan: bool = tx.query_row(
+                "SELECT stop_reason IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM recording_access WHERE rec_id = ?1)
+                   FROM recordings WHERE rec_id = ?1",
+                params![rec_id],
+                |r| r.get(0),
+            )?;
+            if !orphan {
+                continue;
+            }
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT blob_id FROM recordings WHERE rec_id = ?1 AND blob_id IS NOT NULL
+                     UNION ALL
+                     SELECT blob_id FROM recording_files WHERE rec_id = ?1",
+                )?;
+                for blob in stmt.query_map(params![rec_id], |r| r.get(0))? {
+                    unreachable_files.push(blob?);
+                }
+            }
+            tx.execute("DELETE FROM recordings WHERE rec_id = ?1", params![rec_id])?;
+        }
+        for blob in &unreachable_files {
+            tx.execute(
+                "UPDATE blobs SET refs = MAX(refs - 1, 0) WHERE blob_id = ?1",
+                params![blob],
+            )?;
+        }
         // Their uploads: gone when nothing points at them any more;
         // kept, without an uploader, when someone else's post or
         // avatar is the same file.
@@ -1838,6 +1919,19 @@ impl Sqlite {
         tx.commit()?;
         for blob in &gone {
             self.delete_blob(blob)?;
+        }
+        for blob in &unreachable_files {
+            let refs: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT refs FROM blobs WHERE blob_id = ?1",
+                    params![blob],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if refs == Some(0) {
+                self.delete_blob(blob)?;
+            }
         }
         Ok(released.into_iter().collect())
     }
@@ -1895,6 +1989,9 @@ fn migrate(conn: &mut Connection) -> Result<(), PersistError> {
             supported: SCHEMA_VERSION,
         });
     }
+    if current > 0 && current < SCHEMA_VERSION {
+        keep_a_copy_before_migrating(conn, current);
+    }
     let applied = usize::try_from(current).unwrap_or(usize::MAX);
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
         let version = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -1909,6 +2006,37 @@ fn migrate(conn: &mut Connection) -> Result<(), PersistError> {
         info!("Database migrated to schema version {version}");
     }
     Ok(())
+}
+
+/// A migration is one way: the build before it refuses the database
+/// after (`PersistError::Downgrade`). So a file database is copied,
+/// whole and consistent, to `<file>.schema-<version>` first: going back
+/// to the last release is then putting that file back. A desktop's
+/// Update replaces the companion server, whose next start migrates,
+/// with nobody watching (P1-21). A copy that cannot be written (a full
+/// disk) is said in the log and the start goes on: refusing to start
+/// would take the server down for a copy only a downgrade needs. An
+/// existing copy is kept, not overwritten.
+fn keep_a_copy_before_migrating(conn: &Connection, version: u32) {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let copy = format!("{path}.schema-{version}");
+    if Path::new(&copy).exists() {
+        info!("A copy of the database before migrating is already at {copy}");
+        return;
+    }
+    match conn.execute("VACUUM INTO ?1", params![copy]) {
+        Ok(_) => info!(
+            "Database is at schema version {version}; a copy is at {copy} \
+             (the last release opens it, this one migrates the original)"
+        ),
+        Err(e) => warn!(
+            "Could not copy the database to {copy} before migrating it ({e}); \
+             migrating without a copy: going back to the last release will \
+             need a backup"
+        ),
+    }
 }
 
 /// Write the built-in roles' current permission sets and ranks. Run at
@@ -2037,16 +2165,21 @@ pub fn restore_from_tar(
             if name == "baucord.db" {
                 entry.unpack(staging.join("baucord.db")).map_err(io_err)?;
                 report.database = true;
-            } else if let Some(rest) = name.strip_prefix("blobs/")
+            } else if let Some((folder, rest)) = name
+                .strip_prefix("blobs/")
+                .map(|r| ("blobs", r))
+                .or_else(|| name.strip_prefix("recordings/").map(|r| ("recordings", r)))
                 && let Some(rest) = plain_relative(rest)
             {
-                let target = staging.join("blobs").join(rest);
+                let target = staging.join(folder).join(rest);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(io_err)?;
                 }
                 if entry.header().entry_type().is_file() {
                     entry.unpack(&target).map_err(io_err)?;
-                    report.blobs += 1;
+                    if folder == "blobs" {
+                        report.blobs += 1;
+                    }
                 }
             }
         }
@@ -2073,6 +2206,11 @@ pub fn restore_from_tar(
     let _ = fs::remove_dir_all(&blobs);
     if staging.join("blobs").is_dir() {
         fs::rename(staging.join("blobs"), &blobs).map_err(io_err)?;
+    }
+    let spool = spool_dir(&blobs);
+    let _ = fs::remove_dir_all(&spool);
+    if staging.join("recordings").is_dir() {
+        fs::rename(staging.join("recordings"), &spool).map_err(io_err)?;
     }
     let _ = fs::remove_dir_all(&staging);
     Ok(report)
@@ -2119,7 +2257,14 @@ pub fn backup_to_tar(db_path: &Path, out: &Path) -> Result<BackupReport, Persist
     let src = Connection::open(db_path)?;
     src.busy_timeout(BUSY_TIMEOUT)?;
     let snapshot = out.with_extension(format!("snapshot-{}.db", std::process::id()));
-    src.backup(MAIN_DB, &snapshot, None)?;
+    let _ = fs::remove_file(&snapshot);
+    // One read transaction, whole: the online backup API copies in
+    // steps and starts over whenever another connection commits, which
+    // a running server does every few seconds (P2-10).
+    src.execute(
+        "VACUUM INTO ?1",
+        params![snapshot.to_string_lossy().into_owned()],
+    )?;
     drop(src);
 
     let result = write_archive(db_path, &snapshot, out);
@@ -2145,6 +2290,14 @@ fn write_archive(
     } else {
         0
     };
+    // Recordings still being written (or parked by a stop): the next
+    // start finishes them from these. The readme said they were in the
+    // backup, and they were not (P2-9).
+    let spool = spool_dir(&blobs);
+    if spool.is_dir() {
+        tar.append_dir_all("recordings", &spool)
+            .map_err(archive_err)?;
+    }
     let file = tar.into_inner().map_err(archive_err)?;
     file.sync_all().map_err(archive_err)?;
     let db_bytes = fs::metadata(snapshot).map_or(0, |m| m.len());
@@ -2843,13 +2996,46 @@ pub fn check(db_path: &Path) -> Result<CheckReport, PersistError> {
         counts.push((*table, count));
     }
     let file_bytes = fs::metadata(db_path).map_or(0, |m| m.len());
+    let unlisted = unlisted_blob_files(&conn, &blobs_dir(db_path));
     Ok(CheckReport {
         integrity,
         schema_version,
         supported_version: SCHEMA_VERSION,
         counts,
         file_bytes,
+        unlisted,
     })
+}
+
+/// Files in `blobs/` no row names: what a crash between the file and
+/// its row leaves, which nothing else ever finds (P3-9). Listed, not
+/// removed: the admin decides.
+fn unlisted_blob_files(conn: &Connection, blobs: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(blobs) else {
+        return Vec::new();
+    };
+    let Ok(mut known) = conn.prepare("SELECT 1 FROM blobs WHERE blob_id = ?1") else {
+        return Vec::new();
+    };
+    let mut unlisted: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            let id: Option<[u8; 32]> = (name.len() == 64)
+                .then(|| {
+                    let mut id = [0u8; 32];
+                    for (i, byte) in id.iter_mut().enumerate() {
+                        *byte = u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok()?;
+                    }
+                    Some(id)
+                })
+                .flatten();
+            id.is_none_or(|id| !known.exists(params![id]).unwrap_or(true))
+        })
+        .collect();
+    unlisted.sort();
+    unlisted
 }
 
 /// What `check` found.
@@ -2865,6 +3051,8 @@ pub struct CheckReport {
     /// Rows per table; `-1` where the table does not exist.
     pub counts: Vec<(&'static str, i64)>,
     pub file_bytes: u64,
+    /// Files in `blobs/` that no row names (P3-9).
+    pub unlisted: Vec<String>,
 }
 
 impl CheckReport {
@@ -2922,6 +3110,8 @@ pub struct RecordingState {
     pub access: HashMap<[u8; 32], std::collections::HashSet<UserId>>,
     /// Each finished recording's file.
     pub blob_of: HashMap<u64, [u8; 32]>,
+    /// Each transcribed recording's transcript files (1.6.0).
+    pub files_of: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,
 }
 
 /// Where recordings are spooled while they run: `recordings/` beside
@@ -2964,6 +3154,13 @@ impl Sqlite {
                 row.starter,
                 i64::from(row.sample_rate)
             ],
+        )?;
+        // The highest id ever used, kept apart from the rows retention
+        // removes: an emptied table started again at 1 (P3-8).
+        self.conn.execute(
+            "INSERT INTO counters (name, value) VALUES ('rec_id', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)",
+            params![ordered(row.rec_id)],
         )?;
         Ok(())
     }
@@ -3021,6 +3218,51 @@ impl Sqlite {
         tx.commit()
     }
 
+    /// A recording's transcript (1.6.0): its files join the blob store,
+    /// one reference each, the row here.
+    ///
+    /// # Errors
+    /// `SQLite` failure.
+    pub fn add_recording_files(
+        &self,
+        rec_id: u64,
+        files: &[protocol::recording::TranscriptFile],
+        created_at: WallMs,
+    ) -> Result<(), rusqlite::Error> {
+        let tx = self.scope()?;
+        for file in files {
+            let size = i64::try_from(file.size).unwrap_or(i64::MAX);
+            // A row already there holds its reference already.
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO recording_files (rec_id, blob_id, name, mime, size)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    ordered(rec_id),
+                    file.blob_id,
+                    file.file_name,
+                    file.mime,
+                    size
+                ],
+            )?;
+            if added == 0 {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO blobs (blob_id, mime, size, name, created_by, created_at, refs)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, 1)
+                 ON CONFLICT(blob_id) DO UPDATE SET refs = refs + 1",
+                params![
+                    file.blob_id,
+                    file.mime,
+                    size,
+                    file.file_name,
+                    ordered(created_at)
+                ],
+            )?;
+        }
+        tx.commit()
+    }
+
     /// Take a recording off one user's list.
     ///
     /// # Errors
@@ -3034,6 +3276,57 @@ impl Sqlite {
             "DELETE FROM recording_access WHERE rec_id = ?1 AND user_id = ?2",
             params![ordered(rec_id), user],
         )?;
+        // The last person who could fetch it let it go: it goes now,
+        // with its files, not at retention, nor never at `retain_days:
+        // 0` (P2-12). The tick forgets it on the same rule.
+        let unreachable: bool = self
+            .conn
+            .query_row(
+                "SELECT stop_reason IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM recording_access WHERE rec_id = ?1)
+                   FROM recordings WHERE rec_id = ?1",
+                params![ordered(rec_id)],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !unreachable {
+            return Ok(());
+        }
+        let files: Vec<[u8; 32]> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT blob_id FROM recordings WHERE rec_id = ?1 AND blob_id IS NOT NULL
+                 UNION ALL
+                 SELECT blob_id FROM recording_files WHERE rec_id = ?1",
+            )?;
+            stmt.query_map(params![ordered(rec_id)], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let tx = self.scope()?;
+        tx.execute(
+            "DELETE FROM recordings WHERE rec_id = ?1",
+            params![ordered(rec_id)],
+        )?;
+        for blob in &files {
+            tx.execute(
+                "UPDATE blobs SET refs = MAX(refs - 1, 0) WHERE blob_id = ?1",
+                params![blob],
+            )?;
+        }
+        tx.commit()?;
+        for blob in &files {
+            let refs: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT refs FROM blobs WHERE blob_id = ?1",
+                    params![blob],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if refs == Some(0) {
+                self.delete_blob(blob)?;
+            }
+        }
         Ok(())
     }
 
@@ -3101,11 +3394,13 @@ impl Sqlite {
     /// # Errors
     /// `SQLite` failure.
     pub fn recording_state(&self) -> Result<RecordingState, rusqlite::Error> {
-        let max: i64 =
-            self.conn
-                .query_row("SELECT COALESCE(MAX(rec_id), 0) FROM recordings", [], |r| {
-                    r.get(0)
-                })?;
+        let max: i64 = self.conn.query_row(
+            "SELECT MAX(
+                 COALESCE((SELECT value FROM counters WHERE name = 'rec_id'), 0),
+                 COALESCE((SELECT MAX(rec_id) FROM recordings), 0))",
+            [],
+            |r| r.get(0),
+        )?;
         let mut state = RecordingState {
             next_rec_id: unordered(max).saturating_add(1),
             ..RecordingState::default()
@@ -3122,10 +3417,36 @@ impl Sqlite {
                 state.access.entry(blob).or_default();
             }
         }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT rec_id, blob_id, name, mime, size FROM recording_files
+                 ORDER BY rec_id, name",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    unordered(r.get(0)?),
+                    protocol::recording::TranscriptFile {
+                        blob_id: r.get(1)?,
+                        file_name: r.get(2)?,
+                        mime: r.get(3)?,
+                        size: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    },
+                ))
+            })? {
+                let (rec, file) = row?;
+                state.access.entry(file.blob_id).or_default();
+                state.files_of.entry(rec).or_default().push(file);
+            }
+        }
+        // Who may fetch: a recording's people, for its WAV and for its
+        // transcript's files.
         let mut stmt = self.conn.prepare(
             "SELECT r.blob_id, a.user_id FROM recording_access a
              JOIN recordings r ON r.rec_id = a.rec_id
-             WHERE r.blob_id IS NOT NULL",
+             WHERE r.blob_id IS NOT NULL
+             UNION ALL
+             SELECT f.blob_id, a.user_id FROM recording_access a
+             JOIN recording_files f ON f.rec_id = a.rec_id",
         )?;
         for row in stmt.query_map([], |r| {
             Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, UserId>(1)?))
@@ -3306,6 +3627,184 @@ mod tests {
             edited: false,
             blob_id: None,
         }
+    }
+
+    /// Every role as `(id, name, built in, glyph)`, by id.
+    fn roles_in(conn: &Connection) -> Vec<(i64, String, bool, String)> {
+        conn.prepare("SELECT role_id, name, builtin, icon FROM roles ORDER BY role_id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    /// A database as a server that stopped at schema `version` left it:
+    /// those migrations, then the built-in roles written at its start.
+    fn database_at(version: usize) -> Connection {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .expect("version table");
+        for sql in &MIGRATIONS[..version] {
+            conn.execute_batch(sql).expect("migration");
+        }
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            params![u32::try_from(version).expect("a few")],
+        )
+        .expect("version");
+        sync_builtin_roles(&conn).expect("built-ins");
+        conn
+    }
+
+    #[test]
+    fn a_file_database_is_copied_before_it_migrates_and_the_copy_is_kept() {
+        let dir = std::env::temp_dir().join(format!("baucord-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("baucord.db");
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+                .expect("version table");
+            for sql in &MIGRATIONS[..8] {
+                conn.execute_batch(sql).expect("migration");
+            }
+            conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+                .expect("version");
+        }
+        let mut conn = Connection::open(&path).expect("open");
+        migrate(&mut conn).expect("migrate");
+        let copy = dir.join("baucord.db.schema-8");
+        let version_in = |p: &Path| -> u32 {
+            Connection::open(p)
+                .expect("open")
+                .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+                .expect("version")
+        };
+        assert_eq!(version_in(&copy), 8, "the copy is the database as it was");
+        assert_eq!(version_in(&path), SCHEMA_VERSION);
+        // Up to date: nothing is copied again.
+        let before = fs::metadata(&copy)
+            .expect("copy")
+            .modified()
+            .expect("mtime");
+        migrate(&mut conn).expect("again");
+        assert_eq!(
+            fs::metadata(&copy)
+                .expect("copy")
+                .modified()
+                .expect("mtime"),
+            before
+        );
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_holds_the_database_the_files_and_the_recordings_being_written() {
+        let dir = std::env::temp_dir().join(format!("baucord-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = dir.join("data").join("baucord.db");
+        {
+            let (db, _) = Sqlite::open(&db_path).expect("open");
+            db.close();
+        }
+        let blobs = blobs_dir(&db_path);
+        fs::create_dir_all(&blobs).expect("blobs");
+        fs::write(blobs.join("aa"), b"file").expect("blob");
+        let spool = spool_dir(&blobs);
+        fs::create_dir_all(&spool).expect("spool");
+        fs::write(spool.join("7.wav"), b"RIFF").expect("spool file");
+        let archive = dir.join("backup.tar");
+        let report = backup_to_tar(&db_path, &archive).expect("backup");
+        assert_eq!(report.blob_files, 1);
+
+        // Lost, then put back.
+        fs::remove_dir_all(dir.join("data")).expect("lose it");
+        let restored = restore_from_tar(&db_path, &archive, false).expect("restore");
+        assert!(restored.database);
+        assert_eq!(restored.blobs, 1);
+        assert_eq!(fs::read(blobs.join("aa")).expect("blob back"), b"file");
+        assert_eq!(fs::read(spool.join("7.wav")).expect("spool back"), b"RIFF");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn built_ins() -> Vec<(i64, String, bool, String)> {
+        ["guest", "member", "organizer", "admin"]
+            .iter()
+            .zip(1..)
+            .map(|(name, id)| (id, (*name).to_string(), true, String::new()))
+            .collect()
+    }
+
+    fn with_recorder_at(id: i64) -> Vec<(i64, String, bool, String)> {
+        let mut roles = built_ins();
+        roles.push((
+            id,
+            protocol::permissions::RECORDER_ROLE_NAME.to_string(),
+            false,
+            "mic".to_string(),
+        ));
+        roles
+    }
+
+    /// Migration 8 seeds `recorder` without an id. On a new database it
+    /// took id 1, the guest's, and the built-in was written over it: no
+    /// such role, and every guest wearing its mic. Migration 9 puts it
+    /// right from every history.
+    #[test]
+    fn the_recorder_role_exists_on_a_new_database_and_the_guest_wears_no_glyph() {
+        let db = memory();
+        assert_eq!(roles_in(&db.conn), with_recorder_at(5));
+        let policy = db.load_policy().expect("policy");
+        let recorder = policy
+            .roles
+            .values()
+            .find(|r| r.name == protocol::permissions::RECORDER_ROLE_NAME)
+            .expect("the role the changelog promises");
+        assert_eq!(recorder.permissions, protocol::permissions::RECORD);
+    }
+
+    #[test]
+    fn migration_9_repairs_the_recorder_role_of_a_database_1_5_made() {
+        // As 1.5.x left a new database: the guest with the recorder's
+        // glyph, and no recorder.
+        let mut made_by_1_5 = database_at(8);
+        let mut broken = built_ins();
+        broken[0].3 = "mic".to_string();
+        assert_eq!(roles_in(&made_by_1_5), broken);
+        // A custom role made since keeps its id; the recorder takes the next.
+        made_by_1_5
+            .execute(
+                "INSERT INTO roles (name, permissions, rank, builtin, icon, color)
+                 VALUES ('dj', 2, 15, 0, 'music', 0)",
+                [],
+            )
+            .expect("a custom role");
+        migrate(&mut made_by_1_5).expect("migrate");
+        let mut repaired = with_recorder_at(6);
+        repaired.insert(4, (5, "dj".to_string(), false, "music".to_string()));
+        assert_eq!(roles_in(&made_by_1_5), repaired);
+    }
+
+    #[test]
+    fn migration_9_leaves_an_upgraded_database_as_its_admin_has_it() {
+        // Upgraded from before 1.5: the role came in at the first
+        // custom id, and stays.
+        let mut upgraded = database_at(7);
+        migrate(&mut upgraded).expect("migrate");
+        assert_eq!(roles_in(&upgraded), with_recorder_at(5));
+        // An admin who deleted it under 1.5 does not get it back.
+        let mut deleted = database_at(7);
+        deleted.execute_batch(MIGRATIONS[7]).expect("migration 8");
+        deleted
+            .execute_batch(
+                "UPDATE schema_version SET version = 8; DELETE FROM roles WHERE name = 'recorder';",
+            )
+            .expect("deleted");
+        migrate(&mut deleted).expect("migrate");
+        assert_eq!(roles_in(&deleted), built_ins());
     }
 
     #[test]
@@ -3623,6 +4122,214 @@ mod tests {
             )
             .expect("prune");
         assert_eq!(removed, 0);
+    }
+
+    /// A transcript's files (1.6.0) are the recording's: its people may
+    /// fetch them, they count as references, and they go with it.
+    #[test]
+    fn a_transcript_belongs_to_its_recording() {
+        let db = memory();
+        let (ana, bo) = ([3u8; 32], [4u8; 32]);
+        for (user, name) in [(ana, "ana"), (bo, "bo")] {
+            db.conn
+                .execute(
+                    "INSERT INTO users (user_id, name, created_at, last_seen) VALUES (?1, ?2, 0, 0)",
+                    params![user, name],
+                )
+                .expect("user");
+        }
+        db.insert_recording(&RecordingRow {
+            rec_id: 9,
+            channel: "Faceit".into(),
+            started_at: 1_000,
+            started_by: Some(ana),
+            starter: "ana".into(),
+            sample_rate: 48_000,
+        })
+        .expect("recording");
+        db.grant_recording(9, &[ana, bo]).expect("grant");
+        let wav = [0xAA; 32];
+        db.finish_recording(&RecordingEnd {
+            rec_id: 9,
+            duration_ms: 60_000,
+            stopped_by: Some(ana),
+            reason: protocol::recording::RecordingStopReason::Stopped,
+            file: Some(RecordingFile {
+                blob_id: wav,
+                size: 100,
+                name: "Faceit.wav".into(),
+                created_at: 2_000,
+            }),
+        })
+        .expect("finish");
+        let files: Vec<protocol::recording::TranscriptFile> = [(0xB1, "txt"), (0xB2, "json")]
+            .iter()
+            .map(|(b, ext)| protocol::recording::TranscriptFile {
+                blob_id: [*b; 32],
+                file_name: format!("Faceit.{ext}"),
+                mime: "text/plain".into(),
+                size: 10,
+            })
+            .collect();
+        db.add_recording_files(9, &files, 3_000).expect("files");
+        // Twice is once.
+        db.add_recording_files(9, &files[..1], 3_000)
+            .expect("again");
+
+        let state = db.recording_state().expect("state");
+        assert_eq!(state.files_of[&9].len(), 2);
+        for f in &files {
+            assert_eq!(state.access[&f.blob_id], [ana, bo].into_iter().collect());
+            assert_eq!(db.count_blob_refs(&f.blob_id).expect("count"), 1);
+        }
+        assert_eq!(
+            db.recount_blob_refs().expect("recount"),
+            0,
+            "every count right"
+        );
+
+        // Past retention, the recording and its transcript go together.
+        let (released, gone) = db.prune_recordings(10_000).expect("prune");
+        assert_eq!(released.len(), 3, "{released:?}");
+        assert_eq!(gone.len(), 3, "{gone:?}");
+        let state = db.recording_state().expect("state");
+        assert!(state.files_of.is_empty());
+        assert!(state.access.is_empty());
+    }
+
+    #[test]
+    fn an_erased_account_leaves_no_name_on_recordings_and_takes_its_own_along() {
+        let db = memory();
+        let (ana, bo) = ([3u8; 32], [4u8; 32]);
+        for (user, name) in [(ana, "ana"), (bo, "bo")] {
+            db.conn
+                .execute(
+                    "INSERT INTO users (user_id, name, created_at, last_seen) VALUES (?1, ?2, 0, 0)",
+                    params![user, name],
+                )
+                .expect("user");
+        }
+        // 1: ana and bo were in it. 2: ana alone.
+        for (rec_id, users, wav) in [
+            (1u64, vec![ana, bo], [0xA1; 32]),
+            (2, vec![ana], [0xA2; 32]),
+        ] {
+            db.insert_recording(&RecordingRow {
+                rec_id,
+                channel: "Faceit".into(),
+                started_at: 1_000,
+                started_by: Some(ana),
+                starter: "ana".into(),
+                sample_rate: 48_000,
+            })
+            .expect("recording");
+            db.grant_recording(rec_id, &users).expect("grant");
+            db.finish_recording(&RecordingEnd {
+                rec_id,
+                duration_ms: 60_000,
+                stopped_by: Some(ana),
+                reason: protocol::recording::RecordingStopReason::Stopped,
+                file: Some(RecordingFile {
+                    blob_id: wav,
+                    size: 100,
+                    name: "Faceit.wav".into(),
+                    created_at: 2_000,
+                }),
+            })
+            .expect("finish");
+        }
+
+        db.purge_user(&ana).expect("purge");
+
+        #[allow(clippy::type_complexity)] // one test's rows, as the query reads them
+        let left: Vec<(i64, Option<[u8; 32]>, String, Option<[u8; 32]>)> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT rec_id, started_by, starter, stopped_by FROM recordings")
+                .expect("select");
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        assert_eq!(
+            left,
+            [(1, None, String::new(), None)],
+            "bo's stays, without ana"
+        );
+        assert_eq!(db.count_blob_refs(&[0xA1; 32]).expect("count"), 1);
+        let ana_alone: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT refs FROM blobs WHERE blob_id = ?1",
+                params![[0xA2u8; 32]],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("query");
+        assert_eq!(ana_alone, None, "the file nobody may fetch is gone");
+    }
+
+    #[test]
+    fn a_recording_its_last_listener_removes_is_deleted_with_its_file() {
+        let db = memory();
+        let (ana, bo) = ([3u8; 32], [4u8; 32]);
+        for (user, name) in [(ana, "ana"), (bo, "bo")] {
+            db.conn
+                .execute(
+                    "INSERT INTO users (user_id, name, created_at, last_seen) VALUES (?1, ?2, 0, 0)",
+                    params![user, name],
+                )
+                .expect("user");
+        }
+        db.insert_recording(&RecordingRow {
+            rec_id: 4,
+            channel: "Faceit".into(),
+            started_at: 1_000,
+            started_by: Some(ana),
+            starter: "ana".into(),
+            sample_rate: 48_000,
+        })
+        .expect("recording");
+        db.grant_recording(4, &[ana, bo]).expect("grant");
+        let wav = [0xC4; 32];
+        db.finish_recording(&RecordingEnd {
+            rec_id: 4,
+            duration_ms: 60_000,
+            stopped_by: Some(ana),
+            reason: protocol::recording::RecordingStopReason::Stopped,
+            file: Some(RecordingFile {
+                blob_id: wav,
+                size: 100,
+                name: "Faceit.wav".into(),
+                created_at: 2_000,
+            }),
+        })
+        .expect("finish");
+        let rows = |db: &Sqlite| -> i64 {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM recordings", [], |r| r.get(0))
+                .expect("count")
+        };
+        db.remove_recording_access(4, &ana).expect("ana lets go");
+        assert_eq!(rows(&db), 1, "bo may still fetch it");
+        db.remove_recording_access(4, &bo).expect("bo lets go");
+        assert_eq!(rows(&db), 0, "nobody may: it goes");
+        let file: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT refs FROM blobs WHERE blob_id = ?1",
+                params![wav],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("query");
+        assert_eq!(file, None, "and its file");
+        let next = db.recording_state().expect("state").next_rec_id;
+        assert_eq!(
+            next, 5,
+            "the emptied table does not start the ids again (P3-8)"
+        );
     }
 
     #[test]
@@ -3961,7 +4668,11 @@ mod tests {
         assert_eq!(policy.invites["K7FQ2MX9ABCD"].uses, 1);
         assert_eq!(policy.restrictions, vec![ban]);
         assert_eq!(policy.next_restriction_id, 6);
-        assert_eq!(policy.roles.len(), 4);
+        assert_eq!(
+            policy.roles.len(),
+            5,
+            "the four built-ins and `recorder` (it was four: migration 8's role was lost)"
+        );
     }
 
     #[test]
