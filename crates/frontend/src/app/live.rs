@@ -12,7 +12,7 @@
 //! streamed download written to disk as it comes, not a blob held in
 //! memory — an hour is a third of a gigabyte.
 //!
-//! A transcribed recording's transcript (1.6.0) follows as three more
+//! A transcribed recording's transcript (1.7.0) follows as three more
 //! cards under it — text, JSON and captions — saved the same way. The
 //! server sends a listed recording's transcript before the list, so its
 //! cards land right under their recording; a live one, written after
@@ -58,7 +58,7 @@ pub(crate) struct Live {
     /// Streamed downloads in progress: the file and where its card is.
     pub downloads: HashMap<[u8; 32], (String, u64)>,
     /// Transcript files shown, by their blob: their recording, name and
-    /// size (1.6.0).
+    /// size (1.7.0).
     pub transcript_files: HashMap<[u8; 32], (u64, String, u64)>,
     /// Transcripts that came before their recording's card.
     pub waiting_transcripts: HashMap<u64, Vec<TranscriptFile>>,
@@ -412,7 +412,7 @@ impl AppState {
         });
     }
 
-    /// A recording's transcript (1.6.0): under its card, or kept until
+    /// A recording's transcript (1.7.0): under its card, or kept until
     /// the card comes (a listed recording's is sent before the list).
     pub(super) fn take_recording_transcript(&mut self, rec_id: u64, files: Vec<TranscriptFile>) {
         let item = self

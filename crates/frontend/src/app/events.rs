@@ -231,8 +231,12 @@ impl AppState {
                 lobby,
                 safety,
                 cameras,
+                history,
             } => {
                 self.connected = true;
+                if history {
+                    self.begin_chat_settling();
+                }
                 self.session.stage.server_cameras = cameras;
                 self.sync_camera_button();
                 // Keybinds act only in a session: watched from here to
@@ -553,6 +557,9 @@ impl AppState {
                     // Cards are taller than the empty rows they replace.
                     app.main.invoke_chat_follow_appended();
                 });
+                if key.is_none() {
+                    self.nudge_chat_settling();
+                }
             }
             NetworkMessage::ChannelDetails {
                 channel_id,

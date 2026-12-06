@@ -1,4 +1,4 @@
-//! The transcriber (1.6.0, feature `transcribe`): a recording's voices,
+//! The transcriber (1.7.0, feature `transcribe`): a recording's voices,
 //! one speaker at a time, through ramble-core into a transcript.
 //!
 //! The recorder thread's mixer already decodes every speaker apart

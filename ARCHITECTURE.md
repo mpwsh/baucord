@@ -67,7 +67,7 @@ viewer on an 8 Mbit/s share or a 20-second blackout, run as an ordinary
 `gateway` is a library (`Bot`) with a thin binary too, and knows
 nothing of `client` — it is a second, smaller client of the same
 protocol; its design (the session thread, the wire, the voice sink's
-pacing) is in `crates/gateway/README.md`. Since 1.6.0 each bot's
+pacing) is in `crates/gateway/README.md`. Since 1.7.0 each bot's
 WebSocket thread blocks on its socket and is woken for outbound events
 (it polled every 25 ms, P1-8), the voice queue is bounded and paced per
 bot (a `STOP` drops only that bot's audio), and the session re-resolves
@@ -479,7 +479,7 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   starts with the first recording and blocks on its queues. It decodes
   each speaker (libopus, the RED/FEC/PLC repair the client uses),
   reorders within 400 ms, anchors each talk spurt to its arrival time
-  (1.6.0: a packet its timestamps would place 300 ms behind its
+  (1.7.0: a packet its timestamps would place 300 ms behind its
   arrival begins a spurt too — the app's media clock stands still
   while it is muted or off the push-to-talk key, and what was said
   after a mute was laid in the past and dropped), corrects drift past
@@ -503,7 +503,7 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   general file retention never takes them; `recording.retain_days`
   prunes the rows (0 keeps them for good). A recording's bytes are
   served to its participants alone (`may_fetch`, also on `FetchBlob`).
-- **Transcripts** (1.6.0, `recording.transcribe`, cargo feature
+- **Transcripts** (1.7.0, `recording.transcribe`, cargo feature
   `transcribe`, on by default; `recorder/transcribe.rs`,
   `recorder/transcript.rs`, bit `TRANSCRIPTS`, migration 9). A
   transcribed recording's mixer keeps each speaker's decoded audio
@@ -587,7 +587,7 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   480p (`CAMERA_FLOOR`); fifteen clean ones step it back up. The
   frames go to the network thread for track 1. The server is told the size (`CameraStart`) once the
   first frame is encoded; the self-view is a copy of up to 640×360 of
-  every frame (1.6.0: it was every second one, half the rate the
+  every frame (1.7.0: it was every second one, half the rate the
   others saw) on our tile, mirrored unless Settings → Camera says
   not, made only while the tile or that tab's preview is on screen
   (`CameraShared::set_preview_wanted`, from `AppState::sync_self_view`).
@@ -597,7 +597,7 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   system's name
   (`settings.camera`). The phones' capture and
   encoders are still to come (PRODUCTION-PLAN CAM-3).
-  1.6.0 (review 2026-11): with no `CameraHealth` or keyframe request for
+  1.7.0 (review 2026-11): with no `CameraHealth` or keyframe request for
   3 s (`UNWATCHED`, `Audience` in `client/camera.rs`) nobody is
   subscribed, and the encoder rests — frames are still read for the
   self-view, none encoded — until a viewer is heard of, which forces a
@@ -709,7 +709,7 @@ WAL, `synchronous=NORMAL`, `data/baucord/baucord.db`); the tick holds a
 Migrations are forward-only (`persistence/migrations/`), applied on the
 main thread before the socket binds; a database from a newer build
 refuses to open. Before the first pending migration a file database
-is copied whole with `VACUUM INTO` to `<db>.schema-<version>` (1.6.0,
+is copied whole with `VACUUM INTO` to `<db>.schema-<version>` (1.7.0,
 review 2026-11 P1-21): the way back from a one-way step, which the
 last release opens. A copy already there is kept; one that cannot be
 written is a warning, and the migration goes on. Wall time on the tick comes from `Clock`
@@ -1023,7 +1023,7 @@ through `close_viewer`. A minimized viewer stops decoding the camera
 with the stream. The call's
 buttons are one set (`controls.slint`) that the channel list's control
 bar, Channel view's bar (ending in Leave call) and the inbox's call
-bar are built from; since 1.6.0 Record (`RecordBtn`, shown by
+bar are built from; since 1.7.0 Record (`RecordBtn`, shown by
 `RecordGate`: `State.stage-can-record` or, while recording,
 `stage-can-stop`, from `refresh_stage_header`) follows the camera in
 Channel view's bar, and in the list's where the sidebar is wide enough
@@ -1176,7 +1176,7 @@ wait, five wakes a second for as long as one stayed muted or in the
 lobby (review 2026-10, P3-24). The chain resets once, on the unmute
 edge.
 
-1.6.0 (review 2026-11, P2-44, P2-45): the capture callback rings only
+1.7.0 (review 2026-11, P2-44, P2-45): the capture callback rings only
 once a frame's worth is queued (`InputConfig::wake_at`), one wake per
 20 ms frame instead of two. The output worker *rests*: with nothing
 queued for 500 ms (`RESTING_WAIT`; no voice, no stream, no sound) the

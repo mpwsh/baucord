@@ -554,6 +554,26 @@ export component AvatarTile inherits Rectangle {
     }
 }
 
+// ── Spinner ─────────────────────────────────────────────────────────────
+
+/// A turning loader. It redraws every frame while it exists: put it
+/// behind an `if`, never `visible: false`.
+export component Spinner inherits Rectangle {
+    in property <length> size: 20px;
+    in property <brush> stroke: Theme.text-muted;
+    width: self.size;
+    height: self.size;
+    // Turned inside: a component's root cannot be.
+    Rectangle {
+        transform-rotation: Math.mod(animation-tick() / 0.9s, 1.0) * 360deg;
+        IconDisplay {
+            icon: IconSet.LoaderCircle;
+            size: root.size;
+            stroke: root.stroke;
+        }
+    }
+}
+
 // ── Check row ───────────────────────────────────────────────────────────
 
 /// A labelled checkbox: the whole row toggles, the box shows the

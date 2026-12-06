@@ -446,7 +446,7 @@ pub enum Command {
         user: UserId,
         up_to: u64,
     },
-    // ── 1.6.0: transcripts (migration 9) ─────────────────────────────
+    // ── 1.7.0: transcripts (migration 9) ─────────────────────────────
     /// A recording's transcript files are in the blob store.
     AddRecordingFiles {
         rec_id: u64,

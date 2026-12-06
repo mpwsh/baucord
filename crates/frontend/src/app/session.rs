@@ -8,6 +8,11 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// How long the replay must be quiet before the chat shows.
+const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(300);
+/// The longest the chat waits for the replay after a connect.
+const SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl AppState {
     pub(super) fn handle_channel_join_denied(
         &mut self,
@@ -160,8 +165,46 @@ impl AppState {
 
     /// Shared teardown for both user-initiated and server-initiated
     /// disconnects.
+    /// After a connect, the general chat's replay arrives as a page and
+    /// its file cards follow; shown as they land, 50 messages scrolled
+    /// past one after another while the list measured them. The chat
+    /// waits behind a spinner (`State.chat-settling`) until the page
+    /// and its cards are in and nothing more has come for
+    /// `SETTLE_QUIET`, or `SETTLE_MAX` after the connect if the page
+    /// never comes (a server whose store is stalled).
+    pub(super) fn begin_chat_settling(&mut self) {
+        self.main.global::<State>().set_chat_settling(true);
+        self.chat_settle_timer
+            .start(slint::TimerMode::SingleShot, SETTLE_MAX, || {
+                with_current(AppState::end_chat_settling)
+            });
+    }
+
+    /// A piece of the replay landed: settle once the rest has.
+    pub(super) fn nudge_chat_settling(&mut self) {
+        if self.main.global::<State>().get_chat_settling() {
+            self.chat_settle_timer
+                .start(slint::TimerMode::SingleShot, SETTLE_QUIET, || {
+                    with_current(AppState::end_chat_settling)
+                });
+        }
+    }
+
+    /// Show the chat: settled, or the connection is gone.
+    pub(super) fn end_chat_settling(&mut self) {
+        self.chat_settle_timer.stop();
+        let s = self.main.global::<State>();
+        if s.get_chat_settling() {
+            s.set_chat_settling(false);
+            // Shown at its newest message, wherever the hidden list's
+            // measuring left it.
+            self.main.invoke_chat_pin_bottom();
+        }
+    }
+
     pub(super) fn teardown_connection(&mut self) {
         self.connected = false;
+        self.end_chat_settling();
         // The session got as far as an engine of its own (`Init`).
         let session_engine = self.session.our_client_id.is_some();
         // The leave chime is for leaving voice (1.5), not the lobby.

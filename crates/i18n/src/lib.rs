@@ -180,3 +180,21 @@ macro_rules! t {
         $crate::translate($id, Some(&args))
     }};
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A catalog that does not parse still loads (Fluent keeps what it
+    /// could read) and the app logs the error, so nothing failed when
+    /// an edit left a stray `}` behind: every message after it in the
+    /// section could go missing. Every catalog parses whole.
+    #[test]
+    fn every_catalog_parses_without_errors() {
+        for locale in LOCALES {
+            if let Err((_, errors)) = FluentResource::try_new(locale.ftl.to_owned()) {
+                panic!("{} does not parse: {errors:?}", locale.code);
+            }
+        }
+    }
+}

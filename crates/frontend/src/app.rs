@@ -46,7 +46,9 @@ use client::{AdminCommand, AdminTarget};
 use i18n::t;
 use log::{error, info, warn};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use ui::{ChatRow, DmRow, Logic, MainWindow, ModAction, Phase, State, ToastKind, Tr, UserRow};
+use ui::{
+    ChatRow, ChatSelect, DmRow, Logic, MainWindow, ModAction, Phase, State, ToastKind, Tr, UserRow,
+};
 
 use crate::hotkeys::HotkeyManager;
 use crate::media::{self, GifPlayer};
@@ -651,6 +653,9 @@ pub struct AppState {
     /// downloads.
     pub update_progress_timer: slint::Timer,
     error_timer: slint::Timer,
+    /// Ends the wait for the general chat's replay after a connect
+    /// (`begin_chat_settling`); single-shot, only while it waits.
+    chat_settle_timer: slint::Timer,
     /// Backoff before an automatic reconnect after a transient loss.
     reconnect_timer: slint::Timer,
     /// Consecutive automatic reconnects since the last successful
@@ -952,6 +957,7 @@ pub fn run() {
         stream_stats_timer: slint::Timer::default(),
         update_progress_timer: slint::Timer::default(),
         error_timer: slint::Timer::default(),
+        chat_settle_timer: slint::Timer::default(),
         reconnect_hold: false,
         reconnect_timer: slint::Timer::default(),
         reconnect_attempts: 0,
@@ -1731,8 +1737,13 @@ pub fn repaint_on_reveal(
     // a minimize there is a resize to 0×0, and a restore a resize back.
     // Slint keys its own painting on the same. Wayland reports neither.
     let sized_away = Cell::new(false);
-    win.on_winit_window_event(move |_w, ev| {
+    // Ctrl (Cmd on macOS) is down: for the picked messages' copy.
+    let copy_held = Cell::new(false);
+    win.on_winit_window_event(move |w, ev| {
         use slint::winit_030::winit::event::WindowEvent;
+        if main {
+            pick_from_window_event(w, ev, &copy_held);
+        }
         if let WindowEvent::Resized(size) = ev {
             let away = size.width == 0 || size.height == 0;
             if away != sized_away.replace(away) {
@@ -1787,6 +1798,82 @@ pub fn repaint_on_reveal(
         }
         slint::winit_030::EventResult::Propagate
     });
+}
+
+/// Messages picked by dragging across them (`ChatSelect`, the main
+/// window): a press on a message's text belongs to the text, so the
+/// chat never sees the drag; the pointer, the button and the copy and
+/// Escape keys come from the window's raw events instead. Everything is
+/// deferred to the event loop, after Slint has handled the event.
+#[cfg(feature = "desktop")]
+fn pick_from_window_event(
+    w: &slint::Window,
+    ev: &slint::winit_030::winit::event::WindowEvent,
+    copy_held: &Cell<bool>,
+) {
+    use slint::winit_030::winit::event::WindowEvent;
+    match ev {
+        WindowEvent::CursorMoved { position, .. } => {
+            let at = position.to_logical::<f32>(f64::from(w.scale_factor()));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_current(move |app| {
+                    let pick = app.main.global::<ChatSelect>();
+                    pick.set_pointer_x(at.x);
+                    pick.set_pointer_y(at.y);
+                });
+            });
+        }
+        WindowEvent::MouseInput {
+            state,
+            button: slint::winit_030::winit::event::MouseButton::Left,
+            ..
+        } => {
+            let down = state.is_pressed();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_current(move |app| {
+                    let pick = app.main.global::<ChatSelect>();
+                    if down {
+                        // A new press starts afresh: the row under
+                        // it becomes the anchor.
+                        pick.set_active(false);
+                        pick.set_anchor(-1);
+                        pick.set_focus(-1);
+                    }
+                    pick.set_pressed(down);
+                });
+            });
+        }
+        WindowEvent::ModifiersChanged(mods) => {
+            let state = mods.state();
+            copy_held.set(if cfg!(target_os = "macos") {
+                state.super_key()
+            } else {
+                state.control_key()
+            });
+        }
+        WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+            use slint::winit_030::winit::keyboard::{Key, NamedKey};
+            let copy = copy_held.get()
+                && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"));
+            let escape = matches!(event.logical_key, Key::Named(NamedKey::Escape));
+            if copy || escape {
+                // After Slint has handled the key: a text's own copy
+                // of its (hidden) selection is then replaced.
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_current(move |app| {
+                        if app.main.global::<ChatSelect>().get_active() {
+                            if copy {
+                                app.copy_picked_messages();
+                            } else {
+                                app.drop_picked_messages();
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The main window has the keyboard focus (desktop; the phones' app is

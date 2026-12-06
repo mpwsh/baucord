@@ -99,7 +99,7 @@ review P1-22). With the server's socket wait capped at 1 s (review
 P1-2), a change reaches live sessions within about 3 s.
 Migrations are forward-only, recorded in `schema_version`; a downgrade
 refuses to start rather than guess. Since migration 7 (columns dropped,
-§2) — and migration 8, recordings, 1.5, and 9, transcripts, 1.6.0 — going back to an older server means
+§2) — and migration 8, recordings, 1.5, and 9, transcripts, 1.7.0 — going back to an older server means
 restoring a backup taken before the upgrade.
 
 ### 1.1 Persistence on and off
@@ -163,7 +163,7 @@ recording:                            # voice recording (1.5; §12), needs persi
   max_concurrent: 2
   total_cap_gb: 10                    # recordings only; files.total_cap_gb leaves them out
   retain_days: 30
-  transcribe: false                   # 1.6.0
+  transcribe: false                   # 1.7.0
 limits:
   max_sharers: 8                      # relay egress guards (§13), not user policy
   max_viewers_per_stream: 16
@@ -225,7 +225,7 @@ ended, its size and blob) and `recording_access (rec_id, user_id,
 seen)` — one row per person recorded, written as they are placed in
 the channel, so a crash loses no participant — and seeds the
 `recorder` role (`record`, rank 5, icon `mic`). Migration 9
-(`0009_transcripts`, 1.6.0) adds `recording_files (rec_id, blob_id,
+(`0009_transcripts`, 1.7.0) adds `recording_files (rec_id, blob_id,
 name, mime, size)`: a transcribed recording's transcript, three blobs
 (text, JSON, captions), each holding one reference through its row,
 fetchable by the recording's `recording_access`, and deleted with the

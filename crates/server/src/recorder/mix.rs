@@ -23,7 +23,7 @@
 //! ([`Mixer::silence_before`]), so memory stays constant however long
 //! the recording runs and however long nobody speaks.
 //!
-//! With [`Mixer::tap`] on (a transcribed recording, 1.6.0), each
+//! With [`Mixer::tap`] on (a transcribed recording, 1.7.0), each
 //! speaker's decoded audio is also kept apart, where it was placed, for
 //! [`Mixer::take_tapped`] to hand to the transcriber.
 

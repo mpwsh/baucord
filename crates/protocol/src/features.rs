@@ -85,7 +85,7 @@ pub const CAMERA: u64 = 1 << 23;
 /// The newest line of each DM with the conversation list (1.5):
 /// `ConversationPreviews`, for the Messages inbox.
 pub const DM_PREVIEW: u64 = 1 << 24;
-/// A recording's transcript (1.6.0, [`crate::recording::TranscriptFile`]):
+/// A recording's transcript (1.7.0, [`crate::recording::TranscriptFile`]):
 /// `RecordingTranscript`, its files delivered by Server after the WAV.
 pub const TRANSCRIPTS: u64 = 1 << 25;
 

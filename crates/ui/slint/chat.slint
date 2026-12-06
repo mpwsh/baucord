@@ -29,8 +29,8 @@ import { ListView } from "std-widgets.slint";
 import { Icon, IconSet, IconDisplay } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
-import { State, Logic, ChatRow, DmRow } from "globals.slint";
-import { IconBtn, AvatarTile, ProgressRing, LongPress } from "widgets.slint";
+import { State, Logic, ChatRow, DmRow, ChatSelect } from "globals.slint";
+import { IconBtn, AvatarTile, ProgressRing, LongPress, Spinner } from "widgets.slint";
 
 // ── Rows ────────────────────────────────────────────────────────────────
 //
@@ -141,9 +141,10 @@ component RowFrame inherits Rectangle {
     }
 
     // The TouchArea wraps the content, so its hover holds over the
-    // text bodies as well.
+    // text bodies as well. None while messages are picked: the hover
+    // tint is opaque and would hide the pick tint under it.
     border-radius: Theme.radius-sm;
-    background: ctx.has-hover && !root.bubble ? Theme.hover : transparent;
+    background: ctx.has-hover && !root.bubble && !ChatSelect.active ? Theme.hover : transparent;
     animate background { duration: 100ms; }
 
     /// A finger on the author's picture: holding it is the person's
@@ -314,8 +315,10 @@ component MessageRow inherits RowFrame {
             color: root.data.pending ? Theme.text-muted : Theme.text-primary;
             font-size: Theme.font-message;
             wrap: word-wrap;
-            selection-background-color: Theme.accent;
-            selection-foreground-color: Theme.on-accent;
+            // While messages are picked, the text's own selection (the
+            // press began in it) is not shown: the rows' highlight is.
+            selection-background-color: ChatSelect.active ? transparent : Theme.accent;
+            selection-foreground-color: ChatSelect.active ? self.color : Theme.on-accent;
             // A key on a read-only row: printable characters go
             // to the composer (see Logic.type-through); the
             // rest (⌘C, arrows) stays here for the selection.
@@ -1284,9 +1287,14 @@ export component ChatPane inherits Rectangle {
         // is and what to do (the composer is right below).
         list-box := Rectangle {
             vertical-stretch: 1;
+            // The general chat's replay after a connect lands out of
+            // sight, then shows at once, at its newest message.
+            property <bool> settling: State.chat-settling && State.active-dm < 0 && !State.activity-open;
             list := ListView {
                 width: 100%;
                 height: 100%;
+                opacity: list-box.settling ? 0 : 1;
+                animate opacity { duration: 150ms; }
                 // Rows wrap to the pane, never widen it: a bubble
                 // measures its text's natural width, and that width
                 // must not become the list's (a horizontal scrollbar).
@@ -1344,6 +1352,30 @@ export component ChatPane inherits Rectangle {
                     // horizontal scrollbar. ListView virtualizes, so only
                     // on-screen rows exist.
                     height: cell.preferred-height;
+                    // Dragging across messages picks them (ChatSelect):
+                    // the row under the pressed pointer is its end.
+                    property <bool> under: ChatSelect.pressed
+                        && ChatSelect.pointer-x >= self.absolute-position.x
+                        && ChatSelect.pointer-x < self.absolute-position.x + self.width
+                        && ChatSelect.pointer-y >= self.absolute-position.y
+                        && ChatSelect.pointer-y < self.absolute-position.y + self.height;
+                    changed under => {
+                        if (self.under) {
+                            if (ChatSelect.anchor < 0) {
+                                ChatSelect.anchor = i;
+                            }
+                            ChatSelect.focus = i;
+                            if (i != ChatSelect.anchor) {
+                                ChatSelect.active = true;
+                            }
+                        }
+                    }
+                    // Picked: a message or code block between the ends.
+                    property <bool> picked: ChatSelect.active && (row.kind == 0 || row.kind == 3)
+                        && !row.deleted
+                        && i >= Math.min(ChatSelect.anchor, ChatSelect.focus)
+                        && i <= Math.max(ChatSelect.anchor, ChatSelect.focus);
+                    background: self.picked ? Theme.accent.with-alpha(0.22) : transparent;
                     cell := VerticalLayout {
                         if row.kind == 0 : MessageRow {
                             data: row;
@@ -1363,7 +1395,7 @@ export component ChatPane inherits Rectangle {
             // pointer), but every move it makes is the reader's. A
             // wheel over it is not taken here: it falls through to the
             // list, which scrolls and says so.
-            if list.content-height > list.visible-height + 1px : bar := Rectangle {
+            if !list-box.settling && list.content-height > list.visible-height + 1px : bar := Rectangle {
                 x: list.x + list.width - self.width;
                 y: list.y;
                 width: 14px;
@@ -1414,7 +1446,21 @@ export component ChatPane inherits Rectangle {
                     }
                 }
             }
-            if State.chat.length == 0
+            if list-box.settling : VerticalLayout {
+                alignment: center;
+                spacing: Theme.gap-sm;
+                HorizontalLayout {
+                    alignment: center;
+                    Spinner { size: 24px; }
+                }
+                Text {
+                    text: Tr.chat-loading;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    horizontal-alignment: center;
+                }
+            }
+            if State.chat.length == 0 && !list-box.settling
                 && (State.activity-open || (!State.history-more && !State.history-loading)) : VerticalLayout {
                 alignment: center;
                 padding: Theme.gap-xl;

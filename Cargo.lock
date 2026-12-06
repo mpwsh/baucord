@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "android"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "android_logger",
  "app-core",
@@ -1031,7 +1031,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "client"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "audio",
  "crossbeam-channel",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "client",
  "env_logger 0.11.11",
@@ -1753,7 +1753,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1998,7 +1998,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "app-core",
  "arboard",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "audioadapter-buffers",
  "clap",
@@ -3061,8 +3061,6 @@ dependencies = [
 [[package]]
 name = "i-slint-core"
 version = "1.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2ea15059d70bc31b1a8b1eb4c34f2c5df04cb7e53f36179b43c0261231d646"
 dependencies = [
  "async-channel",
  "bitflags 2.13.1",
@@ -3126,8 +3124,6 @@ dependencies = [
 [[package]]
 name = "i-slint-renderer-skia"
 version = "1.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc9c1cf02385f1d26fc1f423544e52390a8e5c2d89420a8042aa94b4fe109d1f"
 dependencies = [
  "bytemuck",
  "cfg-if 1.0.4",
@@ -3526,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "ios"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "app-core",
  "block2 0.6.2",
@@ -3563,7 +3559,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi 0.5.2",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5595,7 +5591,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "protocol"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -5675,7 +5671,7 @@ dependencies = [
  "libc",
  "log",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6137,7 +6133,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6195,7 +6191,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6400,7 +6396,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "chrono",
  "clap",
@@ -7119,7 +7115,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7452,7 +7448,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",

@@ -381,7 +381,7 @@ pub struct ChatServer {
     channel_renames: HashMap<String, String>,
     /// Each finished recording's file.
     recording_blob_of: HashMap<u64, protocol::BlobId>,
-    /// Each transcribed recording's transcript files (1.6.0).
+    /// Each transcribed recording's transcript files (1.7.0).
     recording_files: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,
     /// Transcripts done before their recording's WAV: handed out with it.
     early_transcripts: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,

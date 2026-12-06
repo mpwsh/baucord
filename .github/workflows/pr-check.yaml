@@ -74,7 +74,7 @@ jobs:
       # ort's build script unpacks ONNX Runtime here, outside `target/`,
       # and never runs again when it is gone: the cache keeps it with
       # the build, or a run after a failed one cannot link the server
-      # (review 1.6.0, BLD-3).
+      # (review 1.7.0, BLD-3).
       ORT_CACHE_DIR: /opt/ort
     container: debian:13
     defaults:
@@ -100,7 +100,7 @@ jobs:
             libwayland-dev libegl-dev libgbm-dev \
             libudev-dev libfontconfig1-dev libfreetype-dev \
             libssl-dev
-          # libssl-dev (1.6.0): ort's build script downloads ONNX
+          # libssl-dev (1.7.0): ort's build script downloads ONNX
           # Runtime for the server's transcripts over native TLS.
 
       - uses: actions/checkout@v7

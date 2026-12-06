@@ -12,6 +12,35 @@ use super::*;
 const AUTOPLAY_GIFS: usize = 2;
 
 impl AppState {
+    /// Ctrl/Cmd+C over messages picked by dragging across them
+    /// (`ChatSelect`, desktop): their text, one message a line, oldest
+    /// first; no names, times, file cards or day markers.
+    pub(super) fn copy_picked_messages(&mut self) {
+        let pick = self.main.global::<ChatSelect>();
+        let (a, b) = (pick.get_anchor(), pick.get_focus());
+        let (Ok(from), Ok(to)) = (usize::try_from(a.min(b)), usize::try_from(a.max(b))) else {
+            return;
+        };
+        // The rows on screen: the conversation's, or General's activity.
+        let shown = self.main.global::<State>().get_chat();
+        let text: Vec<String> = (from..=to)
+            .filter_map(|i| shown.row_data(i))
+            .filter(|row| (row.kind == 0 || row.kind == 3) && !row.deleted)
+            .map(|row| row.body.to_string())
+            .collect();
+        if !text.is_empty() {
+            crate::clipboard::set_clipboard_text(&text.join("\n"));
+        }
+    }
+
+    /// Unpick the picked messages (Escape, another conversation).
+    pub(super) fn drop_picked_messages(&mut self) {
+        let pick = self.main.global::<ChatSelect>();
+        pick.set_active(false);
+        pick.set_anchor(-1);
+        pick.set_focus(-1);
+    }
+
     /// A system line into General, whichever conversation is open,
     /// stamped with the local time: what this session needs to see
     /// where the messages are (a disconnect, a restriction, a refusal).
