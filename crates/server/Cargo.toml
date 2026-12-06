@@ -34,16 +34,20 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 opus = "0.4"
 # `server backup` archives the database snapshot and the blobs directory.
 tar = "0.4.46"
-# Transcripts of recordings (1.6.0, feature `transcribe`): voice
-# activity, the 16 kHz resampler and Parakeet speech to text, without
-# ramble's microphone (no cpal, no audio-device library). ONNX Runtime
-# comes in through `ort`, which downloads its prebuilt library while
-# building. Pinned to `main` at ramble-core 0.3.1 (the merge of
-# `core/no-capture-feat`, 2026-12-03), by commit until `core-v0.3.1` is
-# tagged; then `tag = "core-v0.3.1"`. Not to the branch itself: a
-# `cargo update` (Dependabot's weekly run is one) would move the
-# speech-to-text code to the branch's head.
-ramble-core = { git = "https://github.com/mpwsh/ramble", rev = "a12acd2599b343b47ab3bd1ee9e006c31e1841c8", default-features = false, features = ["stt"], optional = true }
+# Transcripts of recordings (1.6.0): voice activity, the 16 kHz
+# resampler and speech to text (Parakeet or Canary), without ramble's
+# microphone (no cpal, no audio-device library). Always here for its
+# `SpeechModel` and `Language`, which `recording.transcribe_model` and
+# `transcribe_language` are read as; with no features that is plain
+# data (serde, toml, dirs). The `transcribe` feature adds `stt`, and
+# with it ONNX Runtime, through `ort`, which downloads its prebuilt
+# library while building. Pinned to ramble-core 0.4.0 on the
+# `canary-multi-lang-speech` branch (PR #2, 2026-12-05) by commit,
+# until `core-v0.4.0` is tagged on `main`; then `tag = "core-v0.4.0"`.
+# A squash merge leaves this commit off `main`: move the pin then. Not
+# to a branch: a `cargo update` (Dependabot's weekly run is one) would
+# move the speech-to-text code to the branch's head.
+ramble-core = { git = "https://github.com/mpwsh/ramble", rev = "7c9dffb0174ae4f1a6a439226ee0c1dc3fe44f79", default-features = false }
 # The transcript's JSON.
 serde_json.workspace = true
 
@@ -55,7 +59,7 @@ libc = "0.2"
 default = ["transcribe"]
 ## Recordings can carry a transcript (`recording.transcribe`). Off, the
 ## server builds without ONNX Runtime and ignores that setting.
-transcribe = ["dep:ramble-core"]
+transcribe = ["ramble-core/stt"]
 
 [dev-dependencies]
 transport = { path = "../transport", features = ["sim"] }

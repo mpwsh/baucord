@@ -30,6 +30,8 @@ use crossbeam_channel::{bounded, select_biased, unbounded, Receiver, Sender, Try
 use log::{info, warn};
 use protocol::{Bytes, ClientId};
 
+use crate::config::Speech;
+
 /// Packets waiting for the thread at most; past it they are dropped.
 pub const PACKET_QUEUE: usize = 8_192;
 
@@ -58,7 +60,8 @@ enum Control {
         path: PathBuf,
         rate: u32,
         start: Instant,
-        transcribe: bool,
+        /// What its transcript is made with; `None`: no transcript.
+        transcribe: Option<Speech>,
     },
     /// The end: write what is left, then (with `blobs`) hash the file
     /// and move it into the blob store; without, only patch its header
@@ -154,14 +157,14 @@ impl Recorder {
     }
 
     /// Begin a recording spooled at `path`; with `transcribe`, its
-    /// speakers go to the transcriber too.
+    /// speakers go to the transcriber too, to be heard by that model.
     pub fn open(
         &mut self,
         rec_id: u64,
         path: PathBuf,
         rate: u32,
         start: Instant,
-        transcribe: bool,
+        transcribe: Option<Speech>,
     ) {
         self.ensure_thread();
         let sent = self.control.as_ref().is_some_and(|c| {
@@ -307,21 +310,21 @@ impl Scribe {
     /// A recording to transcribe; whether it will be. What the
     /// transcriber finishes is said on `events`.
     #[cfg_attr(not(feature = "transcribe"), allow(clippy::unused_self))]
-    fn open(&mut self, rec_id: u64, rate: u32, events: &Sender<RecEvent>) -> bool {
+    fn open(&mut self, rec_id: u64, rate: u32, speech: Speech, events: &Sender<RecEvent>) -> bool {
         #[cfg(feature = "transcribe")]
         {
             if self.handle.is_none() {
                 self.handle = transcribe::Handle::start(events.clone());
             }
             if let Some(h) = &self.handle {
-                h.open(rec_id, rate);
+                h.open(rec_id, rate, speech);
                 return true;
             }
             false
         }
         #[cfg(not(feature = "transcribe"))]
         {
-            let _ = (rec_id, rate, events);
+            let _ = (rec_id, rate, speech, events);
             warn!("recording {rec_id}: no transcript: this server was built without transcription");
             false
         }
@@ -375,7 +378,8 @@ fn run(control: &Receiver<Control>, packets: &Receiver<Packet>, events: &Sender<
                         }
                     };
                     if writer.is_some() {
-                        let transcribed = transcribe && scribe.open(rec_id, rate, events);
+                        let transcribed = transcribe
+                            .is_some_and(|speech| scribe.open(rec_id, rate, speech, events));
                         let mixer = mix::Mixer::new(rate);
                         open.insert(rec_id, Open {
                             mixer: if transcribed { mixer.tap() } else { mixer },

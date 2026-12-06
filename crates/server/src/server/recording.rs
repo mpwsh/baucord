@@ -43,8 +43,9 @@ pub(super) struct ActiveRecording {
     pub participants: HashSet<UserId>,
     /// Every session placed in it, by name, for its transcript.
     pub voices: HashMap<ClientId, (String, UserId)>,
-    /// It is being transcribed (`recording.transcribe`).
-    pub transcribed: bool,
+    /// What it is being transcribed with (`recording.transcribe`), as
+    /// set when it started; `None`: no transcript.
+    pub speech: Option<crate::config::Speech>,
 }
 
 /// A recording that ended and waits for its file.
@@ -178,7 +179,7 @@ impl ChatServer {
             .iter()
             .filter_map(|m| Some((*m, (self.username_of(*m), *self.user_of.get(m)?))))
             .collect();
-        let transcribed = cfg.transcribe;
+        let speech = cfg.speech();
         self.persist.begin_group();
         self.persist.send(Command::InsertRecording(RecordingRow {
             rec_id,
@@ -198,13 +199,17 @@ impl ChatServer {
             crate::recorder::spool_path(&spool, rec_id),
             cfg.sample_rate_hz,
             self.now,
-            transcribed,
+            speech,
         );
         info!(
             "{by_name} ({client:#x}) started recording '{channel}' (#{rec_id}, {} Hz, {} people{})",
             cfg.sample_rate_hz,
             participants.len(),
-            if transcribed { ", transcribed" } else { "" }
+            if speech.is_some() {
+                ", transcribed"
+            } else {
+                ""
+            }
         );
         self.recordings.insert(
             rec_id,
@@ -217,7 +222,7 @@ impl ChatServer {
                 by_name: by_name.clone(),
                 participants,
                 voices,
-                transcribed,
+                speech,
             },
         );
         self.refresh_recording_tap();
@@ -270,7 +275,7 @@ impl ChatServer {
         let duration_ms =
             u64::try_from(self.now.duration_since(rec.started).as_millis()).unwrap_or(u64::MAX);
         let parking = reason == RecordingStopReason::ServerRestart;
-        let transcript = (rec.transcribed && !parking)
+        let transcript = (rec.speech.is_some() && !parking)
             .then(|| self.transcript_order(&rec, duration_ms))
             .flatten();
         self.recorder.close(
@@ -391,7 +396,7 @@ impl ChatServer {
                 channel: rec.channel.clone(),
                 started_at: rec.started_wall,
                 duration_ms,
-                model: transcript_model().to_string(),
+                model: transcript_model(rec.speech),
             },
             speakers,
             blobs,
@@ -774,13 +779,14 @@ impl ChatServer {
 }
 
 /// What made a transcript, for its JSON.
-fn transcript_model() -> &'static str {
+fn transcript_model(speech: Option<crate::config::Speech>) -> String {
     #[cfg(feature = "transcribe")]
     {
-        crate::recorder::transcribe::MODEL
+        speech.map_or_else(|| "none".to_string(), crate::config::Speech::label)
     }
     #[cfg(not(feature = "transcribe"))]
     {
-        "none"
+        let _ = speech;
+        "none".to_string()
     }
 }

@@ -7,10 +7,13 @@
 //! timeline, to this thread on an unbounded queue: nothing is ever
 //! dropped, a busy evening only makes transcripts later. Here, per
 //! speaker: 16 kHz ([`To16k`]), voice activity (Silero, smoothed), and
-//! segments closed at a pause or at [`MAX_SEGMENT_SECS`]; each segment
-//! goes through Parakeet ([`Transcriber`], one model for every speaker
-//! and recording, `&mut`, so one at a time) and comes back with each
-//! word's time. When the recording closes, its pieces become a
+//! segments closed at a pause or near [`MAX_SEGMENT_SECS`] (at the
+//! quietest moment before it); each segment goes through the speech
+//! model ([`Transcriber`], one model for every speaker and recording,
+//! `&mut`, so one at a time). Parakeet works out the language and gives
+//! each word's time; Canary is told the language
+//! (`recording.transcribe_language`) and gives no word times, so its
+//! pieces are timed by the segment. When the recording closes, its pieces become a
 //! [`Transcript`], written as `.json`, `.txt` and `.vtt` into the blob
 //! store; the tick hears of them ([`RecEvent::Transcript`]), records
 //! them and hands them to the recording's people.
@@ -28,9 +31,11 @@
 //! is where it was said whatever the padding.
 //!
 //! The models load with the first transcribed recording (downloaded
-//! into `RAMBLE_MODELS_DIR` the first time, about 670 MB) and go
-//! [`UNLOAD_AFTER`] after the last one closes. A recording parked at
-//! shutdown, or open when the server stops, has no transcript.
+//! into `RAMBLE_MODELS_DIR` the first time: about 670 MB for Parakeet,
+//! 1 GB for Canary) and go [`UNLOAD_AFTER`] after the last one closes.
+//! A recording asking for the other model swaps them. A recording
+//! parked at shutdown, or open when the server stops, has no
+//! transcript.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -43,10 +48,11 @@ use log::{debug, info, warn};
 use protocol::recording::TranscriptFile;
 use protocol::ClientId;
 use ramble_core::segmenter::{best_vad, smoothed, Segment, Segmenter, To16k, RATE as STT_RATE};
-use ramble_core::{models, Transcriber};
+use ramble_core::{models, Language, SpeechModel, Transcriber};
 
 use super::transcript::{About, Piece, Speaker, Transcript};
 use super::RecEvent;
+use crate::config::Speech;
 
 /// A speaker who never pauses for the voice detector's 0.75 s is cut
 /// here, as Ramble's own app cuts (ramble-core's default). It was 12 s,
@@ -61,8 +67,6 @@ pub const MAX_SEGMENT_SECS: f32 = 30.0;
 pub const PAD_MS: u64 = 1_200;
 /// The models go this long after the last transcribed recording.
 pub const UNLOAD_AFTER: Duration = Duration::from_mins(5);
-/// What the transcript says made it.
-pub const MODEL: &str = "parakeet-tdt-0.6b-v3 int8 (ramble-core)";
 
 /// What a transcript needs that only the tick knows, at the end.
 #[derive(Debug, Clone)]
@@ -81,6 +85,7 @@ enum Job {
     Open {
         rec_id: u64,
         rate: u32,
+        speech: Speech,
     },
     Audio {
         rec_id: u64,
@@ -134,8 +139,12 @@ impl Handle {
         }
     }
 
-    pub fn open(&self, rec_id: u64, rate: u32) {
-        let _ = self.tx.send(Job::Open { rec_id, rate });
+    pub fn open(&self, rec_id: u64, rate: u32, speech: Speech) {
+        let _ = self.tx.send(Job::Open {
+            rec_id,
+            rate,
+            speech,
+        });
     }
 
     pub fn audio(&self, rec_id: u64, speaker: ClientId, pos: u64, samples: Vec<i16>) {
@@ -239,6 +248,8 @@ impl Voice {
 /// One recording being transcribed.
 struct Rec {
     rate: u32,
+    /// What its model is told was spoken; `None` for one that detects it.
+    language: Option<Language>,
     voices: HashMap<ClientId, Voice>,
     pieces: Vec<Piece>,
     /// The models did not load: its audio is let go.
@@ -276,12 +287,17 @@ impl Worker {
                 }
             };
             match job {
-                Job::Open { rec_id, rate } => {
-                    let failed = !self.load();
+                Job::Open {
+                    rec_id,
+                    rate,
+                    speech,
+                } => {
+                    let failed = !self.load(speech.model);
                     self.recs.insert(
                         rec_id,
                         Rec {
                             rate,
+                            language: speech.language,
                             voices: HashMap::new(),
                             pieces: Vec::new(),
                             failed,
@@ -303,10 +319,16 @@ impl Worker {
         }
     }
 
-    /// The models, downloaded if they are not on disk yet, and loaded.
-    fn load(&mut self) -> bool {
-        if self.model.is_some() {
-            return true;
+    /// `wanted`, downloaded if it is not on disk yet, and loaded; the
+    /// other model, if loaded, goes first (one in memory at a time).
+    fn load(&mut self, wanted: SpeechModel) -> bool {
+        match &self.model {
+            Some(m) if m.model() == wanted => return true,
+            Some(m) => {
+                info!("transcriber: {} unloaded for {wanted}", m.model());
+                self.model = None;
+            }
+            None => {}
         }
         let started = Instant::now();
         let shown = Cell::new(u64::MAX);
@@ -317,12 +339,12 @@ impl Worker {
             }
         };
         let loaded = models::ensure_vad(&progress)
-            .and_then(|()| models::ensure(&progress))
-            .and_then(|()| Transcriber::load(&models::parakeet_dir()));
+            .and_then(|()| models::ensure(wanted, &progress))
+            .and_then(|()| Transcriber::load(wanted, &models::dir(wanted)));
         match loaded {
             Ok(model) => {
                 info!(
-                    "transcriber: speech model ready in {:.1?} (from {})",
+                    "transcriber: {wanted} ready in {:.1?} (from {})",
                     started.elapsed(),
                     models::models_dir().display()
                 );
@@ -360,7 +382,8 @@ impl Worker {
         self.transcribe(rec_id, speaker, closed);
     }
 
-    /// Each closed segment through Parakeet, into its recording's pieces.
+    /// Each closed segment through the speech model, into its
+    /// recording's pieces.
     fn transcribe(&mut self, rec_id: u64, speaker: ClientId, closed: Vec<Segment>) {
         let (Some(model), Some(rec)) = (self.model.as_mut(), self.recs.get_mut(&rec_id)) else {
             return;
@@ -373,7 +396,7 @@ impl Worker {
         for seg in closed {
             rec.segments += 1;
             let started = Instant::now();
-            let heard = match model.transcribe(&seg.samples) {
+            let heard = match model.transcribe(&seg.samples, rec.language) {
                 Ok(t) => t,
                 Err(e) => {
                     rec.errors += 1;
@@ -387,12 +410,14 @@ impl Worker {
             // words (the log is not the transcript). With `logging.level:
             // info,server::recorder::transcribe=debug`, a gap in a
             // transcript shows as a stretch the voice detector never
-            // closed, or one Parakeet heard nothing in.
+            // closed, or one the model heard nothing in. Canary gives no
+            // word times: 0 words, with text, is a heard stretch.
             debug!(
-                "transcriber: recording {rec_id}: {:.1} s of speech at {:.1} s: {} words",
+                "transcriber: recording {rec_id}: {:.1} s of speech at {:.1} s: {} words, {} chars",
                 seg.samples.len() as f64 / f64::from(STT_RATE),
                 ms(voice.place(seg.start_sample, rate)) as f64 / 1000.0,
                 heard.words.len(),
+                heard.text.chars().count(),
             );
             if heard.text.is_empty() {
                 continue;

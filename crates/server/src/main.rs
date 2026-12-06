@@ -315,7 +315,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // The speech models live with the server's data, as the image puts
     // them (`RAMBLE_MODELS_DIR`): a server built and run by hand put
-    // 670 MB in the user's local data folder instead (P3-52). Set while
+    // up to 1 GB in the user's local data folder instead (P3-52). Set while
     // this is the only thread: nothing else reads the environment yet.
     if config.recording.transcribe && std::env::var_os("RAMBLE_MODELS_DIR").is_none() {
         let models = Path::new(&config.identity.dir).join("models");

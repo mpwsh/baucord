@@ -10,6 +10,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use ramble_core::{Language, SpeechModel};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,12 +55,59 @@ pub struct RecordingSettings {
     /// person said and when, with who talked over whom, as JSON, text
     /// and `WebVTT`, written to the recordings' spool and moved into
     /// `blobs/` beside the recording, kept as long as the recordings.
-    /// Speech to text runs on this server (Parakeet, about 670 MB
-    /// downloaded the first time into `RAMBLE_MODELS_DIR`, by default
-    /// `models/` in `identity.dir`, and about as much memory while
-    /// transcribing). Needs a server built with the `transcribe`
-    /// feature (the default).
+    /// Speech to text runs on this server, with `transcribe_model`,
+    /// downloaded the first time into `RAMBLE_MODELS_DIR` (by default
+    /// `models/` in `identity.dir`). Needs a server built with the
+    /// `transcribe` feature (the default).
     pub transcribe: bool,
+    /// The speech model transcripts are made with:
+    ///
+    /// - `parakeet` (the default): about 670 MB on disk and about as
+    ///   much memory while transcribing. Works out the language of
+    ///   each stretch of speech itself, and gives each word's time.
+    /// - `canary`: about 1 GB on disk and about 1.7 GB of memory,
+    ///   slower. Told the language spoken (`transcribe_language`) and
+    ///   holds to it, which helps where Parakeet drifts into English
+    ///   (short phrases, strong accents). No word times: a piece of a
+    ///   transcript is timed by where the speech started and stopped.
+    pub transcribe_model: SpeechModel,
+    /// The language spoken in recordings, as its two-letter code (`es`,
+    /// `en`, `de`…; the 25 European languages both models know). Needed
+    /// with `canary`; not allowed with `parakeet`, which can't be told.
+    pub transcribe_language: Option<Language>,
+}
+
+/// What a recording's transcript is made with: the model, and the
+/// language it is told (`None` for one that detects it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Speech {
+    pub model: SpeechModel,
+    pub language: Option<Language>,
+}
+
+impl Speech {
+    /// What the transcript's JSON says made it.
+    #[must_use]
+    pub fn label(self) -> String {
+        match (self.model, self.language) {
+            (SpeechModel::Canary, Some(lang)) => {
+                format!("canary-1b-v2 int8, told {lang} (ramble-core)")
+            }
+            (SpeechModel::Canary, None) => "canary-1b-v2 int8 (ramble-core)".to_string(),
+            _ => "parakeet-tdt-0.6b-v3 int8 (ramble-core)".to_string(),
+        }
+    }
+}
+
+impl RecordingSettings {
+    /// What recordings are transcribed with; `None` when they aren't.
+    #[must_use]
+    pub fn speech(&self) -> Option<Speech> {
+        self.transcribe.then_some(Speech {
+            model: self.transcribe_model,
+            language: self.transcribe_language,
+        })
+    }
 }
 
 impl Default for RecordingSettings {
@@ -72,6 +120,8 @@ impl Default for RecordingSettings {
             total_cap_gb: 10,
             retain_days: 30,
             transcribe: false,
+            transcribe_model: SpeechModel::Parakeet,
+            transcribe_language: None,
         }
     }
 }
@@ -450,6 +500,28 @@ impl Config {
                 protocol::recording::MAX_RECORDING_MINUTES
             ));
         }
+        // Checked whether or not `transcribe` is on, so turning it on
+        // later never meets a setting that was wrong all along.
+        match (
+            rec.transcribe_model.takes_language(),
+            rec.transcribe_language,
+        ) {
+            (true, None) => {
+                return Err(format!(
+                    "recording.transcribe_language is missing — {} is told the language \
+                     spoken: add its two-letter code (es, en, de…)",
+                    rec.transcribe_model
+                ));
+            }
+            (false, Some(lang)) => {
+                return Err(format!(
+                    "recording.transcribe_language: {lang} — {} detects the language and \
+                     can't be told it: remove the key, or set transcribe_model: canary",
+                    rec.transcribe_model
+                ));
+            }
+            _ => {}
+        }
         if self.persistence.write_queue == 0 {
             return Err("persistence.write_queue must be at least 1".to_string());
         }
@@ -714,6 +786,73 @@ mod tests {
             user_limit: None,
         });
         config.validate_policy().expect("AFK channel present");
+    }
+
+    fn with_speech(model: SpeechModel, language: Option<Language>) -> Config {
+        let mut config = Config::default();
+        config.recording.transcribe_model = model;
+        config.recording.transcribe_language = language;
+        config
+    }
+
+    #[test]
+    fn canary_without_a_language_is_rejected() {
+        let err = with_speech(SpeechModel::Canary, None)
+            .validate_policy()
+            .expect_err("canary is told the language");
+        assert!(err.contains("transcribe_language is missing"), "{err}");
+    }
+
+    #[test]
+    fn a_language_for_parakeet_is_rejected() {
+        let err = with_speech(SpeechModel::Parakeet, Some(Language::Es))
+            .validate_policy()
+            .expect_err("parakeet can't be told");
+        assert!(err.contains("detects the language"), "{err}");
+    }
+
+    #[test]
+    fn canary_with_a_language_passes() {
+        with_speech(SpeechModel::Canary, Some(Language::Es))
+            .validate_policy()
+            .expect("canary told spanish is valid");
+    }
+
+    #[test]
+    fn the_speech_choice_reads_from_yaml() {
+        let config: Config = serde_yaml::from_str(
+            "recording:\n  transcribe: true\n  transcribe_model: canary\n  transcribe_language: es\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            config.recording.speech(),
+            Some(Speech {
+                model: SpeechModel::Canary,
+                language: Some(Language::Es),
+            })
+        );
+    }
+
+    #[test]
+    fn a_language_the_models_do_not_know_fails_to_parse() {
+        let parsed: Result<Config, _> = serde_yaml::from_str(
+            "recording:\n  transcribe_model: canary\n  transcribe_language: ja\n",
+        );
+        assert!(parsed.is_err(), "ja is not one of the 25");
+    }
+
+    #[test]
+    fn recordings_without_transcripts_have_no_speech() {
+        assert_eq!(Config::default().recording.speech(), None);
+    }
+
+    #[test]
+    fn the_transcript_names_the_model_and_the_language_it_was_told() {
+        let speech = Speech {
+            model: SpeechModel::Canary,
+            language: Some(Language::Es),
+        };
+        assert_eq!(speech.label(), "canary-1b-v2 int8, told es (ramble-core)");
     }
 
     #[test]
