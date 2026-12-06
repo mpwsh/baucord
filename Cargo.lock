@@ -5701,8 +5701,8 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ramble-core"
-version = "0.3.1"
-source = "git+https://github.com/mpwsh/ramble?rev=a12acd2599b343b47ab3bd1ee9e006c31e1841c8#a12acd2599b343b47ab3bd1ee9e006c31e1841c8"
+version = "0.4.0"
+source = "git+https://github.com/mpwsh/ramble?rev=7c9dffb0174ae4f1a6a439226ee0c1dc3fe44f79#7c9dffb0174ae4f1a6a439226ee0c1dc3fe44f79"
 dependencies = [
  "dirs",
  "log",
