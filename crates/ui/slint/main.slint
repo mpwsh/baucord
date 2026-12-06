@@ -17,7 +17,7 @@ import { IconSet, IconDisplay } from "@lucide";
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
-import { State, Logic, StageTile, Phase, UserRow, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry } from "globals.slint";
+import { State, Logic, ChatSelect, StageTile, Phase, UserRow, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry } from "globals.slint";
 import { ConnectView } from "connect.slint";
 import { StartupView } from "startup.slint";
 import { Sidebar } from "sidebar.slint";
@@ -30,7 +30,7 @@ import { StreamViewerWindow, StreamViewerPanel } from "viewer.slint";
 
 import { BaucordTray, TrayPerson } from "tray.slint";
 
-export { SettingsState, SettingsLogic, StreamViewerWindow, BaucordTray, TrayPerson, State, Logic, Tr, Theme, Phase, UserRow, StageTile, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry }
+export { SettingsState, SettingsLogic, StreamViewerWindow, BaucordTray, TrayPerson, State, Logic, ChatSelect, Tr, Theme, Phase, UserRow, StageTile, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry }
 export { AdminState, AdminLogic, AdminUserRow, AdminRoleRow, AdminRestrictionRow, AdminInviteRow, AdminChannelRow, AdminBlobRow, AdminAuditRow }
 
 /// The strip between two columns (1.5): a step lighter than the

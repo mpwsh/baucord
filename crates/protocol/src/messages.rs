@@ -1472,7 +1472,7 @@ pub enum ServerMessage {
     /// inbox's second line.
     ConversationPreviews { previews: Vec<DmPreview> },
 
-    // ── 1.6.0: transcripts (feature bit `TRANSCRIPTS`) ──────────────
+    // ── 1.7.0: transcripts (feature bit `TRANSCRIPTS`) ──────────────
     /// A recording's transcript, from Server: when it is written (after
     /// `RecordingReady`, maybe long after), and for each recording
     /// listed in `Recordings` that has one, right after it. Only to the

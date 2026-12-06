@@ -511,7 +511,7 @@ impl ChatServer {
         }
     }
 
-    /// A recording's transcript is in the blob store (1.6.0): recorded,
+    /// A recording's transcript is in the blob store (1.7.0): recorded,
     /// fetchable by the recording's people alone, and sent to those
     /// online. A recording whose WAV never came (it failed) keeps its
     /// transcript's rows, listed to nobody.
@@ -681,7 +681,7 @@ impl ChatServer {
                 })
             })
             .collect();
-        // Each listed recording's transcript first (1.6.0): the app
+        // Each listed recording's transcript first (1.7.0): the app
         // keeps it until the recording's card comes, and shows it right
         // under it.
         for msg in &transcripts {

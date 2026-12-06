@@ -212,7 +212,7 @@ pub fn promote_current_thread(_buffer_frames: u32, _sample_rate: u32) -> Option<
 }
 
 /// No-op on platforms without a real-time path. iOS has one since
-/// 1.6.0: its workers were the only ones left at default priority, the
+/// 1.7.0: its workers were the only ones left at default priority, the
 /// audio session raising only the device's own thread (P2-26).
 #[cfg(not(any(
     windows,

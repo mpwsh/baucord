@@ -51,7 +51,7 @@ pub struct RecordingSettings {
     /// Files are deleted this many days after recording; 0 keeps them
     /// forever.
     pub retain_days: u32,
-    /// Also write a transcript of each recording (1.6.0): what each
+    /// Also write a transcript of each recording (1.7.0): what each
     /// person said and when, with who talked over whom, as JSON, text
     /// and `WebVTT`, written to the recordings' spool and moved into
     /// `blobs/` beside the recording, kept as long as the recordings.
@@ -229,6 +229,8 @@ pub struct LimitSettings {
     pub max_cameras_per_channel: usize,
     /// Chat messages longer than this (bytes) are truncated. At most
     /// [`MAX_CHAT_BYTES_LIMIT`]: one message must fit a history page.
+    /// 4000 since 1.7.0 (2000 before): the apps send up to 1000
+    /// characters, and a character can take four bytes.
     pub max_chat_bytes: usize,
     /// Per-client *transfer* budget: KiB of accepted uploads — files,
     /// pictures, and the legacy chat-image relay — per sliding minute.
@@ -671,7 +673,7 @@ impl Default for LimitSettings {
             max_sharers: 8,
             max_viewers_per_stream: 16,
             max_cameras_per_channel: 12,
-            max_chat_bytes: 2000,
+            max_chat_bytes: 4000,
             // 4 MiB/min per client (four full-size images or a pile of
             // stickers), 16 MiB/min for the room — bursty enough for a
             // meme volley, bounded enough that a handful of spammers

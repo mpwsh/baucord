@@ -4,7 +4,7 @@ baucord is a voice, text, screen-sharing and camera app in Rust: a
 self-hosted relay server (QUIC; it mixes voice only to record it), a desktop client for Windows,
 macOS and Linux, and clients for Android and iPhone that run the same
 Rust engine and the same Slint UI. It is in daily use: 1.5.2 is the
-latest release and 1.6.0 (transcripts of recordings, the 2026-11
+latest release and 1.7.0 (transcripts of recordings, the 2026-11
 review's fixes) is next, CHANGELOG.md; desktop users on the in-app updater (macOS as
 `baucord.app` in a disk image from the next release), Android as a
 sideloaded APK and on Play's internal test, iPhone on TestFlight,
@@ -151,7 +151,7 @@ The full list is SESSION-GUIDE §4; these break things when forgotten:
 
 ## 5. Where things stand (2026-12-03)
 
-- **Version 1.6.0** in the crates (released: 1.5.2; 1.6.0 adds
+- **Version 1.7.0** in the crates (released: 1.5.2; 1.7.0 adds
   transcripts of recordings and the fixes of the 2026-11 review,
   CHANGELOG.md); the crate map is SESSION-GUIDE §2, the list of what
   each release carried SESSION-GUIDE §3 and CHANGELOG.md.

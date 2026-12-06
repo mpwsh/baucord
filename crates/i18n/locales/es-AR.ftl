@@ -361,10 +361,6 @@ error-lost-restart = El servidor se está reiniciando.
 error-lost-full = El servidor está lleno en este momento.
 
 # ── Historial, progreso, canales (spec §5, §6, §9) ───────────────────────
-chat-history-loaded = { $count } mensaje(s) anteriores{ $more ->
-    [yes] ; /history carga más
-   *[no] .
-}
 chat-history-unavailable = El historial no está disponible ahora; probá de nuevo en { $secs } s.
 chat-edited-mark = (editado)
 chat-deleted-placeholder = Mensaje borrado

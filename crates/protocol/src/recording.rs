@@ -115,7 +115,7 @@ impl RecordingDenyReason {
     }
 }
 
-/// One file of a recording's transcript (1.6.0): the JSON (every word's
+/// One file of a recording's transcript (1.7.0): the JSON (every word's
 /// time, for programs and LLMs), the text (one line per turn) or the
 /// `WebVTT` captions. A blob only the recording's recipients may fetch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

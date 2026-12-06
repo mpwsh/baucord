@@ -202,6 +202,23 @@ export struct ServerRow { name: string, address: string, is-default: bool }
 
 // ── State (host → UI) ───────────────────────────────────────────────────
 
+/// Messages picked by dragging across them in the chat (1.7.0, desktop).
+/// The host feeds the pointer from the window's raw events, since a
+/// press on a message's text belongs to that text: `pressed` while the
+/// left button is down, `pointer-x/y` in window coordinates. The rows
+/// set `anchor` (the row pressed) and `focus` (the row under the
+/// pointer); once they differ the pick is `active`: those rows are
+/// highlighted and Ctrl/Cmd+C copies their text, without names or
+/// times. A new press, Escape or a change of conversation drops it.
+export global ChatSelect {
+    in-out property <bool> pressed;
+    in-out property <length> pointer-x;
+    in-out property <length> pointer-y;
+    in-out property <int> anchor: -1;
+    in-out property <int> focus: -1;
+    in-out property <bool> active;
+}
+
 export global State {
     in property <Phase> phase: Phase.connect;
 
@@ -299,11 +316,14 @@ export global State {
     in property <[ChatRow]> chat;
     in-out property <string> draft;
     /// `app_core::chat::MAX_MESSAGE_CHARS`, set by the host at startup.
-    in property <int> max-chars: 400;
+    in property <int> max-chars: 1000;
     /// Older pages exist on the server (History.more): the "load
     /// earlier" control appears at the top of the list.
     in property <bool> history-more: false;
     in property <bool> history-loading: false;
+    /// The general chat's replay is still arriving after a connect:
+    /// the chat waits behind a spinner (`begin_chat_settling`).
+    in property <bool> chat-settling: false;
     /// The composer is rewriting one of our messages (Enter saves,
     /// Escape restores the draft).
     in property <bool> editing: false;

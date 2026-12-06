@@ -10,7 +10,7 @@
 //! never wakes. A full packet queue drops and counts — voice is never
 //! delayed for a recording.
 //!
-//! A recording opened with `transcribe` (1.6.0, feature `transcribe`)
+//! A recording opened with `transcribe` (1.7.0, feature `transcribe`)
 //! also hands each speaker's decoded audio to the transcriber thread
 //! ([`transcribe`]), which this thread starts with the first one; its
 //! queue is unbounded, so a transcript is late rather than incomplete.
@@ -41,7 +41,7 @@ pub fn spool_path(spool: &Path, rec_id: u64) -> PathBuf {
     spool.join(format!("{rec_id}.wav.part"))
 }
 
-/// What a transcript needs from the tick at the end (1.6.0): who was
+/// What a transcript needs from the tick at the end (1.7.0): who was
 /// there by name, and where its files go.
 #[derive(Debug, Clone)]
 pub struct TranscriptOrder {
@@ -98,7 +98,7 @@ pub enum RecEvent {
     WriteFailed { rec_id: u64, error: String },
     /// Nothing could be made of it.
     Failed { rec_id: u64, error: String },
-    /// Its transcript is in the blob store (1.6.0).
+    /// Its transcript is in the blob store (1.7.0).
     Transcript {
         rec_id: u64,
         files: Vec<protocol::recording::TranscriptFile>,

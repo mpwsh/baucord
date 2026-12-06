@@ -18,8 +18,10 @@ pub const MAX_ROWS: usize = 500;
 /// what arrives while they read, still bounded.
 pub const HELD_MAX_ROWS: usize = 4 * MAX_ROWS;
 
-/// Character cap for an outgoing message (matches the wire check).
-pub const MAX_MESSAGE_CHARS: usize = 400;
+/// Character cap for an outgoing message (1.7.0; 400 before). Four
+/// bytes a character at most, 4000: within the wire's
+/// `MAX_CHAT_TEXT_BYTES` (4096) and a 1.7.0 server's `max_chat_bytes`.
+pub const MAX_MESSAGE_CHARS: usize = 1000;
 
 /// Messages from one author closer than this are one run: the first
 /// carries the picture and the name, the rest only their body.

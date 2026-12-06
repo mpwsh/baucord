@@ -65,7 +65,7 @@ options are nightly-only (a stable `cargo fmt` applies the rest).
   `cargo test -p protocol -p transport -p server` (86, 45 and 51 + 88
   e2e on 2026-10-09, all green), plus `-p audio`, `-p client`,
   `-p app-core`, `-p i18n` as touched.
-- **The server's transcription (1.6.0, feature `transcribe`)** pulls in
+- **The server's transcription (1.7.0, feature `transcribe`)** pulls in
   ONNX Runtime through `ort`, whose build script downloads a prebuilt
   library from `cdn.pyke.io` — which the sandbox's proxy refuses. Here:
   `pip download --no-deps onnxruntime==1.24.2` (the version ort
@@ -312,7 +312,7 @@ otherwise).
   (block, report, erase), and since 1.5 `cameras`, `recording`,
   `clocks` and `downloads`; `relay.rs` (voice and video fan-out);
   `recorder/` (1.5: a thread that mixes a channel's voice into a WAV,
-  `mix.rs`, `wav.rs`; 1.6.0: `transcribe.rs`, `transcript.rs`); the
+  `mix.rs`, `wav.rs`; 1.7.0: `transcribe.rs`, `transcript.rs`); the
   persistence thread in `persistence/` (`store.rs` is SQLite, the CLI
   helpers `cli_*` live there too); `main.rs` is the CLI; migrations
   in `persistence/migrations/` (`0001`…`0009`; `0007_drop_unused.sql`
@@ -330,7 +330,7 @@ otherwise).
   envelopes (`op`/`t`/`d`, README.md §2); `ws.rs` the WebSocket
   listener and the hub (one thread per bot, tungstenite, asleep until
   a frame or an event: a second thread peeks the socket and wakes it,
-  1.6.0, P1-8); `voice.rs` the PCM → Opus pacer (one 20 ms frame per slot
+  1.7.0, P1-8); `voice.rs` the PCM → Opus pacer (one 20 ms frame per slot
   whatever the bot pushes); `net.rs` the UDP loop and reconnect, woken
   by a datagram to its own socket when a command arrives; `bot.rs` the
   library face (`Bot::connect` → the same session, loop and pacer on
@@ -424,7 +424,7 @@ otherwise).
 | 1.1.8 | Windows asks not to lower other apps while in voice (AEC-SPEC E11, the vendored `wasapi`); the phones open the microphone only in a voice room and unmuted (ANDROID-SPEC D53, IOS-SPEC D51); the APK on the website, named like the desktop zips (D55); the Android release workflow on maintained actions, with *Run workflow* able to rebuild a release (D54) |
 | 1.1.9 | phones keep up with a 60 fps stream (MOB-18: only the shown picture is converted, on several cores, into reused buffers; MediaCodec's pictures paced instead of dropped; a jitter buffer that holds a keyframe interval); stream audio through the call path on phones (MOB-12); the `viewing …` / `sharing …` stream logs; Settings → Debug → *Copy log*, and a clipboard on the phones; Windows audio that recovers from a device that came back (CLI-12, CLI-9); the video ladder reading a collapsed uplink (CLI-13); a quantizer floor after AMD keyframes too large to send (CLI-15); a stream's stereo mixed to mono on the phones without cancelling out-of-phase sound (ANDROID-SPEC D60) |
 | 1.2.0 | what the stores require of a chat app (bit `SAFETY` 17; PERSISTENCE-SPEC §12 S1): block (hidden messages and DMs, no voice, DMs refused both ways; Settings → Profile lists them), report a message or a person (the admin channel at once, the panel's Reports tab, `/reports`), delete my account (everything it posted, at once), the terms linked on the connect card ("by connecting you agree"), `Authors` (a lobby poster's name, and the looks of history authors and DM partners offline), the chat's stickiness by input with an "N new messages" pill (ANDROID-SPEC D66, `tools/chat-scroll-sim`), third-party notices (Settings → Licenses, `web/licenses.html`, `scripts/licenses.py`, refreshed by CI before every build and deploy; AboutSlint in About), long press for a chat row's menu on the phones; General's **Activity** view behind a header toggle, beside clear-chat (joins, leaves, moves, shares and device notices out of the conversation; memory only, this session, 200 lines — `app/activity.rs`); Android's foreground service `microphone` in a room and `specialUse` in the lobby (ANDROID-SPEC D63); files of a deleted account's DM conversations released; `web/terms.html`, `web/delete-account.html` |
-| 1.2.1 and later | CHANGELOG.md, release by release (1.2.1 2026-10-13, 1.5.0 2026-11-12, 1.5.1 2026-11-13, 1.5.2; 1.4.0 shipped inside 1.5.0; 1.6.0 is next) |
+| 1.2.1 and later | CHANGELOG.md, release by release (1.2.1 2026-10-13, 1.5.0 2026-11-12, 1.5.1 2026-11-13, 1.5.2; 1.4.0 shipped inside 1.5.0; 1.7.0 is next) |
 
 Memory-mode servers (persistence off) still use the legacy
 `ImageMessage` relay for pictures and refuse files.
@@ -1151,6 +1151,16 @@ Memory-mode servers (persistence off) still use the legacy
   `[patch.crates-io]` and kept out of the workspace (`exclude`): never
   `cargo fmt` or edit it beyond the patch, and re-apply the patch if
   the crate is upgraded (`third_party/wasapi/BAUCORD-PATCH.md`).
+- **`third_party/i-slint-renderer-skia` is Slint's Skia renderer
+  1.18.1 with one change** (`font_cache.rs`): Skia borrows a font's
+  bytes instead of copying the whole file to the heap, which cost
+  200 MB for Apple Color Emoji (BAUCORD-PATCH.md). Slint pins its
+  renderer exactly (`=1.18.1`): bump the copy with Slint, re-applying
+  the patch, or drop it once upstream stops copying.
+- **`third_party/i-slint-core` is Slint's core 1.18.1 with one fix**
+  (`textlayout/sharedparley.rs`): a click on any line of a wrapped link
+  opens it, not only on its last (BAUCORD-PATCH.md). Slint 1.19 has the
+  same fix; drop the copy when updating to it.
 - **Whatever the root `Cargo.toml` names by path must be in the
   Dockerfile.** Cargo reads every `[patch]` while it resolves, even for
   a crate that never uses it: the server image did not copy

@@ -33,7 +33,7 @@ resolver = "2"
 # nowhere else. It was eight manifests kept equal by hand (review P2-61).
 # Keep `version = "…"` at the start of its line: those readers match it.
 [workspace.package]
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -136,3 +136,13 @@ wasapi = { path = "third_party/wasapi" }
 nokhwa-bindings-macos = { path = "third_party/nokhwa-bindings-macos" }
 nokhwa-bindings-windows = { path = "third_party/nokhwa-bindings-windows" }
 nokhwa-bindings-linux = { path = "third_party/nokhwa-bindings-linux" }
+# Slint's Skia renderer 1.18.1, giving Skia a font's bytes where they
+# already are instead of copying the font's whole file to the heap: the
+# first emoji on macOS copied Apple Color Emoji, about 200 MB, held until
+# the app quit (third_party/i-slint-renderer-skia/BAUCORD-PATCH.md).
+# Drop this once upstream stops copying; bump it with Slint.
+i-slint-renderer-skia = { path = "third_party/i-slint-renderer-skia" }
+# Slint's core 1.18.1, a click on a wrapped link counting on every line
+# of it, not only the last (third_party/i-slint-core/BAUCORD-PATCH.md).
+# Slint 1.19 has the same fix: drop this with that update.
+i-slint-core = { path = "third_party/i-slint-core" }

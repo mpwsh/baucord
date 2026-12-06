@@ -1,4 +1,4 @@
--- baucord 1.6.0 schema, migration 9: a recording's transcript.
+-- baucord 1.7.0 schema, migration 9: a recording's transcript.
 --
 -- The transcriber writes a recording's transcript as three blobs (JSON,
 -- text, WebVTT captions) after its WAV; each holds one reference, its
@@ -35,5 +35,5 @@ WHERE EXISTS (SELECT 1 FROM roles WHERE role_id = 1 AND builtin = 1 AND icon = '
 UPDATE roles SET icon = '' WHERE role_id = 1 AND builtin = 1 AND icon = 'mic';
 
 -- The start-up recount of file references looks each file up among the
--- avatars: one scan of `users` per file without this (review 1.6.0, DB-10).
+-- avatars: one scan of `users` per file without this (review 1.7.0, DB-10).
 CREATE INDEX IF NOT EXISTS users_avatar ON users(avatar_blob) WHERE avatar_blob IS NOT NULL;

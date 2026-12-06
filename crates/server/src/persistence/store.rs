@@ -286,7 +286,7 @@ impl Sqlite {
             });
         }
         // An older schema is the server's to migrate, not a listing's:
-        // a 1.6.0 `server user list` migrated a database a 1.5.2 server
+        // a 1.7.0 `server user list` migrated a database a 1.5.2 server
         // was still running on, which then refused it at its next start
         // (P2, DB-12). An empty file is still made a database.
         if version > 0 && version < SCHEMA_VERSION {
@@ -802,7 +802,7 @@ impl Sqlite {
     /// # Errors
     /// `SQLite` failure.
     pub fn prune_recordings(&self, cutoff: WallMs) -> Result<PrunedRecordings, rusqlite::Error> {
-        // The WAVs and the transcripts' files (1.6.0), which go with
+        // The WAVs and the transcripts' files (1.7.0), which go with
         // their rows (ON DELETE CASCADE) and give their references up.
         let blobs: Vec<[u8; 32]> = {
             let mut stmt = self.conn.prepare(
@@ -3110,7 +3110,7 @@ pub struct RecordingState {
     pub access: HashMap<[u8; 32], std::collections::HashSet<UserId>>,
     /// Each finished recording's file.
     pub blob_of: HashMap<u64, [u8; 32]>,
-    /// Each transcribed recording's transcript files (1.6.0).
+    /// Each transcribed recording's transcript files (1.7.0).
     pub files_of: HashMap<u64, Vec<protocol::recording::TranscriptFile>>,
 }
 
@@ -3218,7 +3218,7 @@ impl Sqlite {
         tx.commit()
     }
 
-    /// A recording's transcript (1.6.0): its files join the blob store,
+    /// A recording's transcript (1.7.0): its files join the blob store,
     /// one reference each, the row here.
     ///
     /// # Errors
@@ -4124,7 +4124,7 @@ mod tests {
         assert_eq!(removed, 0);
     }
 
-    /// A transcript's files (1.6.0) are the recording's: its people may
+    /// A transcript's files (1.7.0) are the recording's: its people may
     /// fetch them, they count as references, and they go with it.
     #[test]
     fn a_transcript_belongs_to_its_recording() {

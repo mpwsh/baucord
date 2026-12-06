@@ -388,6 +388,10 @@ pub enum NetworkMessage {
         safety: bool,
         /// The server relays cameras (1.5, `features::CAMERA`).
         cameras: bool,
+        /// The general chat's last messages follow `Init` as one
+        /// `History` page (1.1, `features::HISTORY`): the UI waits for
+        /// them before it shows the chat.
+        history: bool,
     },
     /// The server presented `fingerprint`. `first_use` when we had no
     /// pin for this server (trust on first use): the app stores it on
@@ -733,7 +737,7 @@ pub enum NetworkMessage {
         items: Vec<protocol::recording::RecordingItem>,
         more: bool,
     },
-    /// A recording's transcript files (1.6.0).
+    /// A recording's transcript files (1.7.0).
     RecordingTranscript {
         rec_id: u64,
         files: Vec<protocol::recording::TranscriptFile>,
@@ -1877,6 +1881,10 @@ impl NetworkClient {
                     lobby: features::has(server_features, features::LOBBY),
                     safety: features::has(server_features, features::SAFETY),
                     cameras: features::has(server_features, features::CAMERA),
+                    history: features::has(
+                        features::negotiate(features::CLIENT_1_1, server_features),
+                        features::HISTORY,
+                    ),
                 });
             }
             ServerMessage::Refused { reason } => {

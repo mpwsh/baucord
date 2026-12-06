@@ -155,14 +155,9 @@ impl AppState {
             for (meta, body, edited) in &prepared {
                 self.push_message_here(meta, body, *edited);
             }
-            if !prepared.is_empty() {
-                let line = t!(
-                    "chat-history-loaded",
-                    "count" => prepared.len(),
-                    "more" => if more { "yes" } else { "no" }
-                );
-                self.push_system_here(&line);
-            }
+            // No "Loaded 50 messages" line under them any more: the
+            // spinner said it, and the line was the last of the burst.
+            self.nudge_chat_settling();
         }
     }
 
@@ -228,6 +223,8 @@ impl AppState {
     /// DM with `user`. A DM opens with its history fetched once and
     /// its unread cleared (`MarkRead`).
     pub(super) fn switch_conversation(&mut self, key: Option<client::UserId>) {
+        // Rows picked in the last conversation mean nothing in this one.
+        self.drop_picked_messages();
         // Any switch lands on a conversation, not General's activity.
         self.leave_activity_view();
         if key != self.session.chat.active_dm {

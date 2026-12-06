@@ -241,7 +241,7 @@ recording:                              # voice channel recording (1.5)
   max_concurrent: 2                     # recordings at once on the server
   total_cap_gb: 10                      # a start is refused at this much on disk
   retain_days: 30                       # 0 = keep recordings forever
-  transcribe: false                     # a transcript with each recording (1.6.0;
+  transcribe: false                     # a transcript with each recording (1.7.0;
                                         # the Docker image only)
 limits:
   max_sharers: 8                        # screen shares at once

@@ -4,7 +4,10 @@ What changed from one release to the next, for the people who run a
 baucord server and the people who use the apps. Releases before this
 file are summed up in SESSION-GUIDE.md §3 ("Shipped").
 
-## 1.6.0 (unreleased)
+## 1.7.0 (unreleased)
+
+No 1.6.0 was released: what was being readied as 1.6.0 ships as
+1.7.0.
 
 Transcripts of recordings. The database moves to schema 9, one way:
 back it up before you update the server (`server backup FILE.tar`).
@@ -26,7 +29,7 @@ back it up before you update the server (`server backup FILE.tar`).
   670 MB) into `models/` in the data folder (`RAMBLE_MODELS_DIR`). New
   wire message `RecordingTranscript` (feature bit `TRANSCRIPTS`); the
   database moves to schema 9 (`recording_files`), one way — take a
-  backup first. Apps older than 1.6.0 get the recording without its
+  backup first. Apps older than 1.7.0 get the recording without its
   transcript. Servers built with
   `--no-default-features` leave transcription out, as the server in
   the desktop zips is (ONNX Runtime needs glibc 2.38, past the Linux
@@ -45,7 +48,40 @@ back it up before you update the server (`server backup FILE.tar`).
   you share, how many watch your stream: what the channel list's
   status block and stream line say, which Channel view did not show.
 
+- **Messages can be 1000 characters long** (400 before). A 1.7.0
+  server keeps up to 4000 bytes of one (`limits.max_chat_bytes`, 2000
+  before), room for 1000 characters of any script or emoji; a server
+  whose config still says 2000 cuts the longest ones short, so raise
+  it there too.
+- **Pick several messages by dragging across them** (desktop): press
+  on a message and drag over the others; they are highlighted, and
+  Ctrl+C (Cmd+C on a Mac) copies their text, one message a line,
+  without names or times. A drag inside one message still selects its
+  text as before; Escape, a click or another conversation drops the
+  pick.
+
 ### Fixed
+
+- **A link opens wherever it is clicked.** A link that wrapped onto a
+  second line opened only from its last line, and some only from their
+  end: Slint 1.18 checked the click against the link's last box only
+  (a patched copy of Slint's core, `third_party/i-slint-core`, until
+  Slint 1.19, which has the same fix).
+
+- **Connecting no longer scrolls 50 old messages past you.** The chat's
+  last messages arrive right after a connect, and the list showed them
+  landing and being measured, the view jumping through them. The chat
+  now waits behind a spinner until they and their file cards are in
+  (300 ms with nothing more, 3 s at most), then shows at its newest
+  message. The "N earlier messages shown" line under them is gone.
+
+- **Emoji no longer cost 200 MB on a Mac.** The first emoji drawn —
+  opening the emoji palette, or a message with one — made the app copy
+  the system's whole color emoji font into its memory, about 200 MB on
+  macOS (10 on Windows and Linux), and keep it until it quit. The app
+  now draws from the font where the system already keeps it: the
+  palette costs a few MB. (A patched copy of Slint's Skia renderer,
+  `third_party/i-slint-renderer-skia`.)
 
 - **The REC label stays up while a recording runs.** Whenever the
   channel list changed during a recording — a channel made, edited or
