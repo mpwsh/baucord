@@ -24,10 +24,12 @@ from any 1.x version opens.
   a card under it: microphone, sound, camera, share and leave where you
   are, whatever you are looking at. The typeface is Open Sans. On Linux,
   `BAUCORD_SYSTEM_TITLEBAR=1` brings the system's title bar back.
-- **Settings → Appearance.** Graphite or Black, a highlight colour, and
-  the text size.
-- **Channel view** shows everyone as equal squares, cameras first, and
-  whoever speaks comes into sight; the rest wait under "+N more". A click
+- **Settings → Appearance.** Graphite or Black, a highlight colour
+  (Cobalt to begin with), and the text size.
+- **Channel view** fills the window with equal squares, as many as fit.
+  In a bigger call the ones shown are the last who spoke, and a small "+2
+  more" counts the rest. Tiles stay where they are: someone hidden who
+  speaks takes the place of whoever has been quiet the longest. A click
   on the tile of someone sharing opens their stream.
 - **Settings apply as you change them**, with Undo. There is no Save.
 - **The keyboard reaches everything on the desktop.** Tab goes through
@@ -64,8 +66,12 @@ from any 1.x version opens.
   cuts the longest ones short: raise it there too.
 - **Pick several messages by dragging across them** (desktop) and copy
   their text with Ctrl+C (Cmd+C on a Mac), one message a line.
-- **"Connected · 35 ms"** under the call says how the link is doing.
+- **Record is a button on your channel's row** in the list, and REC takes
+  its place while it records.
+- **"Connected · 35 ms"** over the call says how the link is doing.
   Point at it for the rest: audio delay, up and down, CPU and memory.
+- **Stretch**, in a stream's window, gives the picture the window's
+  shape, with nothing cut off and no bands beside it.
 - **Clear log undoes** instead of asking for a second click.
 
 ### Changed
@@ -96,6 +102,9 @@ from any 1.x version opens.
 
 ### Fixed
 
+- **A stream brought back to the front plays on.** One opened again while
+  its window was minimized or behind another could stay on its last
+  picture.
 - **`/revoke` never leaves someone with no role**, nor strips someone
   offline of all of theirs.
 - **A picture goes to the conversation you picked it for**, even if the

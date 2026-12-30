@@ -24,6 +24,9 @@ export global WindowLogic {
     in-out property <Chrome> chrome: Chrome.none;
     in-out property <bool> maximized: false;
     callback drag();
+    /// Something in the strip takes drags of its own, while true: macOS
+    /// moves a window by anything in its title bar.
+    callback pin(on: bool);
     callback zoom();
     callback minimize();
     callback close();

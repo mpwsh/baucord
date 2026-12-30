@@ -10,3 +10,4 @@
 - **Phone pictures are 640x480 and upright when they leave the camera.** The wire has no rotation. `video::upright`, `PHONE_SHORT_SIDE`
 - **The free part of a platform codec goes in a module of its own, with host tests.** It is the only part that runs off the phone. `video::yuv`, `video::held`, `video::annexb`, `video::upright`
 - **One summary line per stream every 5 s; no line per frame.** A timing warning on a slow machine was 60 lines a second. A new measurement goes into those lines, a new line only on a change of state. `client::viewlog`
+- **A viewer goes unseen only on the system's word.** macOS and Windows say when a window is covered, minimized or back. Asking again as frames arrive caught a window still on its way back, and the stream stopped with no event left to start it. A closed viewer says nothing more. `Sight`, `Known`

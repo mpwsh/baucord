@@ -153,9 +153,6 @@ impl AppState {
         for i in (wanted..current).rev() {
             self.users_model.remove(i);
         }
-        self.main
-            .global::<State>()
-            .set_users_count_label(t!("users-count", "count" => self.session.users.len()).into());
         // Channel view follows the roster (1.5).
         self.rebuild_stage();
         // The inbox says where each person is.

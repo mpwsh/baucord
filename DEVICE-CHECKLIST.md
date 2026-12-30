@@ -84,6 +84,14 @@ here was run on Windows, macOS, a phone, or with a screen reader.
 - [ ] The icon in the Dock, in light, dark and tinted looks on macOS 26 →
   no grey plate.
 - [ ] The microphone dot in the menu bar → only in a channel.
+- [ ] Drag the channel list's right edge from the title strip → the list
+  resizes and the window stays. Drag the strip itself after → the window
+  moves.
+- [ ] The three window buttons → at the middle of the strip, level with
+  the title, in the main window and in a stream's; still there after a
+  resize, a zoom, full screen and back, and another app in front. The
+  buttons in the strip (invite, new channel) take a click at their top
+  edge.
 - [ ] Reduce motion on → nothing slides.
 
 ### 0.5 Linux
@@ -105,8 +113,14 @@ here was run on Windows, macOS, a phone, or with a screen reader.
 - [ ] Change the theme and the highlight with a stream window open → it
   changes too.
 - [ ] Change a setting, press Undo; change another, quit, start → kept.
-- [ ] Ten people in a channel, six with cameras → cameras first, whoever
-  speaks comes into sight, the tiles stay square at every window size.
+- [ ] Ten people in a channel and a window with room for eight → eight
+  squares and "+2 more". One of the two speaks for a second → they take
+  the place of whoever has been quiet the longest, and no other tile
+  moves. Make the window bigger and smaller → squares at every size.
+- [ ] Watch a stream, then minimize its window, cover it with another, or
+  leave it in view, and click Watching or Live again, ten times each →
+  the window comes to the front and the picture moves within a second.
+- [ ] Close a stream and watch it again at once, ten times → it plays.
 - [ ] A 2,000-character message → folds, opens, copies whole.
 - [ ] Drag across messages, Ctrl/Cmd+C → their text, one a line.
 - [ ] With more than 50 recordings, scroll to the top of Server → older

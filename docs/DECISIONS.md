@@ -40,6 +40,11 @@ Ids `V1` on. Decided with the owner on 29 December 2026; the design is
 | V13 | A server that keeps V3 says so with a bit of its own. Against one without it the app shows the older notice, that whoever joins is recorded too | standing | `features::FIXED_RECORDINGS` |
 | V14 | Admin opens for whoever holds a permission one of its sections needs, and lists those sections | standing | `adminui::SECTIONS` |
 | V15 | `/grant` adds a role and `/revoke` takes one away; neither touches the others | standing | `role_change` |
+| V16 | A call too big for the window shows the people heard last. A tile keeps its place; only the one quiet the longest gives theirs up, and not within three seconds of speaking | standing; replaces cameras first and speakers for three seconds | `app_core::stage` |
+| V17 | A stream's window has our microphone and headphones and nothing else of the call | standing; amends IOS D43 | `viewer.slint` |
+| V18 | Record is on the channel's row, where REC then is | standing | `RecordBtn` |
+| V19 | Cobalt is the highlight to begin with, for a new install and for a settings file from before 2.0 | standing | `Highlight` |
+| V20 | In a window the fill button stretches the picture; a phone's still cuts its edges. Zooming in is the wheel's and the pinch's | standing; amends ANDROID D41, IOS D33 for the desktop | `viewer.slint`, `stretched` |
 
 ## Android
 
@@ -172,7 +177,7 @@ D1 to D13 are IOS-SPEC §1.
 | IOS D40 | Half-drawn glyphs: a switch to find the cause, no workaround | standing, open | `BAUCORD_RENDERER` |
 | IOS D41 | Worker threads sleep when there is nothing to do | amended by IOS D57, D64 | `inbound_wake` |
 | IOS D42 | Nothing is drawn in the background | amended by IOS D57, D64 | `set_host_visible` |
-| IOS D43 | Your own microphone and headphones on the stream page | standing; ANDROID D44 | `set_self_audio` |
+| IOS D43 | Your own microphone and headphones on the stream page | amended by V17; ANDROID D44 | `set_self_audio` |
 | IOS D44 | Pinch to zoom the stream | standing | `pinch-from-touch` |
 | IOS D45 | The screen stays on while a stream is watched | standing | `keep_screen_on` |
 | IOS D46 | The status bar is a floor for the top inset | standing | `insets.rs` |

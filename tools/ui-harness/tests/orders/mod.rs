@@ -6,16 +6,18 @@
 //! names the data brings (`src/screens.rs`). A list is one stop, by the
 //! name of its current row.
 
-/// The channel list's column: its header, the list, the call, the link.
+/// The channel list's column: its header, the list with the button of
+/// its current row, the link, the call.
 const LIST: &[&str] = &[
     "@invite-people",
     "@channel-new",
     "Lounge",
+    "@recording-start",
+    "Good, 18 ms",
     "@mute",
     "@deafen",
     "@share-screen",
     "@leave-call",
-    "Good, 18 ms",
 ];
 
 /// The conversation: the history, and what a message is written with.
@@ -76,6 +78,7 @@ pub fn order(screen: &str, phone: bool) -> Vec<&'static str> {
             "@admin-title",
             "@settings",
             "Lounge",
+            "@recording-start",
             "@channel-new",
             "Lounge",
             "@mute",
@@ -159,13 +162,10 @@ pub fn order(screen: &str, phone: bool) -> Vec<&'static str> {
             "@viewer-camera-hide",
             "@mute",
             "@deafen",
-            "@share-screen",
-            "@camera-on",
-            "@leave-call",
             "@viewer-stream-mute",
             "@viewer-stream-volume",
             "@viewer-camera-hide",
-            "@viewer-fill",
+            "@viewer-stretch",
             "@viewer-fullscreen",
             "@stop-watching",
         ]],
@@ -173,7 +173,6 @@ pub fn order(screen: &str, phone: bool) -> Vec<&'static str> {
             "@viewer-camera-move",
             "@mute",
             "@deafen",
-            "@leave-call",
             "@viewer-stream-mute",
             "@viewer-stream-volume",
             "@viewer-camera-hide",

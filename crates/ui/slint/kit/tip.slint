@@ -52,7 +52,7 @@ export component TipLayer inherits Rectangle {
         }
     }
     Timer {
-        interval: 400ms;
+        interval: 600ms;
         running: root.text != "" && !root.dwelled && !root.warm;
         triggered => {
             root.dwelled = true;

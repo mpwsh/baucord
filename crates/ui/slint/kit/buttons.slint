@@ -105,6 +105,8 @@ export component ToolIcon inherits Pressable {
     /// `on` fills with the highlight, not only a softer ground.
     in property <bool> fill-on: false;
     in property <int> count: 0;
+    /// The icon at rest.
+    in property <color> ink: Theme.text-dim;
     property <bool> filled: root.state == ToolState.on && root.fill-on;
 
     tip: root.name;
@@ -136,7 +138,7 @@ export component ToolIcon inherits Pressable {
             : root.filled ? Theme.on-highlight
             : root.state == ToolState.off-danger ? Theme.danger
             : root.state == ToolState.on || root.hovered ? Theme.strong
-            : Theme.text-dim;
+            : root.ink;
     }
     if root.count > 0 : CountBubble {
         x: root.width / 2 + 2px;

@@ -64,23 +64,14 @@ export component LeaveBtn inherits CallButton {
     clicked => { Logic.hang-up(); }
 }
 
-/// Whether someone may record here, or stop the recording.
-export global RecordGate {
-    out property <bool> shown: State.stage-recording ? State.stage-can-stop : State.stage-can-record;
-}
-
+/// Starts recording a channel; once it does, `RecMark` is in its place.
 export component RecordBtn inherits ToolIcon {
-    icon: State.stage-recording ? IconSet.CircleStop : IconSet.CircleDot;
-    state: State.stage-recording ? ToolState.off-danger : ToolState.rest;
-    name: State.stage-recording ? Tr.recording-stop : Tr.recording-start;
-    tip-below: true;
-    clicked => {
-        if (State.stage-recording) {
-            Logic.channel-stop-recording(State.stage-channel);
-        } else {
-            Logic.channel-start-recording(State.stage-channel);
-        }
-    }
+    in property <int> channel-id;
+    size: Theme.touch ? Theme.target : 28px;
+    icon: IconSet.CircleDot;
+    ink: Theme.danger;
+    name: Tr.recording-start;
+    clicked => { Logic.channel-start-recording(root.channel-id); }
 }
 
 /// REC, for whoever is being recorded. For someone who may end it, it is
@@ -273,8 +264,8 @@ component Reading inherits HorizontalLayout {
 /// or the keyboard is on it, where Enter puts them away and brings them
 /// back; on a phone a tap does.
 ///
-/// They are drawn by `LinkDetails`, over the window: the line is inside
-/// the channel list, which the pane beside it would cover.
+/// They are drawn over the line by `LinkDetails`, which is over the
+/// whole window: a narrow channel list has not the width for them.
 export component LinkLine inherits Pressable {
     property <bool> open: false;
     property <bool> put-away: false;
@@ -299,8 +290,8 @@ export component LinkLine inherits Pressable {
     // The numbers are only worked out while they can be read.
     changed shown => {
         Logic.link-details-shown(root.shown);
-        LinkSpot.x = root.absolute-position.x + (Theme.touch ? Theme.gap-md : root.width + Theme.gap-sm);
-        LinkSpot.bottom = root.absolute-position.y + root.height;
+        LinkSpot.x = root.absolute-position.x;
+        LinkSpot.bottom = root.absolute-position.y - Theme.gap-xs;
         LinkSpot.shown = root.shown;
     }
     HorizontalLayout {
@@ -318,7 +309,8 @@ export component LinkLine inherits Pressable {
     }
 }
 
-/// Where `LinkLine` wants its details, in window coordinates.
+/// Where `LinkLine` wants its details, in window coordinates: their left
+/// and their foot.
 global LinkSpot {
     in-out property <bool> shown: false;
     in-out property <length> x;

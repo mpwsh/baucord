@@ -9,8 +9,8 @@
 // canvas, no global-redraw concerns.
 //
 // A title strip names the stream (who is sharing, Live, its numbers)
-// and one bar over the picture's foot holds every control: the call's
-// five, then the stream's own. In a window both are always there, the
+// and one bar over the picture's foot holds every control: our own
+// microphone and headphones, then the stream's own. In a window both are always there, the
 // strip over the picture and the bar on it. Full screen, and on a phone,
 // both float on the picture and go after five seconds without the
 // pointer, to come back on a move, a tap or a Tab; never while something
@@ -24,7 +24,8 @@
 // double-tap or the bar's zoom button toggles between fitting the
 // whole picture and filling the screen with it, cropping its edges —
 // a 4:3 or 16:9 stream on a 19.5:9 phone otherwise leaves bands
-// (ANDROID-SPEC.md D41, IOS-SPEC.md D33).
+// (ANDROID-SPEC.md D41, IOS-SPEC.md D33). In a window the same button
+// stretches the picture to the window's shape, as a 4:3 game is played.
 //
 // A phone held upright with its rotation locked can still watch in
 // landscape: the bar's Rotate button turns the picture and its chrome a
@@ -38,8 +39,8 @@
 // zooms where the pointer is, + / - / 0 from the keyboard; zoomed, one
 // finger or the mouse drags it around. A button top-right says how far
 // and takes it back to the whole picture, as does a double-tap. The
-// bar carries the call's controls (D43): watching full screen, nobody
-// should have to leave to mute, to share or to hang up.
+// bar carries mute and deafen (D43): watching full screen, nobody should
+// have to leave it for those.
 //
 // A sharer whose camera is on is shown in the picture too (1.5.2): their
 // camera in a small box over the stream, as a streamer's face sits over
@@ -79,7 +80,8 @@ export component StreamViewerPanel inherits FocusScope {
     /// Zoom-to-fill is offered. On a phone only in landscape: upright, a
     /// landscape stream filling the screen would show a quarter of it.
     in property <bool> fill-available: false;
-    /// Fill the surface (crop) rather than fit (letterbox).
+    /// Fill the surface rather than fit in it with bands beside: a window
+    /// stretches the picture to its own shape, a phone cuts its edges.
     in-out property <bool> fill: false;
     /// What the chrome keeps clear of; the picture ignores it.
     in property <length> chrome-inset-left: 0px;
@@ -91,12 +93,6 @@ export component StreamViewerPanel inherits FocusScope {
     in property <bool> self-controls: false;
     in property <bool> self-muted: false;
     in property <bool> self-deafened: false;
-    /// The rest of the call's controls. A phone shares no screen; the
-    /// camera's button is there where a camera can be sent.
-    in property <bool> self-share-available: true;
-    in property <bool> self-sharing: false;
-    in property <bool> self-camera-available: false;
-    in property <bool> self-camera-on: false;
     /// Pinches come from a touchscreen (the phones' page). Slint 1.18
     /// turns two fingers into scale *increments* of the finger distance's
     /// ratio, and the gesture handler multiplies them up: its `scale`
@@ -143,9 +139,6 @@ export component StreamViewerPanel inherits FocusScope {
     callback stop-watching();
     callback self-mute-toggled();
     callback self-deafen-toggled();
-    callback self-share-toggled();
-    callback self-camera-toggled();
-    callback leave-call();
 
     /// The picture has the whole screen: full screen, or a phone's page.
     /// Then the strip and the bar float on it and hide.
@@ -156,9 +149,7 @@ export component StreamViewerPanel inherits FocusScope {
     /// for none. One that went away with the keyboard does not count.
     property <int> focus-at: 0;
     property <bool> bar-focused: root.focus-at > 0
-        && (root.focus-at != 3 || root.self-share-available)
-        && (root.focus-at != 4 || root.self-camera-available)
-        && (root.focus-at > 5 || root.self-controls)
+        && (root.focus-at > 2 || root.self-controls)
         && (root.focus-at != 8 || root.camera-on)
         && (root.focus-at != 9 || root.rotate-offered)
         && (root.focus-at != 10 || root.fill-offered)
@@ -218,12 +209,15 @@ export component StreamViewerPanel inherits FocusScope {
     property <bool> has-frame: root.frame.width > 0 && root.frame.height > 0;
     property <length> frame-w: root.frame.width * 1px;
     property <length> frame-h: root.frame.height * 1px;
+    property <bool> filled: root.fill-offered && root.fill;
     property <float> fit-scale: !root.has-frame ? 1.0
-        : root.fill-offered && root.fill
-            ? Math.max(root.w / root.frame-w, root.h / root.frame-h)
-            : Math.min(root.w / root.frame-w, root.h / root.frame-h);
-    property <length> pic-w: root.has-frame ? root.frame-w * root.fit-scale * root.zoom : root.w;
-    property <length> pic-h: root.has-frame ? root.frame-h * root.fit-scale * root.zoom : root.h;
+        : root.filled ? Math.max(root.w / root.frame-w, root.h / root.frame-h)
+        : Math.min(root.w / root.frame-w, root.h / root.frame-h);
+    property <bool> stretched: root.filled && root.fullscreen-available;
+    property <length> whole-w: root.stretched ? root.w : root.frame-w * root.fit-scale;
+    property <length> whole-h: root.stretched ? root.h : root.frame-h * root.fit-scale;
+    property <length> pic-w: root.has-frame ? root.whole-w * root.zoom : root.w;
+    property <length> pic-h: root.has-frame ? root.whole-h * root.zoom : root.h;
     property <length> pic-x: (root.w - root.pic-w) / 2 + root.clamp-pan(root.pan-x, root.pic-w, root.w);
     property <length> pic-y: (root.h - root.pic-h) / 2 + root.clamp-pan(root.pan-y, root.pic-h, root.h);
     /// Larger than the surface in some direction: a drag moves it.
@@ -440,7 +434,8 @@ export component StreamViewerPanel inherits FocusScope {
                     width: root.pic-w;
                     height: root.pic-h;
                     source: root.frame;
-                    // The box already has the picture's proportions.
+                    // The box has the picture's proportions, unless it
+                    // is stretched.
                     image-fit: ImageFit.fill;
                 }
             }
@@ -655,7 +650,8 @@ export component StreamViewerPanel inherits FocusScope {
             visible: root.chrome-shown || self.opacity > 0.01;
             bar-hover := TouchArea { enabled: root.chrome-shown; }
 
-            // The call, as in its card in the main window.
+            // Our own microphone and headphones. The rest of the call's
+            // controls are in the main window.
             call-row := HorizontalLayout {
                 x: root.bar-two ? (parent.width - self.width) / 2 : root.bar-pad;
                 y: root.bar-pad;
@@ -686,41 +682,6 @@ export component StreamViewerPanel inherits FocusScope {
                         root.self-deafen-toggled();
                         root.wake();
                     }
-                }
-                if root.self-controls && root.self-share-available : ToolIcon {
-                    size: root.btn;
-                    faced: true;
-                    fill-on: true;
-                    icon: root.self-sharing ? IconSet.MonitorOff : IconSet.MonitorUp;
-                    state: root.self-sharing ? ToolState.on : ToolState.rest;
-                    name: root.self-sharing ? Tr.stop-sharing : Tr.share-screen;
-                    changed focused => { root.control-focus(3, self.focused); }
-                    clicked => {
-                        root.self-share-toggled();
-                        root.wake();
-                    }
-                }
-                if root.self-controls && root.self-camera-available : ToolIcon {
-                    size: root.btn;
-                    faced: true;
-                    fill-on: true;
-                    icon: IconSet.Video;
-                    state: root.self-camera-on ? ToolState.on : ToolState.rest;
-                    name: root.self-camera-on ? Tr.camera-off : Tr.camera-on;
-                    changed focused => { root.control-focus(4, self.focused); }
-                    clicked => {
-                        root.self-camera-toggled();
-                        root.wake();
-                    }
-                }
-                if root.self-controls : ToolIcon {
-                    size: root.btn;
-                    faced: true;
-                    icon: IconSet.PhoneOff;
-                    state: ToolState.negative;
-                    name: Tr.leave-call;
-                    changed focused => { root.control-focus(5, self.focused); }
-                    clicked => { root.leave-call(); }
                 }
             }
             if root.self-controls && !root.bar-two : Rectangle {
@@ -799,8 +760,12 @@ export component StreamViewerPanel inherits FocusScope {
                 if root.fill-offered : ToolIcon {
                     size: root.btn;
                     faced: true;
-                    icon: root.fill ? IconSet.Shrink : IconSet.Expand;
-                    name: root.fill ? Tr.viewer-fit : Tr.viewer-fill;
+                    state: root.stretched ? ToolState.on : ToolState.rest;
+                    icon: root.fullscreen-available ? IconSet.MoveHorizontal
+                        : root.fill ? IconSet.Shrink : IconSet.Expand;
+                    name: root.stretched ? Tr.viewer-unstretch
+                        : root.fullscreen-available ? Tr.viewer-stretch
+                        : root.fill ? Tr.viewer-fit : Tr.viewer-fill;
                     changed focused => { root.control-focus(10, self.focused); }
                     clicked => { root.toggle-fill(); }
                 }
@@ -856,16 +821,9 @@ export component StreamViewerWindow inherits Window {
     /// The session's mute and deafen, pushed by the app (D43).
     in property <bool> self-muted;
     in property <bool> self-deafened;
-    /// The rest of the call's controls (`push_call_state`).
-    in property <bool> self-sharing;
-    in property <bool> self-camera-available;
-    in property <bool> self-camera-on;
     /// The sharer's camera, for the box over the stream (1.5.2).
     in property <image> camera-frame;
     in property <bool> camera-on: false;
-    callback self-share-toggled();
-    callback self-camera-toggled();
-    callback leave-call();
     callback volume-changed(float);
     callback mute-toggled(bool);
     callback stop-watching();
@@ -886,7 +844,8 @@ export component StreamViewerWindow inherits Window {
     // click on the picture.
     forward-focus: panel;
     preferred-width: 1280px;
-    preferred-height: 752px;
+    // 720 and the strip: a 16:9 picture whole, with no bands.
+    preferred-height: 720px + Theme.header-h;
     min-width: 320px;
     min-height: 272px;
 
@@ -910,12 +869,6 @@ export component StreamViewerWindow inherits Window {
         stop-watching => { root.stop-watching(); }
         self-mute-toggled => { root.self-mute-toggled(); }
         self-deafen-toggled => { root.self-deafen-toggled(); }
-        self-sharing: root.self-sharing;
-        self-camera-available: root.self-camera-available;
-        self-camera-on: root.self-camera-on;
-        self-share-toggled => { root.self-share-toggled(); }
-        self-camera-toggled => { root.self-camera-toggled(); }
-        leave-call => { root.leave-call(); }
         fill-available: true;
         camera-shown-changed(shown) => { root.camera-shown-changed(shown); }
     }

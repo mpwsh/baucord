@@ -89,6 +89,7 @@ def chan(name, cid, label, **kw):
 def roster(in_lobby_call=True, recording=False):
     return [
         chan('Lobby', 1, '4', is_our_channel=in_lobby_call, timer_label='01:12:40', recording=recording,
+             can_record=in_lobby_call and not recording,
              rec_tip='Recording, started by empe · 00:18:22'),
         user('empe', 1, 1, is_us=True, role=4),
         user('maru', 1, 2, self_muted=False, speaking=True),
@@ -166,10 +167,10 @@ def tiles():
 def base_state():
     return {
         'phase': 'main', 'in-lobby': False, 'in-call': True, 'server-name': 'Los Conos',
-        'greeting': 'Movie night every Friday', 'users-count-label': '6 here', 'link-line': 'Connected · 35 ms',
+        'greeting': 'Movie night every Friday', 'link-line': 'Connected · 35 ms',
         'users': roster(), 'chat': GENERAL, 'dms': dms(), 'inbox': list(range(len(dms()))),
         'stage-tiles': tiles(), 'stage-frames': frames(), 'stage-name': 'Lobby', 'stage-timer': '01:12:40',
-        'stage-channel': 1, 'stage-context': '4 here · 2 on camera', 'stage-can-record': True,
+        'stage-channel': 1, 
         'pane': 'chat', 'general-unread': 0, 'dm-unread-total': 2, 'perm-panel': True, 'perm-create-channels': True,
         'perm-create-invites': True, 'camera-available': True, 'active-dm': -1, 'server-persistent': True,
         'show-timestamps': True,

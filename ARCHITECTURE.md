@@ -1013,7 +1013,8 @@ search hides rows rather than removing them, so a row's index stays its
 place in `dm_order`. A DM is drawn as bubbles, ours on the right.
 
 Channel view's tiles are equal squares. Who gets one is `app_core::stage`'s
-to say: cameras first, then whoever speaks, and the rest in one last tile.
+to say: everyone while they fit, then the people heard last, each in a tile
+that does not move, and a "+N more" label for the rest.
 They are built from the roster's own rows (`rebuild_stage`, with every
 roster rebuild; a speaking edge rewrites one tile), so the look, the menu
 and the speaking light are the roster's. Cameras are watched only while

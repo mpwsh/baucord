@@ -24,10 +24,6 @@ connect-key-retired = Este dispositivo foi desvinculado do seu usuário neste se
 voice-header = Voz
 lobby-banner = Entre em um canal para começar a falar.
 lobby-mic-hint = Entre em um canal para falar
-users-count = { $count ->
-    [one] 1 pessoa aqui
-   *[other] { $count } aqui
-}
 banner-not-persistent = Este servidor não guarda nada entre reinícios: papéis, convites e banimentos duram até ele parar.
 channel-join = Entrar no canal
 
@@ -283,10 +279,8 @@ link-memory = Memória
 view-call = Chamada
 view-stage = Visão do canal
 view-stage-none = Entre em um canal para ver quem está nele.
-stage-context = { $here } aqui · { $cameras } com câmera
 stage-empty = Ainda não tem mais ninguém aqui.
 stage-more = +{ $count }
-stage-more-hint = Aparecem quando falam
 tile-level = Nv. { $level }
 watch-stream = Assistir transmissão
 tile-watching = Assistindo
@@ -338,6 +332,8 @@ viewer-rotate = Girar
 viewer-unrotate = Girar de volta
 viewer-fill = Ampliar para preencher
 viewer-fit = Ajustar à tela
+viewer-stretch = Esticar
+viewer-unstretch = Formato original
 viewer-zoom-reset = Redefinir o zoom
 viewer-fullscreen = Tela cheia
 viewer-exit-fullscreen = Sair da tela cheia

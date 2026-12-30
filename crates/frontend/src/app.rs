@@ -1137,7 +1137,7 @@ pub(crate) fn apply_log_level(settings: &Settings) {
 /// Un-minimize and focus a shown window: `show()` alone leaves one
 /// that is merely behind others or minimized where it is.
 #[cfg(feature = "desktop")]
-fn raise_window(win: &slint::Window) {
+pub(crate) fn raise_window(win: &slint::Window) {
     use slint::winit_030::WinitWindowAccessor;
     win.with_winit_window(|w| {
         w.set_minimized(false);
@@ -1147,7 +1147,7 @@ fn raise_window(win: &slint::Window) {
 
 /// One window, always in front: nothing to raise.
 #[cfg(not(feature = "desktop"))]
-fn raise_window(_win: &slint::Window) {}
+pub(crate) fn raise_window(_win: &slint::Window) {}
 
 /// Fills the screen on a phone: nothing to centre.
 #[cfg(not(feature = "desktop"))]

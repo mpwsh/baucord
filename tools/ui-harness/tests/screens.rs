@@ -135,11 +135,6 @@ fn paint_the_ring(h: &Harness) -> [u8; 3] {
 fn the_keyboard_can_be_seen_wherever_it_stops() {
     let mut unseen = Vec::new();
     for (s, size) in everywhere() {
-        // The pointer rests on the link's line there, and what that shows
-        // is over the buttons beside it.
-        if s.name == "link-details" {
-            continue;
-        }
         let h = Harness::on(s, size);
         let ring = paint_the_ring(&h);
         h.settle();

@@ -54,6 +54,9 @@ component ColumnEdge inherits TouchArea {
     width: 7px;
     mouse-cursor: MouseCursor.col-resize;
     property <bool> dragging: false;
+    // Its top end is in the title strip, which macOS moves the window by.
+    property <bool> held: root.has-hover || root.dragging;
+    changed held => { WindowLogic.pin(root.held); }
     pointer-event(ev) => {
         if (ev.button != PointerEventButton.left) { return; }
         if (ev.kind == PointerEventKind.down) {
@@ -235,9 +238,10 @@ export component MainWindow inherits Window {
     /// A conversation takes the inbox's place: no room for both.
     out property <bool> drill: root.narrow || main-screen.pane-w < 700px;
     property <bool> talk-open: State.pane == Pane.messages && root.drill && State.narrow-chat-open;
-    // 0 the inbox, 1 the conversation: it slides, where it may.
+    // 0 the inbox, 1 the conversation. On a phone it slides; beside a
+    // rail there is no edge for it to come from, and it went over it.
     property <float> talk-slide: root.talk-open ? 1 : 0;
-    animate talk-slide { duration: Theme.slide; easing: ease-out; }
+    animate talk-slide { duration: Theme.touch ? Theme.slide : 0ms; easing: ease-out; }
     /// F6: from one part of the window to the next — the rail, the
     /// channel list, the call, the pane, the composer.
     property <int> region: 4;
@@ -560,14 +564,6 @@ export component MainWindow inherits Window {
             camera-shown-changed(shown) => { Logic.watch-camera-shown(shown); }
             self-mute-toggled => { Logic.toggle-mute(); }
             self-deafen-toggled => { Logic.toggle-deafen(); }
-            // A phone cannot share its screen (ANDROID-SPEC.md §9.4).
-            self-share-available: !State.touch-host;
-            self-sharing: State.sharing;
-            self-camera-available: State.camera-available;
-            self-camera-on: State.camera-on;
-            self-share-toggled => { Logic.toggle-share(); }
-            self-camera-toggled => { Logic.toggle-camera(); }
-            leave-call => { Logic.hang-up(); }
         }
     }
 

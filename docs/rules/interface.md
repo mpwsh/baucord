@@ -12,6 +12,8 @@
 - **A setting applies at once, and Undo brings back what a press took away.** There is no Save. A text field is taken when the focus leaves it; `take_fields` takes the last one before the app can end. `settingsui.rs`
 - **The stream viewer is a window on the desktop and a page on a phone.** The rest of the app calls `Viewer`'s methods and never the window. `viewers::Surface`
 - **Slint's globals are per window.** Everything a window's `Theme` needs goes through one place; a window made without it has the wrong look. `Look::push`
+- **A handler written where a component is used replaces the component's own.** `clicked =>` on a row whose component already has one silently turned the row off. A component that is used with a handler has none itself. `LicenseEntry`
+- **What takes a drag in the title strip pins the window while the pointer is on it.** macOS moves a window by anything in its title bar, before we hear of the press. `WindowLogic.pin`
 - **A tooltip is posted, not drawn.** As a child of its control it would sit under whatever is declared later. Every window ends with a `TipLayer`. `Tip.show`
 - **A hold is not also a tap.** After a long press the finger's release must do nothing, in the row and in what the row contains. `Pressable`, `RowFrame.held`
 - **What fades out must also stop taking taps.** `opacity: 0` still does. Set `visible: false` too.

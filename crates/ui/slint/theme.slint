@@ -17,7 +17,7 @@ export enum HighlightName { own, cobalt, violet, cyan }
 export global Theme {
     // ── Inputs, set by the host on every window ────────────────────
     in-out property <ThemeName> theme: ThemeName.graphite;
-    in-out property <HighlightName> highlight-name: HighlightName.own;
+    in-out property <HighlightName> highlight-name: HighlightName.cobalt;
     /// Phone density: sizes for a finger.
     in-out property <bool> touch: false;
     /// The "Text size" setting.
@@ -53,6 +53,8 @@ export global Theme {
     /// Timestamps, hints, placeholders.
     out property <color> text-faint: self.black ? #8C8C8C : #929598;
     out property <color> code:       #86AA90;
+    /// A name in the credits' first row.
+    out property <color> gold:       #E5C158;
 
     // ── Highlight ──────────────────────────────────────────────────
     /// Primary button, unread count, a switch that is on.

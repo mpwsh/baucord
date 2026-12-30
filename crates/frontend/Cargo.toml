@@ -106,13 +106,20 @@ pollster = { version = "0.4", optional = true }
 libc = "0.2"
 # Native NSPasteboard access for what the toolkit clipboard layer can't
 # see: copied files (paste the file, not its icon) and PNG-only
-# sources like screenshot copies; and whether the system asks for less
-# motion (NSWorkspace, host.rs). Only those headers — default features
-# would compile every AppKit binding.
+# sources like screenshot copies; whether the system asks for less
+# motion (NSWorkspace, host.rs); and the window's three buttons
+# (titlebar.rs). Only those headers: default features would compile
+# every AppKit binding.
 objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, features = [
   "std",
   "NSAccessibility",
+  "NSButton",
+  "NSControl",
   "NSPasteboard",
+  "NSResponder",
+  "NSView",
+  "NSWindow",
   "NSWorkspace",
+  "objc2-core-foundation",
 ] }
 

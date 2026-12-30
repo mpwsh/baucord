@@ -985,7 +985,6 @@ impl AppState {
                     Ok(viewer) => {
                         viewer.set_self_audio(app.session.is_muted, app.session.is_deafened);
                         app.viewers.insert(client_id, viewer);
-                        app.push_call_state();
                         // The screen thread first, so the stream's
                         // frames are wanted before the server sends any.
                         app.screen.tx.send(ScreenControl::Watch { client_id }).ok();

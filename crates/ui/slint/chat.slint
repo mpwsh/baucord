@@ -304,9 +304,7 @@ export component ChatPane inherits Rectangle {
                 title: self.dm ? State.conv-name : Tr.chat;
                 context: self.dm ? (self.who.status != "" ? self.who.status
                         : State.server-persistent ? Tr.dm-direct-message : Tr.dm-note-memory)
-                    : State.greeting == "" ? State.users-count-label
-                    : State.users-count-label == "" ? State.greeting
-                    : "\{State.greeting} · \{State.users-count-label}";
+                    : State.greeting;
                 person: self.dm && !self.who.admin;
                 picture: self.who.avatar;
                 has-picture: self.who.has-avatar;

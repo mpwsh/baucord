@@ -29,9 +29,6 @@ const VIEW_STAGE: i32 = 1;
 const VIEW_CHAT: i32 = 2;
 const VIEW_MESSAGES: i32 = 3;
 
-/// How many faces the last tile shows.
-const MORE_FACES: usize = 3;
-
 /// Channel view's per-session state.
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent facts, not a mode
@@ -260,21 +257,12 @@ impl AppState {
             .filter_map(find)
             .map(|(i, row)| self.tile_of(row, *i))
             .collect();
-        let faces: Vec<StageTile> = picked
-            .more
-            .iter()
-            .filter_map(find)
-            .take(MORE_FACES)
-            .map(|(i, row)| self.tile_of(row, *i))
-            .collect();
         let s = self.main.global::<State>();
         s.set_stage_more_line(if picked.more.is_empty() {
             "".into()
         } else {
             t!("stage-more", "count" => picked.more.len()).into()
         });
-        s.set_stage_more_faces(ModelRc::new(VecModel::from(faces)));
-        s.set_stage_context(self.stage_context(rows.len()).into());
         self.session.stage.picked = picked;
         // A tile that already shows a camera keeps its last picture,
         // wherever it moved to; the next frame replaces it.
@@ -318,19 +306,6 @@ impl AppState {
         // A camera that lost its tile is not decoded, and one that got
         // one is.
         self.sync_camera_watch();
-    }
-
-    /// "10 here · 6 on camera".
-    fn stage_context(&self, here: usize) -> String {
-        let stage = &self.session.stage;
-        let cameras = stage.cameras.len() + usize::from(stage.sending);
-        if here == 0 {
-            String::new()
-        } else if cameras == 0 {
-            t!("users-count", "count" => here)
-        } else {
-            t!("stage-context", "here" => here, "cameras" => cameras)
-        }
     }
 
     /// Ask the picker who shows, and come back when it would answer
@@ -480,7 +455,6 @@ impl AppState {
             s.set_stage_timer("".into());
             s.set_stage_recording(false);
             s.set_stage_can_stop(false);
-            s.set_stage_can_record(false);
             s.set_stage_rec_tip("".into());
             return;
         };
@@ -491,7 +465,6 @@ impl AppState {
         s.set_stage_timer(row.timer_label);
         s.set_stage_recording(row.recording);
         s.set_stage_can_stop(row.can_stop_recording);
-        s.set_stage_can_record(row.can_record);
         s.set_stage_rec_tip(row.rec_tip);
     }
 
@@ -512,6 +485,10 @@ impl AppState {
             tile.self_deafened = deafened;
             self.stage_model.set_row_data(i, tile);
         }
+        self.session
+            .stage
+            .picker
+            .hears(client_id, speaking, Instant::now());
         // Only a room where someone has no tile can change by speech.
         if self.session.stage.shown && !self.session.stage.picked.more.is_empty() {
             self.repick_tiles();
@@ -780,7 +757,6 @@ impl AppState {
                 .send(client::camera::CameraControl::Stop)
                 .ok();
             self.main.global::<State>().set_camera_on(false);
-            self.push_call_state();
             // Settings → Camera's preview shared that camera: it ends
             // with it, where it stayed "on" over a closed one.
             if crate::settingsui::camera_previewing(self) {
@@ -849,7 +825,6 @@ impl AppState {
         let can = self.session.stage.server_cameras
             && client::permissions::has(self.session.permissions, client::permissions::CAMERA);
         self.main.global::<State>().set_camera_available(can);
-        self.push_call_state();
     }
 
     /// The camera button: on, or off.
@@ -898,7 +873,6 @@ impl AppState {
         // On at once, so a second press stops it; the server hears
         // when the first frame is encoded (`CameraEvent::Started`).
         self.main.global::<State>().set_camera_on(true);
-        self.push_call_state();
     }
 
     /// Open the camera Settings → Camera names: sending, or for the
@@ -1031,7 +1005,6 @@ impl AppState {
         self.session.stage.announced = false;
         self.session.stage.self_view = false;
         self.main.global::<State>().set_camera_on(false);
-        self.push_call_state();
         if let Some(us) = self.session.our_client_id {
             self.clear_tile_picture(us);
         }

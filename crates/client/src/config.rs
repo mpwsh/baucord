@@ -155,19 +155,19 @@ impl Theme {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Highlight {
-    Cobalt,
     Violet,
     Cyan,
-    /// The theme's own, with no hue; unknown names read as it, as
-    /// [`Theme`]'s do.
+    /// The theme's own, with no hue.
+    Own,
+    /// Unknown names read as it, as [`Theme`]'s default does.
     #[default]
     #[serde(other)]
-    Own,
+    Cobalt,
 }
 
 impl Highlight {
     /// In the order the picker shows them.
-    pub const ALL: [Self; 4] = [Self::Own, Self::Cobalt, Self::Violet, Self::Cyan];
+    pub const ALL: [Self; 4] = [Self::Cobalt, Self::Violet, Self::Cyan, Self::Own];
 }
 
 /// How the app itself reads and sounds — nothing a server sees.
@@ -1526,7 +1526,7 @@ mod tests {
         let old = Settings::from_json(r#"{"user":{"nickname":"kept"},"ui":{"text_scale":1.15}}"#)
             .expect("an older file");
         assert_eq!(old.ui.theme, Theme::Graphite);
-        assert_eq!(old.ui.highlight, Highlight::Own);
+        assert_eq!(old.ui.highlight, Highlight::Cobalt);
 
         let later = Settings::from_json(
             r#"{"user":{"nickname":"kept"},"ui":{"theme":"paper","highlight":"teal","text_scale":1.15}}"#,
@@ -1534,7 +1534,7 @@ mod tests {
         .expect("a later file");
         assert_eq!(later.user.nickname, "kept");
         assert_eq!(later.ui.theme, Theme::Graphite);
-        assert_eq!(later.ui.highlight, Highlight::Own);
+        assert_eq!(later.ui.highlight, Highlight::Cobalt);
         assert!((later.ui.text_scale - 1.15).abs() < f32::EPSILON);
     }
 

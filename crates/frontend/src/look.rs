@@ -61,7 +61,7 @@ mod tests {
         let mut settings = Settings::default();
         let own = Look::of(&settings);
         assert_eq!(own.theme, ThemeName::Graphite);
-        assert_eq!(own.highlight, HighlightName::Own);
+        assert_eq!(own.highlight, HighlightName::Cobalt);
         settings.ui.theme = Theme::Black;
         settings.ui.highlight = Highlight::Cyan;
         settings.ui.text_scale = 1.3;

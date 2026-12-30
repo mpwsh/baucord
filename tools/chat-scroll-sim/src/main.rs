@@ -342,9 +342,6 @@ fn main() {
         let tr = sim.ui.global::<Tr>();
         tr.set_chat("General".into());
         tr.set_activity_show("Activity".into());
-        sim.ui
-            .global::<State>()
-            .set_users_count_label("7 online".into());
         sim.wheel(5);
         sim.frames(30);
         sim.append(3, 0);
@@ -974,16 +971,16 @@ fn stream_bar(sim: &mut Sim) {
     sim.frames(400);
     let kept = shown(sim);
     sim.check("bar: it stays while it has the keyboard", kept, "");
-    // Microphone, (Deafen), Share screen, Camera, Leave.
-    for steps in [0, 2, 1, 1] {
+    // Microphone, Headphones.
+    for steps in [0, 1] {
         for _ in 0..steps {
             sim.key(Key::Tab);
         }
         sim.key(Key::Return);
     }
     sim.check(
-        "bar: the call's controls reach the host, in their order",
-        *used.borrow() == ["mute", "share", "camera", "leave"],
+        "bar: our own controls reach the host, in their order",
+        *used.borrow() == ["mute", "deafen"],
         &format!("{:?}", used.borrow()),
     );
     sim.ui.set_watching(false);

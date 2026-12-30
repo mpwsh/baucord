@@ -270,7 +270,6 @@ export global State {
     in property <string> server-name;
     /// The server's greeting (`Init`): the General header's second line.
     in property <string> greeting;
-    in property <string> users-count-label;
     /// The sidebar's width: dragged at its edge, kept in settings.
     in-out property <length> sidebar-width: 288px;
     /// The narrow layout (a phone held upright; ANDROID-SPEC.md D26)
@@ -528,15 +527,9 @@ export global State {
     in property <string> stage-timer;
     in property <bool> stage-recording;
     in property <bool> stage-can-stop;
-    /// We may start a recording of our channel now (the Record button).
-    in property <bool> stage-can-record;
     in property <string> stage-rec-tip;
-    /// "10 here · 6 on camera".
-    in property <string> stage-context;
     /// "+3 more", for everyone without a tile; "" when all have one.
     in property <string> stage-more-line;
-    /// The first few of them.
-    in property <[StageTile]> stage-more-faces;
     in property <int> stage-channel: -1;
     /// Our camera is on (1.5); `camera-available` hides the button
     /// where this build has no camera to send.

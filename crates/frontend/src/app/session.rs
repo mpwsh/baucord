@@ -309,7 +309,6 @@ impl AppState {
         s.set_deafened(false);
         s.set_sharing(false);
         s.set_stream_stats("".into());
-        s.set_users_count_label(t!("users-count", "count" => 0u32).into());
         self.users_model.set_vec(Vec::new());
         self.stage_model.set_vec(Vec::new());
         self.stage_frames.set_vec(Vec::new());
@@ -422,15 +421,6 @@ impl AppState {
         self.update_user_list();
     }
 
-    /// The rest of the call to every stream window's bar: our share and
-    /// our camera, and whether a camera can be sent.
-    pub(super) fn push_call_state(&self) {
-        let s = self.main.global::<State>();
-        for viewer in self.viewers.values() {
-            viewer.set_call_state(s.get_sharing(), s.get_camera_available(), s.get_camera_on());
-        }
-    }
-
     /// Mute and deafen to every stream window's own buttons (D43).
     fn push_self_audio(&self) {
         for viewer in self.viewers.values() {
@@ -457,17 +447,6 @@ impl AppState {
         self.push_self_audio();
         self.update_user_list();
         self.toggle_tone(self.session.is_deafened);
-    }
-
-    /// Share screen in a stream window's bar: what to share is asked in
-    /// the main window, so that comes forward.
-    pub(crate) fn toggle_share_from_viewer(&mut self) {
-        if self.screen.shared.is_sharing.load(Ordering::Relaxed) {
-            self.handle_toggle_screenshare();
-        } else {
-            self.show_main();
-            self.open_share_dialog();
-        }
     }
 
     pub(super) fn handle_toggle_screenshare(&mut self) {

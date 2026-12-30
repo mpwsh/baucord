@@ -32,20 +32,40 @@ pub struct Viewer {
     fps: FpsCounter,
     ring: FrameRing,
     total_bytes: u64,
-    /// Whether the window is minimized, as last told to the screen
-    /// thread (the page has the host's visibility instead).
-    minimized: Rc<Minimized>,
+    /// Whether the window can be seen, as last told to the screen thread
+    /// (the page has the host's visibility instead).
+    sight: Rc<Sight>,
     /// The sharer's camera box is wanted: hidden, their camera is not
     /// subscribed for this viewer.
     pub camera_shown: bool,
 }
 
-/// A viewer window's minimized state, shared with its reveal hook. A
-/// minimized viewer's frames are not decoded at all; restored, the
-/// stream asks for a keyframe.
-struct Minimized {
+/// Whether anyone can see a viewer's window, shared with its reveal
+/// hook: minimized, or wholly covered where the system says so. An
+/// unseen viewer's frames are not decoded at all; seen again, the stream
+/// asks for a keyframe.
+struct Sight {
     client_id: u64,
-    told: Cell<bool>,
+    known: Cell<Known>,
+}
+
+/// What the network and screen threads were last told of a viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Seen,
+    Unseen,
+    /// The viewer is gone. A hidden window still says that nobody sees
+    /// it, and the next viewer of the same stream is not that window.
+    Closed,
+}
+
+impl Known {
+    /// The window says it is `unseen`: what that makes this, if there
+    /// is anything to tell.
+    fn hears(self, unseen: bool) -> Option<Self> {
+        let next = if unseen { Self::Unseen } else { Self::Seen };
+        (self != Self::Closed && self != next).then_some(next)
+    }
 }
 
 /// A sharer's camera stream: their id with the camera bit.
@@ -57,19 +77,21 @@ fn camera_of(client_id: u64) -> u64 {
 /// restore a little after the focus or redraw that announces it.
 const RECHECK_AFTER: Duration = Duration::from_millis(250);
 
-impl Minimized {
-    fn update(&self, minimized: bool) {
-        if self.told.replace(minimized) != minimized {
-            crate::present::set_stream_visible(Some(self.client_id), !minimized);
+impl Sight {
+    fn update(&self, unseen: bool) {
+        if let Some(next) = self.known.get().hears(unseen) {
+            self.known.set(next);
+            log::debug!("viewer of {}: {next:?}", self.client_id);
+            crate::present::set_stream_visible(Some(self.client_id), !unseen);
             // The sharer's camera shows in this window too (1.5.2).
-            crate::present::set_stream_visible(Some(camera_of(self.client_id)), !minimized);
+            crate::present::set_stream_visible(Some(camera_of(self.client_id)), !unseen);
         }
     }
 
     /// Look again once the window may have been restored: after the
     /// event that revealed it has been applied, and a little later.
     fn recheck(self: &Rc<Self>, win: &slint::Weak<StreamViewerWindow>) {
-        if !self.told.get() {
+        if self.known.get() != Known::Unseen {
             return;
         }
         for delay in [Duration::ZERO, RECHECK_AFTER] {
@@ -113,10 +135,12 @@ impl Viewer {
         look: Look,
         main: &MainWindow,
     ) -> Result<Self, slint::PlatformError> {
-        let minimized = Rc::new(Minimized {
+        let sight = Rc::new(Sight {
             client_id,
-            told: Cell::new(false),
+            known: Cell::new(Known::Seen),
         });
+        // A new viewer starts seen, whatever was last said of an old one.
+        client::network::set_stream_hidden(client_id, false);
         let surface = if app::SINGLE_WINDOW_HOST {
             let s = main.global::<State>();
             s.set_watch_peer_name(peer_name.into());
@@ -164,9 +188,6 @@ impl Viewer {
             // back through `set_self_audio`.
             win.on_self_mute_toggled(|| app::with_current(AppState::handle_toggle_mute));
             win.on_self_deafen_toggled(|| app::with_current(AppState::handle_toggle_deafen));
-            win.on_self_share_toggled(|| app::with_current(AppState::toggle_share_from_viewer));
-            win.on_self_camera_toggled(|| app::with_current(AppState::toggle_camera));
-            win.on_leave_call(|| app::with_current(AppState::hang_up));
             win.window().on_close_requested(move || {
                 // Unwatch tears the viewer down (including hiding this
                 // window); returning HideWindow avoids a flash.
@@ -177,8 +198,8 @@ impl Viewer {
             win.set_stats("--".into());
             let weak = win.as_weak();
             let armed = std::rc::Rc::new(std::cell::Cell::new(false));
-            let seen = Rc::clone(&minimized);
-            let covered = Rc::clone(&minimized);
+            let seen = Rc::clone(&sight);
+            let covered = Rc::clone(&sight);
             crate::app::repaint_on_reveal(
                 win.window(),
                 false,
@@ -208,7 +229,7 @@ impl Viewer {
             fps: FpsCounter::new(),
             ring: FrameRing::default(),
             total_bytes: 0,
-            minimized,
+            sight,
             camera_shown: true,
         })
     }
@@ -219,6 +240,12 @@ impl Viewer {
         match &self.surface {
             Surface::Window(win) => {
                 let _ = win.show();
+                // `show()` does nothing for a window that is behind
+                // others or minimized.
+                app::raise_window(win.window());
+                // On its way to being seen: the picture starts over now,
+                // and if it stays covered the system says so.
+                self.sight.update(false);
             }
             Surface::Page(main) => main.global::<State>().set_watch_open(true),
         }
@@ -245,16 +272,6 @@ impl Viewer {
     #[must_use]
     pub fn is_page(&self) -> bool {
         matches!(self.surface, Surface::Page(_))
-    }
-
-    /// Our share and our camera, for a window's own buttons. The page
-    /// binds `State` itself.
-    pub fn set_call_state(&self, sharing: bool, camera_available: bool, camera_on: bool) {
-        if let Surface::Window(win) = &self.surface {
-            win.set_self_sharing(sharing);
-            win.set_self_camera_available(camera_available);
-            win.set_self_camera_on(camera_on);
-        }
     }
 
     fn set_frame(&self, image: slint::Image) {
@@ -306,13 +323,19 @@ impl Viewer {
             ..
         } = *meta;
         // A minimized window: stop the stream's decoding until it is
-        // restored (Slint's flag is enough here — it is current on
-        // Windows and macOS, and where it is not, decoding just goes
-        // on as before).
+        // restored. X11 alone needs asking, since macOS and Windows say
+        // so by themselves (`Occluded`, a resize to nothing). Asked there
+        // too, a window on its way back from the Dock is still minimized
+        // while its first frames arrive: the stream stopped again, with
+        // no event left to come, and the picture stood still.
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         if let Surface::Window(win) = &self.surface
+            // Slint's flag costs nothing; the system is asked only once
+            // it is up.
             && win.window().is_minimized()
+            && window_minimized(win.window())
         {
-            self.minimized.update(true);
+            self.sight.update(true);
         }
         // The pixel copy already happened on the present-prep thread;
         // this is a cheap handle wrap + property set.
@@ -343,20 +366,18 @@ impl Viewer {
     pub fn close(&self) {
         match &self.surface {
             Surface::Window(win) => {
+                // Before it hides, which is an event of its own.
+                let was_unseen = self.sight.known.replace(Known::Closed) == Known::Unseen;
                 let _ = win.hide();
                 // A window closed while minimized: the stream is not
                 // hidden any more, it is gone. Told to the network
                 // thread alone (the screen thread forgets on its own
                 // when the watch or the share ends); its reveal hook
                 // may still fire and finds nothing to do.
-                let was_minimized = self.minimized.told.replace(false);
-                client::network::set_stream_hidden(self.minimized.client_id, false);
+                client::network::set_stream_hidden(self.sight.client_id, false);
                 // Their camera goes on: back to its tile, seen again.
-                if was_minimized {
-                    crate::present::set_stream_visible(
-                        Some(camera_of(self.minimized.client_id)),
-                        true,
-                    );
+                if was_unseen {
+                    crate::present::set_stream_visible(Some(camera_of(self.sight.client_id)), true);
                 }
             }
             Surface::Page(main) => {
@@ -521,4 +542,25 @@ pub fn close_gallery(app: &mut AppState) {
     // The full-resolution decode goes with the overlay; the row keeps
     // only its preview-sized texture.
     s.set_viewer_image(slint::Image::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_viewer_says_only_what_changes() {
+        assert_eq!(Known::Seen.hears(false), None);
+        assert_eq!(Known::Seen.hears(true), Some(Known::Unseen));
+        assert_eq!(Known::Unseen.hears(true), None);
+        assert_eq!(Known::Unseen.hears(false), Some(Known::Seen));
+    }
+
+    /// Watching again a moment after closing: the old window's last word
+    /// hid the new one's stream.
+    #[test]
+    fn a_closed_viewer_has_nothing_more_to_say() {
+        assert_eq!(Known::Closed.hears(true), None);
+        assert_eq!(Known::Closed.hears(false), None);
+    }
 }

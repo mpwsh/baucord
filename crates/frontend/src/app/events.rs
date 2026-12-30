@@ -169,7 +169,6 @@ impl AppState {
                 info!("Screen share started: {quality}");
                 self.push_activity(&t!("chat-share-started", "quality" => quality.to_string()));
                 self.main.global::<State>().set_sharing(true);
-                self.push_call_state();
                 // The stats line's 1-second timer, for as long as the
                 // share lasts. (It was never stopped: one tick a second
                 // for good after the first share, and one more timer
@@ -184,7 +183,6 @@ impl AppState {
                 info!("Screen share stopped");
                 self.push_activity(&t!("chat-share-stopped"));
                 self.main.global::<State>().set_sharing(false);
-                self.push_call_state();
                 self.stop_stream_stats();
             }
             ScreenEvent::Error(what, detail) => {

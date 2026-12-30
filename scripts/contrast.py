@@ -93,7 +93,7 @@ def contrast(a: tuple[float, ...], b: tuple[float, ...]) -> float:
 GROUNDS = ("ground", "surface", "raised")
 PAIRS = (
     [(ink, None, on, 4.5) for ink in ("strong", "text", "text-dim", "text-faint") for on in GROUNDS]
-    + [("text-dim", None, "bar", 4.5), ("text-faint", None, "bar", 4.5), ("code", None, "ground", 4.5)]
+    + [("text-dim", None, "bar", 4.5), ("text-faint", None, "bar", 4.5), ("code", None, "ground", 4.5), ("gold", None, "ground", 4.5)]
     + [(ink, None, on, 4.5) for ink in ("live", "caution", "danger") for on in ("ground", "surface")]
     + [
         ("strong", "highlight-soft", "ground", 4.5),

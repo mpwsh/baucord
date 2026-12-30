@@ -231,7 +231,6 @@ screens! {
         viewer.set_frame(picture());
         viewer.set_camera_frame(picture());
         viewer.set_camera_on(true);
-        viewer.set_self_camera_available(true);
     },
     "stream" in Phone => |h| {
         connected(h);
@@ -416,7 +415,6 @@ fn connected(h: &Harness) {
     s.set_phase(Phase::Main);
     s.set_server_name("Home".into());
     s.set_greeting("Welcome home.".into());
-    s.set_users_count_label("3 online".into());
     s.set_link_line("Good, 18 ms".into());
     s.set_link_grade(Grade::Good);
     s.set_link_rtt("18 ms".into());
@@ -432,6 +430,7 @@ fn connected(h: &Harness) {
         UserRow {
             is_our_channel: true,
             timer_label: "00:12:31".into(),
+            can_record: true,
             ..channel(1, "Lounge", "3")
         },
         UserRow {
@@ -579,7 +578,7 @@ fn settings_data(h: &Harness) {
     s.set_languages(strings(&["System", "English"]));
     s.set_text_sizes(strings(&["Small", "Default"]));
     s.set_themes(strings(&["Graphite", "Black"]));
-    s.set_highlights(strings(&["Graphite", "Cobalt", "Violet", "Cyan"]));
+    s.set_highlights(strings(&["Cobalt", "Violet", "Cyan", "Graphite"]));
     s.set_config_line("Settings file: settings.json".into());
     s.set_name_colors(model(vec![
         slint::Color::from_rgb_u8(0xE0, 0x6C, 0x75),

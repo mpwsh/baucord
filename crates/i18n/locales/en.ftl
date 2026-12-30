@@ -24,10 +24,6 @@ connect-key-retired = This device was removed from your user on this server. Ask
 voice-header = Voice
 lobby-banner = Join a channel to start talking.
 lobby-mic-hint = Join a channel to talk
-users-count = { $count ->
-    [one] 1 person here
-   *[other] { $count } here
-}
 banner-not-persistent = This server keeps nothing between restarts: roles, invites and bans last until it stops.
 channel-join = Join channel
 
@@ -283,10 +279,8 @@ link-memory = Memory
 view-call = Call
 view-stage = Channel view
 view-stage-none = Join a channel to see who is in it.
-stage-context = { $here } here · { $cameras } on camera
 stage-empty = Nobody else is here yet.
 stage-more = +{ $count } more
-stage-more-hint = Shown when they speak
 tile-level = Lvl { $level }
 watch-stream = Watch stream
 tile-watching = Watching
@@ -338,6 +332,8 @@ viewer-rotate = Rotate
 viewer-unrotate = Rotate back
 viewer-fill = Zoom to fill
 viewer-fit = Fit to screen
+viewer-stretch = Stretch
+viewer-unstretch = Original shape
 viewer-zoom-reset = Reset zoom
 viewer-fullscreen = Full screen
 viewer-exit-fullscreen = Exit full screen

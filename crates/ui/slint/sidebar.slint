@@ -12,7 +12,7 @@ import { Avatar, Glyph, Mark } from "kit/marks.slint";
 import { Pressable, RovingList } from "kit/pressable.slint";
 import { CaptionButtons, Chrome, StripDrag, WindowLogic } from "kit/header.slint";
 import { RoleMark } from "card.slint";
-import { CallCard, LinkLine, PhoneCallCard, RecMark } from "call.slint";
+import { CallCard, LinkLine, PhoneCallCard, RecMark, RecordBtn } from "call.slint";
 
 /// The count and marks at a row's right end start clear of the list's
 /// scrollbar.
@@ -21,6 +21,8 @@ component RosterRow inherits Pressable {
     in property <int> index;
     /// A dragged person hovers this channel and may be dropped on it.
     in property <bool> drop-target;
+    /// The row the list's ring is on: its button is a Tab stop.
+    in property <bool> current;
     property <length> end-room: Theme.touch ? Theme.gap-md : Theme.gap-lg;
 
     tab-stop: false;
@@ -94,6 +96,13 @@ component RosterRow inherits Pressable {
                 channel-id: root.user.channel-id;
             }
         }
+        if root.user.can-record : VerticalLayout {
+            alignment: center;
+            RecordBtn {
+                channel-id: root.user.channel-id;
+                tab-stop: root.current;
+            }
+        }
         if root.user.temporary : Glyph {
             icon: IconSet.Hourglass; size: Theme.icon-sm; stroke: Theme.text-faint;
             name: Tr.channel-flag-temporary;
@@ -144,6 +153,10 @@ component RosterRow inherits Pressable {
         // Marks in one order: their volume here, role, muted, Live.
         HorizontalLayout {
             spacing: Theme.gap-sm;
+            // As wide as they are: a share of a short name's room put
+            // the volume somewhere else on every row.
+            horizontal-stretch: 0;
+            alignment: end;
             if !root.user.is-us && root.user.volume-pct != 100 : Text {
                 text: "\{root.user.volume-pct}%";
                 color: Theme.text-faint;
@@ -156,7 +169,10 @@ component RosterRow inherits Pressable {
                 font-size: Theme.small;
                 vertical-alignment: center;
             }
-            RoleMark { who: root.user; }
+            // Alone, an empty one would still take its gap.
+            if root.user.role-icon != "" || root.user.role == 1 || root.user.role >= 3 : RoleMark {
+                who: root.user;
+            }
             if root.user.self-deafened || root.user.self-muted : Glyph {
                 icon: root.user.self-deafened ? IconSet.HeadphoneOff : IconSet.MicOff;
                 size: 16px;
@@ -220,7 +236,7 @@ export component Sidebar inherits Rectangle {
                         overflow: elide;
                     }
                     if Theme.touch : Text {
-                        text: State.link-line + " · " + State.users-count-label;
+                        text: State.link-line;
                         color: Theme.text-dim;
                         font-size: Theme.small;
                         overflow: elide;
@@ -320,6 +336,7 @@ export component Sidebar inherits Rectangle {
                         index: i;
                         drop-target: drop.has-drag;
                         ringed: roster.has-focus && roster.current == i;
+                        current: roster.current == i;
                     }
                     drop := DropArea {
                         enabled: State.perm-move && user.is-channel;
@@ -351,10 +368,10 @@ export component Sidebar inherits Rectangle {
         }
         if !Theme.touch : VerticalLayout {
             padding: Theme.gap-sm;
-            padding-bottom: Theme.gap-xs;
+            padding-top: Theme.gap-xs;
             spacing: Theme.gap-xs;
-            CallCard { focus-tick: root.call-tick; }
             LinkLine { }
+            CallCard { focus-tick: root.call-tick; }
         }
     }
 }

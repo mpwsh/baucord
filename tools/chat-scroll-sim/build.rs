@@ -36,11 +36,8 @@ export component TestWindow inherits Window {
             init => { self.focus(); }
             fullscreen-available: false;
             self-controls: true;
-            self-camera-available: true;
             self-mute-toggled => { root.bar-used("mute"); }
-            self-share-toggled => { root.bar-used("share"); }
-            self-camera-toggled => { root.bar-used("camera"); }
-            leave-call => { root.bar-used("leave"); }
+            self-deafen-toggled => { root.bar-used("deafen"); }
             stop-watching => { root.bar-used("stop"); }
         }
     }

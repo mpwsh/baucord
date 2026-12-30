@@ -216,6 +216,34 @@ fn change_a_setting() {
     }
 }
 
+/// The arrow of a licence, and Enter on its row.
+#[test]
+fn open_a_license() {
+    for size in SIZES {
+        let h = Harness::on(screen("settings-licenses"), size);
+        h.click_on("LicenseEntry::name-text");
+        let asked = || heard(&h, &["license-toggled"]);
+        assert_eq!(asked(), ["license-toggled(1)"], "{size:?}, the pointer");
+        tab_to(&h, "log 0.4");
+        h.key(ENTER);
+        assert_eq!(asked(), ["license-toggled(1)"], "{size:?}, the keyboard");
+    }
+}
+
+#[test]
+fn record_the_channel() {
+    for size in SIZES {
+        let h = Harness::on(screen("channels"), size);
+        tab_to(&h, "@recording-start");
+        h.key(ENTER);
+        assert_eq!(
+            heard(&h, &["channel-start-recording"]),
+            ["channel-start-recording(1)"],
+            "{size:?}"
+        );
+    }
+}
+
 /// The person's menu, opened from their row in the list.
 fn at_their_menu(size: (u32, u32)) -> Harness {
     let h = Harness::on(screen("channels"), size);
@@ -322,4 +350,41 @@ fn quit() {
     assert_eq!(on(&h), "Quit");
     h.key(ENTER);
     assert_eq!(heard(&h, &["confirm-accept"]), ["confirm-accept()"]);
+}
+
+/// By its end in the title strip, which moves the window everywhere
+/// else.
+#[test]
+fn widen_the_channel_list_from_the_title_strip() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let h = Harness::on(screen("chat"), DESKTOP);
+    let edge = h.middle_of("ColumnEdge::root").x;
+    let at = |x: f32| slint::LogicalPosition::new(x, 12.0);
+    let button = PointerEventButton::Left;
+    let events = [
+        WindowEvent::PointerMoved { position: at(edge) },
+        WindowEvent::PointerPressed {
+            position: at(edge),
+            button,
+        },
+        WindowEvent::PointerMoved {
+            position: at(edge + 40.0),
+        },
+        WindowEvent::PointerReleased {
+            position: at(edge + 40.0),
+            button,
+        },
+        WindowEvent::PointerMoved {
+            position: at(edge + 200.0),
+        },
+    ];
+    let before = state(&h).get_sidebar_width();
+    let _ = h.heard();
+    for event in events {
+        h.ui.window().dispatch_event(event);
+        h.settle();
+    }
+    assert!((state(&h).get_sidebar_width() - before - 40.0).abs() < 1.0);
+    assert_eq!(heard(&h, &["drag", "pin"]), ["pin(true)", "pin(false)"]);
 }

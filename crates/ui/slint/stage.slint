@@ -2,7 +2,7 @@
 // same square.
 //
 // The host picks who gets a tile (app-core's `stage`) for as many as
-// fit, which this view tells it; the rest are one last tile.
+// fit, which this view tells it; the rest are a number in the corner.
 
 import { IconSet, IconDisplay } from "@lucide";
 import { Theme } from "theme.slint";
@@ -11,7 +11,7 @@ import { State, Logic, StageTile } from "globals.slint";
 import { Avatar, Glyph, Mark, RoleGlyph } from "kit/marks.slint";
 import { Pressable, Ring, RovingList } from "kit/pressable.slint";
 import { ViewHeader } from "kit/header.slint";
-import { RecMark, RecordBtn, RecordGate, StageControls } from "call.slint";
+import { RecMark, StageControls } from "call.slint";
 
 /// Over a picture nobody chose for its contrast.
 component Plate inherits Rectangle {
@@ -26,6 +26,8 @@ component Tile inherits Pressable {
     property <bool> opens-stream: tile.sharing && !tile.is-us;
     property <bool> pointed: root.hovered || (root.ringed && root.focus-shown);
     in property <bool> focus-shown;
+    /// What the "+N more" label takes of the tile's foot.
+    in property <length> taken: 0px;
     property <length> corner: Math.clamp(self.width * 0.08, 10px, 20px);
 
     tab-stop: false;
@@ -76,7 +78,7 @@ component Tile inherits Pressable {
     Plate {
         x: Theme.gap-sm;
         y: parent.height - self.height - Theme.gap-sm - (tile.xp-pct >= 0 ? 4px : 0px);
-        width: Math.min(parent.width - 2 * Theme.gap-sm, words.preferred-width);
+        width: Math.min(parent.width - 2 * Theme.gap-sm - root.taken, words.preferred-width);
         height: Theme.small + 12px;
         words := HorizontalLayout {
             padding-left: Theme.gap-sm;
@@ -147,46 +149,18 @@ component Tile inherits Pressable {
     }
 }
 
-/// Everyone without a tile of their own.
-component MoreTile inherits Rectangle {
-    border-radius: Math.clamp(self.width * 0.08, 10px, 20px);
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.rule;
+/// How many have no tile, in the corner of the squares.
+component MoreLabel inherits Plate {
     accessible-role: AccessibleRole.text;
     accessible-label: State.stage-more-line;
-    property <length> side: Math.min(48px, root.width * 0.24);
-    VerticalLayout {
-        alignment: center;
-        spacing: Theme.gap-sm;
-        padding: Theme.gap-sm;
-        Rectangle {
-            height: root.side;
-            property <int> n: State.stage-more-faces.length;
-            property <length> step: root.side * 0.72;
-            for face[i] in State.stage-more-faces : Avatar {
-                x: (parent.width - parent.step * (parent.n - 1) - root.side) / 2 + i * parent.step;
-                side: root.side;
-                source: face.avatar;
-                has-image: face.has-avatar;
-                initial: face.initial;
-                tint: face.tile-tint;
-            }
-        }
-        Text {
-            text: State.stage-more-line;
-            color: Theme.strong;
-            font-size: Theme.body;
-            font-weight: Theme.semibold;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: Tr.stage-more-hint;
-            color: Theme.text-dim;
-            font-size: Theme.small;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
+    width: count.preferred-width + 2 * Theme.gap-sm;
+    height: Theme.small + 12px;
+    count := Text {
+        text: State.stage-more-line;
+        color: Theme.strong;
+        font-size: Theme.small;
+        font-weight: Theme.semibold;
+        vertical-alignment: center;
     }
 }
 
@@ -198,15 +172,15 @@ export component Stage inherits Rectangle {
     callback back();
     background: Theme.ground;
 
-    property <int> people: State.stage-tiles.length;
-    property <int> n: root.people + (State.stage-more-line != "" ? 1 : 0);
+    property <int> n: State.stage-tiles.length;
     property <length> gap: Theme.gap-md;
     property <length> grid-w: grid.width;
     property <length> grid-h: grid.height - root.alone-room;
     property <length> alone-room: root.n <= 1 ? Theme.small + Theme.gap-xl : 0px;
-    property <length> most: Theme.touch ? 100000px : 560px;
-    /// No square is smaller than this; who does not fit joins the last.
-    property <length> least: 160px;
+    /// Someone alone is not a wall of one colour.
+    property <length> most: root.n <= 1 && !Theme.touch ? 560px : 100000px;
+    /// No square is smaller than this; who does not fit is counted.
+    property <length> least: 128px;
 
     pure function rows(c: int) -> int { return Math.ceil(root.n / c); }
     pure function side-in(c: int) -> length {
@@ -222,6 +196,8 @@ export component Stage inherits Rectangle {
     property <int> cols: root.n <= 1 ? 1 : Math.min(root.n, root.best6);
     property <length> side: Math.max(0px, root.side-in(root.cols));
     property <length> used-h: root.rows(root.cols) * root.side + (root.rows(root.cols) - 1) * root.gap;
+
+    property <length> used-w: root.cols * root.side + (root.cols - 1) * root.gap;
 
     // How many squares of the least size there is room for.
     property <int> capacity: Math.max(1,
@@ -245,7 +221,6 @@ export component Stage inherits Rectangle {
     VerticalLayout {
         ViewHeader {
             title: State.stage-name != "" ? State.stage-name : Tr.view-stage;
-            context: State.stage-context;
             can-go-back: root.can-go-back;
             back-name: Tr.back;
             ends-window: root.ends-window;
@@ -259,13 +234,12 @@ export component Stage inherits Rectangle {
                     channel-id: State.stage-channel;
                 }
             }
-            if RecordGate.shown : RecordBtn { }
         }
         HorizontalLayout {
             vertical-stretch: 1;
             padding: Theme.touch ? Theme.gap-md : Theme.margin;
             grid := RovingList {
-                count: root.people;
+                count: root.n;
                 columns: root.cols;
                 name: State.stage-tiles[self.current].name;
                 activated(i) => {
@@ -287,20 +261,21 @@ export component Stage inherits Rectangle {
                     frame: State.stage-frames[i];
                     ringed: grid.has-focus && grid.current == i;
                     focus-shown: grid.active;
+                    taken: more.visible && i == root.n - 1 && Math.mod(root.n, root.cols) == 0
+                        ? more.width + Theme.gap-xs : 0px;
                 }
                 // The ring is outside the tile, which clips.
-                if grid.active && root.people > 0 : Rectangle {
+                if grid.active && root.n > 0 : Rectangle {
                     x: root.x-of(grid.current);
                     y: root.y-of(grid.current);
                     width: root.side;
                     height: root.side;
                     Ring { on: true; corner: Math.clamp(root.side * 0.08, 10px, 20px); }
                 }
-                if State.stage-more-line != "" : MoreTile {
-                    x: root.x-of(root.people);
-                    y: root.y-of(root.people);
-                    width: root.side;
-                    height: root.side;
+                more := MoreLabel {
+                    visible: State.stage-more-line != "";
+                    x: (grid.width + root.used-w) / 2 - self.width - Theme.gap-sm;
+                    y: (root.grid-h + root.used-h) / 2 - self.height - Theme.gap-sm;
                 }
                 if root.n <= 1 : Text {
                     y: root.n == 0 ? (parent.height - self.height) / 2

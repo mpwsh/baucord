@@ -1229,7 +1229,7 @@ component CreditsSection inherits VerticalLayout {
     GroupHeader { text: Tr.credits-super-testers; }
     for name in SettingsState.credits-super : Text {
         text: name;
-        color: Theme.strong;
+        color: Theme.gold;
         font-size: Theme.large;
         font-weight: Theme.bold;
         horizontal-alignment: center;
@@ -1283,7 +1283,6 @@ component LicenseEntry inherits Pressable {
     border-radius: Theme.radius-sm;
     ring-corner: root.border-radius;
     background: root.down ? Theme.pressed : root.hovered ? Theme.hover : transparent;
-    clicked => { SettingsLogic.license-toggled(root.data.entry); }
     Glyph {
         x: Theme.gap-xs;
         y: Theme.gap-sm;
@@ -1365,7 +1364,10 @@ component LicensesSection inherits VerticalLayout {
                     }
                     if row.kind == 1 : LicenseEntry {
                         data: row;
-                        clicked => { list.current = i; }
+                        clicked => {
+                            list.current = i;
+                            SettingsLogic.license-toggled(row.entry);
+                        }
                     }
                     if row.kind == 2 : LicenseLine {
                         text: row.text;
