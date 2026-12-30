@@ -9,10 +9,10 @@
 //!   `BAUCORD_SYSTEM_TITLEBAR=1` brings the system's frame back, for a
 //!   compositor that disagrees with windows that draw their own.
 
+use i18n::t;
 use slint::winit_030::winit::window::ResizeDirection;
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::ComponentHandle;
-use i18n::t;
 use ui::{Chrome, Theme, WindowEdge, WindowLogic};
 
 /// The environment variable that keeps the system's frame.
@@ -190,8 +190,8 @@ fn center_buttons(window: &winit::window::Window, strip: f64) {
     use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
 
     // Full screen, they are in the bar that slides down.
-    let Some(frame) = system_window(window)
-        .filter(|w| !w.styleMask().contains(NSWindowStyleMask::FullScreen))
+    let Some(frame) =
+        system_window(window).filter(|w| !w.styleMask().contains(NSWindowStyleMask::FullScreen))
     else {
         return;
     };
