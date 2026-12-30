@@ -146,10 +146,22 @@ impl NoiseGate {
         )
     }
 
+    /// Shut, with nothing of the last word still fading out.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.state == GateState::Closed
+    }
+
+    /// The level it opens at (RMS, linear).
+    #[must_use]
+    pub fn threshold(&self) -> f32 {
+        f32::from_bits(self.knobs.threshold.load(Ordering::Relaxed))
+    }
+
     /// Run the gate state machine on one frame. Returns whether the
     /// gate is open after processing.
     fn process_inner(&mut self, samples: &mut [f32]) -> bool {
-        let open_threshold = f32::from_bits(self.knobs.threshold.load(Ordering::Relaxed));
+        let open_threshold = self.threshold();
         let close_threshold = open_threshold * self.hysteresis_ratio;
 
         // Update envelope from frame RMS (per-frame, not per-sample;

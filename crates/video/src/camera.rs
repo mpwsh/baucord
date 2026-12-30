@@ -688,6 +688,15 @@ pub fn downscale_rgba_into(
     let step = (frame.width.min(frame.height) / lines.max(1)).max(1);
     let (width, height) = (frame.width / step, frame.height / step);
     let (w, h, step) = (width as usize, height as usize, step as usize);
+    if frame.format == PixelFormat::Nv12 {
+        out.resize(w * h * 4, 0);
+        let size = (frame.width, frame.height);
+        if let Err(e) = crate::nv12::to_rgba_into(&frame.data, size, step, mirror, out) {
+            log::warn!("camera: the self-view has no picture: {e}");
+            return (0, 0);
+        }
+        return (width, height);
+    }
     let src_row = frame.width as usize * 4;
     let swap = frame.format != PixelFormat::Rgba;
     out.resize(w * h * 4, 0);
@@ -1041,6 +1050,24 @@ mod tests {
         downscale_rgba_into(&numbered(PixelFormat::Rgba), 2, false, &mut px);
         assert_eq!(px.as_ptr(), before);
         assert_eq!(&px[..4], &[0, 100, 200, 255]);
+    }
+
+    #[test]
+    fn the_self_view_of_a_phone_is_made_at_its_own_size() {
+        // White, 640x480 upright, at 240 lines: every second pixel.
+        let mut frame = Frame {
+            data: vec![128; crate::nv12::len(480, 640)],
+            width: 480,
+            height: 640,
+            timestamp_ms: 0,
+            format: PixelFormat::Nv12,
+        };
+        frame.data[..480 * 640].fill(235);
+        let mut px = Vec::new();
+        assert_eq!(downscale_rgba_into(&frame, 240, true, &mut px), (240, 320));
+        assert_eq!(px, vec![255; 240 * 320 * 4]);
+        frame.data.pop();
+        assert_eq!(downscale_rgba_into(&frame, 240, true, &mut px), (0, 0));
     }
 
     #[test]

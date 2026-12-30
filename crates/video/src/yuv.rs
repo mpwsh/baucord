@@ -260,6 +260,17 @@ pub enum Matrix {
     Bt2020,
 }
 
+impl Matrix {
+    /// How much of the luma is red, and how much blue.
+    pub(crate) const fn weights(self) -> (f64, f64) {
+        match self {
+            Self::Bt601 => (0.299, 0.114),
+            Self::Bt709 => (0.2126, 0.0722),
+            Self::Bt2020 => (0.2627, 0.0593),
+        }
+    }
+}
+
 /// Sample range: studio swing (Y 16..=235, C 16..=240) or full 0..=255.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
@@ -276,25 +287,21 @@ pub struct ColorSpec {
 
 /// Fixed-point (Q14) conversion constants for one [`ColorSpec`].
 #[derive(Clone, Copy, Debug)]
-struct Coeffs {
-    y_off: i32,
-    cy: i32,
-    crv: i32,
-    cgu: i32,
-    cgv: i32,
-    cbu: i32,
+pub(crate) struct Coeffs {
+    pub(crate) y_off: i32,
+    pub(crate) cy: i32,
+    pub(crate) crv: i32,
+    pub(crate) cgu: i32,
+    pub(crate) cgv: i32,
+    pub(crate) cbu: i32,
 }
 
 const Q: i32 = 14;
 const ROUND: i32 = 1 << (Q - 1);
 
 impl Coeffs {
-    fn new(spec: ColorSpec) -> Self {
-        let (kr, kb) = match spec.matrix {
-            Matrix::Bt601 => (0.299, 0.114),
-            Matrix::Bt709 => (0.2126, 0.0722),
-            Matrix::Bt2020 => (0.2627, 0.0593),
-        };
+    pub(crate) fn new(spec: ColorSpec) -> Self {
+        let (kr, kb) = spec.matrix.weights();
         let kg = 1.0 - kr - kb;
         // R = Y + 2(1-Kr)·Cr ; B = Y + 2(1-Kb)·Cb ;
         // G = Y − 2Kb(1-Kb)/Kg·Cb − 2Kr(1-Kr)/Kg·Cr
@@ -320,7 +327,7 @@ impl Coeffs {
 
     #[inline]
     #[allow(clippy::many_single_char_names)]
-    fn px(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
+    pub(crate) fn px(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
         let y = (i32::from(y) - self.y_off) * self.cy + ROUND;
         let u = i32::from(u) - 128;
         let v = i32::from(v) - 128;
@@ -611,7 +618,13 @@ fn convert_row_planar(co: &Coeffs, y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8])
 /// short rows first (a row of chroma is under 1 KB), so the conversion
 /// itself is the planar loop.
 #[inline]
-fn convert_row_interleaved(co: &Coeffs, y: &[u8], uv: &[u8], u_first: bool, dst: &mut [u8]) {
+pub(crate) fn convert_row_interleaved(
+    co: &Coeffs,
+    y: &[u8],
+    uv: &[u8],
+    u_first: bool,
+    dst: &mut [u8],
+) {
     const MAX_COLS: usize = 2048;
     let cols = uv.len() / 2;
     let mut u_buf = [0u8; MAX_COLS];
@@ -639,11 +652,11 @@ fn convert_row_interleaved(co: &Coeffs, y: &[u8], uv: &[u8], u_first: bool, dst:
 /// One row at half size: every second luma sample, each with a chroma
 /// pair of its own. As many pixels as `dst` holds.
 #[inline]
-fn convert_row_halved<'a>(
+pub(crate) fn convert_row_halved<'a>(
     co: &Coeffs,
-    y: impl Iterator<Item = &'a u8>,
-    u: impl Iterator<Item = &'a u8>,
-    v: impl Iterator<Item = &'a u8>,
+    y: impl IntoIterator<Item = &'a u8>,
+    u: impl IntoIterator<Item = &'a u8>,
+    v: impl IntoIterator<Item = &'a u8>,
     dst: &mut [u8],
 ) {
     for (((px, &y), &u), &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(y).zip(u).zip(v) {

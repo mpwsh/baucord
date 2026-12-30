@@ -1,10 +1,10 @@
 //! iOS's H.264 encoder: a `VTCompressionSession`, for the phone's own
 //! camera. `mediacodec_encoder.rs` is the sibling.
 //!
-//! The camera's BGRA picture is lent to the session without a copy and
+//! The camera's picture is written into the session's one buffer and
 //! encoded synchronously: `complete_frames` returns once the callback
-//! has run, so nothing refers to the picture, or to this stack, after
-//! [`VideoEncoder::encode`] does. The session writes length-prefixed
+//! has run, so nothing reads the buffer, or this stack, after
+//! [`VideoEncoder::encode`] returns. The session writes length-prefixed
 //! units; [`annexb::from_avcc`] makes them what the wire carries, with
 //! the parameter sets in front of every keyframe.
 //!
@@ -26,7 +26,15 @@ use objc2_core_media::{
     kCMTimeInvalid, kCMVideoCodecType_H264, CMFormatDescription, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
 };
-use objc2_core_video::{kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferCreateWithBytes};
+use objc2_core_video::{
+    kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+};
 use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
@@ -37,10 +45,9 @@ use objc2_video_toolbox::{
     VTSessionSetProperty,
 };
 
-use crate::upright::{Fit, PHONE_FPS};
-use crate::{
-    annexb, CodecError, EncodedFrame, EncoderPreference, Frame, PixelFormat, Quality, VideoEncoder,
-};
+use crate::nv12::{self, Fit};
+use crate::upright::PHONE_FPS;
+use crate::{annexb, CodecError, EncodedFrame, EncoderPreference, Frame, Quality, VideoEncoder};
 
 /// Seconds between keyframes nobody asked for. A viewer who needs one
 /// asks.
@@ -48,6 +55,7 @@ const KEYFRAME_EVERY_S: i32 = 10;
 
 struct Session {
     vt: CFRetained<VTCompressionSession>,
+    picture: CFRetained<CVPixelBuffer>,
     size: (u32, u32),
     bitrate: u32,
 }
@@ -148,6 +156,7 @@ impl VideoToolboxEncoder {
         let mut session = Session {
             // SAFETY: the +1 reference `create` gave us.
             vt: unsafe { CFRetained::from_raw(vt) },
+            picture: buffer(size)?,
             size,
             bitrate,
         };
@@ -204,44 +213,98 @@ impl VideoToolboxEncoder {
     }
 }
 
-/// `frame`'s bytes as a pixel buffer that borrows them.
-fn lend(frame: &Frame) -> Result<CFRetained<CVPixelBuffer>, CodecError> {
-    let row = frame.width as usize * 4;
-    if frame.data.len() < row * frame.height as usize || row == 0 {
-        return Err(CodecError::Encode(format!(
-            "{} bytes for a {}x{} picture",
-            frame.data.len(),
-            frame.width,
-            frame.height
-        )));
-    }
+/// The buffer the pictures of `size` are handed over in, one after the
+/// other: each is encoded before the next is written.
+fn buffer(size: (u32, u32)) -> Result<CFRetained<CVPixelBuffer>, CodecError> {
     let mut raw: *mut CVPixelBuffer = ptr::null_mut();
-    // SAFETY: the bytes are as many as the size and row length say
-    // (checked above) and outlive the buffer: `encode` drops it before
-    // it returns `frame` to its owner, after the session is done with
-    // it. Nothing writes through the pointer. No release callback, since
-    // nothing is handed over. `raw` receives a +1 reference on success.
+    // An `IOSurface` behind it: the encoder's hardware reads it where it
+    // is, instead of from a copy.
+    let none = CFDictionary::<CFString, CFType>::empty();
+    // SAFETY: an immutable constant of CoreVideo, whose value is a
+    // dictionary, empty for the defaults.
+    let attributes = unsafe {
+        CFDictionary::<CFString, CFDictionary>::from_slices(
+            &[kCVPixelBufferIOSurfacePropertiesKey],
+            &[(*none).as_ref()],
+        )
+    };
+    // SAFETY: attributes of the types their keys document; `raw`
+    // receives a +1 reference on success.
     let status = unsafe {
-        CVPixelBufferCreateWithBytes(
+        CVPixelBufferCreate(
             None,
-            frame.width as usize,
-            frame.height as usize,
-            kCVPixelFormatType_32BGRA,
-            NonNull::from(frame.data.as_slice()).cast(),
-            row,
-            None,
-            ptr::null_mut(),
-            None,
+            size.0 as usize,
+            size.1 as usize,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            Some((*attributes).as_ref()),
             NonNull::from(&mut raw),
         )
     };
-    match NonNull::new(raw).filter(|_| status == 0) {
-        // SAFETY: the +1 reference the call gave us.
-        Some(buffer) => Ok(unsafe { CFRetained::from_raw(buffer) }),
-        None => Err(CodecError::Encode(format!(
+    let Some(buffer) = NonNull::new(raw).filter(|_| status == 0) else {
+        return Err(CodecError::EncoderInit(format!(
             "pixel buffer: CVReturn {status}"
-        ))),
+        )));
+    };
+    // SAFETY: the +1 reference the call gave us.
+    let buffer = unsafe { CFRetained::from_raw(buffer) };
+    // Its colours, or the session may take them for others and convert.
+    // SAFETY: immutable constants of CoreVideo, each the kind of value
+    // its key documents.
+    unsafe {
+        for (key, value) in [
+            (
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            ),
+            (
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+            ),
+            (
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+            ),
+        ] {
+            buffer.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
+        }
     }
+    Ok(buffer)
+}
+
+/// Writes `frame` into `buffer`, which is of its size.
+fn fill(buffer: &CVPixelBuffer, frame: &Frame) -> Result<(), CodecError> {
+    let bad = |what: String| CodecError::Encode(what);
+    let (y, uv) = nv12::planes(&frame.data, (frame.width, frame.height)).map_err(bad)?;
+    let row = frame.width as usize;
+    let flags = CVPixelBufferLockFlags::empty();
+    // SAFETY: a valid pixel buffer, unlocked below on every path.
+    let locked = unsafe { CVPixelBufferLockBaseAddress(buffer, flags) };
+    if locked != 0 {
+        return Err(bad(format!("lock: CVReturn {locked}")));
+    }
+    let mut written = Ok(());
+    for (i, from) in [y, uv.as_flattened()].into_iter().enumerate() {
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, i);
+        let rows = CVPixelBufferGetHeightOfPlane(buffer, i);
+        let base = CVPixelBufferGetBaseAddressOfPlane(buffer, i);
+        if base.is_null() || stride < row || rows * row < from.len() {
+            written = Err(bad(format!("plane {i}: {rows} rows of {stride}")));
+            break;
+        }
+        // SAFETY: while locked, `base` points at `rows` rows of `stride`
+        // bytes, which nobody else reads or writes: the last picture's
+        // encoding has ended.
+        let to = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), stride * rows) };
+        for (to, from) in to.chunks_mut(stride).zip(from.chunks_exact(row)) {
+            to[..row].copy_from_slice(from);
+        }
+    }
+    // SAFETY: locked above, with the same flags.
+    let unlocked = unsafe { CVPixelBufferUnlockBaseAddress(buffer, flags) };
+    if unlocked != 0 {
+        warn!("VideoToolbox encoder: unlock: CVReturn {unlocked}");
+    }
+    written
 }
 
 /// The session's callback: runs inside `complete_frames`.
@@ -320,9 +383,6 @@ fn parameter_sets(format: &CMFormatDescription) -> Vec<Vec<u8>> {
 
 impl VideoEncoder for VideoToolboxEncoder {
     fn encode(&mut self, frame: &Frame) -> Result<Vec<EncodedFrame>, CodecError> {
-        if frame.format != PixelFormat::Bgra {
-            return Err(CodecError::Encode("the camera's pictures are BGRA".into()));
-        }
         // Out of `self` while the session is fed from it.
         let mut fitted = std::mem::take(&mut self.fitted);
         let units = fitted
@@ -381,15 +441,15 @@ impl VideoToolboxEncoder {
             };
             CFDictionary::<CFString, CFBoolean>::from_slices(&[key], &[yes])
         });
-        let picture = lend(frame)?;
+        fill(&session.picture, frame)?;
         let mut output: Output = None;
-        // SAFETY: the picture and `output` outlive the call that uses
+        // SAFETY: the buffer and `output` outlive the call that uses
         // them: `complete_frames` below returns once the callback for
         // every picture given has run. It runs whatever `encode_frame`
         // answered, so an error leaves nothing pending either.
         let (given, finished) = unsafe {
             let given = session.vt.encode_frame(
-                &picture,
+                &session.picture,
                 CMTime::new(i64::try_from(frame.timestamp_ms).unwrap_or(0), 1000),
                 kCMTimeInvalid,
                 options.as_ref().map(|o| (**o).as_ref()),
@@ -398,7 +458,6 @@ impl VideoToolboxEncoder {
             );
             (given, session.vt.complete_frames(kCMTimeInvalid))
         };
-        drop(picture);
         if given != 0 || finished != 0 {
             // Lost, as after the background: made again at the next
             // picture, which then is a keyframe. An error here turns the

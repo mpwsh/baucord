@@ -1181,6 +1181,11 @@ fn open_session(
     let in_pix = match src_format {
         PixelFormat::Rgba => Pixel::RGBA,
         PixelFormat::Bgra => Pixel::BGRA,
+        PixelFormat::Nv12 => {
+            return Err(CodecError::EncoderInit(
+                "NV12 is for a phone's own encoder".into(),
+            ))
+        }
     };
 
     // new_with_codec (allocation *with* the codec) is required, not

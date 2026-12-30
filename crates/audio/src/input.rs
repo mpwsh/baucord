@@ -647,6 +647,7 @@ fn worker_loop(
 
             let mut ctx = FrameContext {
                 input_gain: f32::from_bits(config.input_gain.load(Ordering::Relaxed)),
+                metered: stats.metered(),
                 ..FrameContext::default()
             };
 

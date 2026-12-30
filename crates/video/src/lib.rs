@@ -47,6 +47,7 @@ pub mod held;
 pub mod mediacodec;
 #[cfg(target_os = "android")]
 pub mod mediacodec_encoder;
+pub mod nv12;
 pub mod pool;
 // Drawn by the Windows capture only; compiled for the tests everywhere.
 #[cfg(any(target_os = "windows", test))]
@@ -361,16 +362,20 @@ pub const fn clamp_bitrate_scale_pct(pct: u32) -> u32 {
 // Frame types
 // ---------------------------------------------------------------------------
 
-/// Byte layout of a [`Frame`]'s pixel data (4 bytes per pixel either way).
+/// Byte layout of a [`Frame`]'s pixel data.
 ///
 /// The DXGI streaming backend delivers **BGRA** exactly as the desktop
 /// stores it; converting to RGBA on the CPU would be a wasted full-frame
 /// pass, since swscale accepts BGRA input directly. The screenshot
-/// backend (and everything else) stays RGBA.
+/// backend (and everything else) stays RGBA. A phone's camera gives what
+/// its encoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
+    /// Four bytes a pixel, as the next.
     Rgba,
     Bgra,
+    /// See [`nv12`].
+    Nv12,
 }
 
 /// A raw captured frame ready for encoding (see [`PixelFormat`] for the

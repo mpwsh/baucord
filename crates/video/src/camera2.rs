@@ -8,8 +8,8 @@
 //! Shape: one repeating request into an `AImageReader`. Its listener,
 //! on a thread of the system's, only rings a bell; [`Camera::frame`]
 //! waits for it on the camera thread, takes the newest picture, and
-//! turns it upright (`crate::upright`). While no camera is open nothing
-//! of this runs: no thread, no timer.
+//! makes it the encoder's, upright (`crate::nv12`). While no camera is
+//! open nothing of this runs: no thread, no timer.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
@@ -22,8 +22,9 @@ use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::native_window::NativeWindow;
 
 use crate::camera::{Camera, CameraError, CameraInfo, BACK, FRONT};
+use crate::nv12::{self, CameraPlanes};
 use crate::upright::{self, Pace, Turn, PHONE_FPS};
-use crate::yuv::{self, ColorSpec, Matrix, Plane, Range, Yuv420Layout};
+use crate::yuv::{ColorSpec, Matrix, Range};
 use crate::{Frame, PixelFormat};
 
 /// How long the camera may say nothing before it is taken as gone. The
@@ -499,7 +500,6 @@ pub struct Camera2 {
     opened: Instant,
     pace: Pace,
     /// Reused from picture to picture.
-    planes: Vec<u8>,
     sideways: Vec<u8>,
     spare: Option<Vec<u8>>,
 }
@@ -645,38 +645,30 @@ pub fn open(index: u32, short: u32) -> Result<Camera2, CameraError> {
         rate,
         opened: Instant::now(),
         pace: Pace::default(),
-        planes: Vec::new(),
         sideways: Vec::new(),
         spare: None,
     })
 }
 
-/// The image's three planes, one after the other in `planes`, and where
-/// they are.
-fn gather(image: &Image, planes: &mut Vec<u8>) -> Result<Yuv420Layout, CameraError> {
+/// The image's three planes, where the camera left them.
+fn planes_of(image: &Image) -> Result<CameraPlanes<'_>, CameraError> {
     let bad = |e: ndk::media_error::MediaError| CameraError::Decode(e.to_string());
     let side = |v: i32| {
         u32::try_from(v).map_err(|_| CameraError::Decode(format!("a side or stride of {v}")))
     };
-    planes.clear();
-    let mut plane = |i: i32| -> Result<Plane, CameraError> {
-        let offset = planes.len();
-        planes.extend_from_slice(image.plane_data(i).map_err(bad)?);
-        Ok(Plane {
-            offset,
-            row_stride: side(image.plane_row_stride(i).map_err(bad)?)? as usize,
-            pixel_stride: side(image.plane_pixel_stride(i).map_err(bad)?)? as usize,
-        })
-    };
-    Ok(Yuv420Layout {
-        y: plane(0)?,
-        u: plane(1)?,
-        v: plane(2)?,
-        crop_x: 0,
-        crop_y: 0,
+    let stride = |i: i32| side(image.plane_row_stride(i).map_err(bad)?).map(|v| v as usize);
+    // Luma is never interleaved, and U and V are strided alike: Android
+    // promises both of YUV_420_888.
+    Ok(CameraPlanes {
+        y: image.plane_data(0).map_err(bad)?,
+        y_stride: stride(0)?,
+        u: image.plane_data(1).map_err(bad)?,
+        v: image.plane_data(2).map_err(bad)?,
+        c_stride: stride(1)?,
+        c_step: side(image.plane_pixel_stride(1).map_err(bad)?)? as usize,
         width: side(image.width().map_err(bad)?)?,
         height: side(image.height().map_err(bad)?)?,
-        step: 1,
+        color: CAMERA_COLOR,
     })
 }
 
@@ -722,30 +714,19 @@ impl Camera2 {
 impl Camera for Camera2 {
     fn frame(&mut self) -> Result<Frame, CameraError> {
         let image = self.next()?;
-        let layout = gather(&image, &mut self.planes)?;
-        // The reader wants it back before the conversion.
-        drop(image);
-        let turn = self.turn();
         let mut data = self.spare.take().unwrap_or_default();
-        let bytes = layout.width as usize * layout.height as usize * 4;
-        let convert = |out: &mut Vec<u8>| {
-            out.resize(bytes, 0);
-            yuv::to_rgba_into(&self.planes, &layout, CAMERA_COLOR, out, None)
-        };
-        if turn == Turn::None {
-            convert(&mut data)
-        } else {
-            convert(&mut self.sideways)
-                .and_then(|()| upright::turn_into(&self.sideways, layout.width, turn, &mut data))
-        }
-        .map_err(CameraError::Decode)?;
-        let (width, height) = turn.size(layout.width, layout.height);
+        // Read where it lies: the reader holds two more meanwhile.
+        let (width, height) = planes_of(&image).and_then(|from| {
+            nv12::from_camera(&from, self.turn(), &mut self.sideways, &mut data)
+                .map_err(CameraError::Decode)
+        })?;
+        drop(image);
         Ok(Frame {
             data,
             width,
             height,
             timestamp_ms: u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX),
-            format: PixelFormat::Rgba,
+            format: PixelFormat::Nv12,
         })
     }
 

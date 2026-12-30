@@ -12,7 +12,7 @@
 //! told to start (`Hooks::ask_camera`): the prompt's answer comes on a
 //! callback.
 
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -31,22 +31,29 @@ use objc2_av_foundation::{
     AVCaptureSessionPreset1920x1080, AVCaptureSessionPreset640x480, AVCaptureVideoDataOutput,
     AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFRetained, CFType};
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, CVPixelBufferGetBaseAddress,
-    CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use crate::camera::{Camera, CameraError, CameraInfo, BACK, FRONT};
-use crate::upright::{Pace, PHONE_FPS};
-use crate::{yuv, Frame, PixelFormat};
+use crate::nv12::{self, CameraPlanes};
+use crate::upright::{Pace, Turn, PHONE_FPS};
+use crate::yuv::{ColorSpec, Matrix, Range};
+use crate::{Frame, PixelFormat};
 
 /// How long the camera may say nothing before it is taken as gone.
 const SILENT: Duration = Duration::from_secs(5);
+/// What the pictures are asked for in: what the camera and the encoder
+/// both work in, every iPhone's. BGRA was converted twice.
+const PICTURES: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 /// The sizes asked for, smallest first: long side, short side.
 const SIZES: [(u32, u32); 3] = [(640, 480), (1280, 720), (1920, 1080)];
 
@@ -300,9 +307,9 @@ pub fn open(index: u32, short: u32) -> Result<AvCamera, CameraError> {
             // CFString and NSString are the same object, bridged.
             &*(&raw const *key).cast::<NSString>()
         };
-        let bgra = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-        let bgra: &AnyObject = bgra.as_ref();
-        let settings = NSDictionary::from_slices(&[key], &[bgra]);
+        let format = NSNumber::new_u32(PICTURES);
+        let format: &AnyObject = format.as_ref();
+        let settings = NSDictionary::from_slices(&[key], &[format]);
         output.setVideoSettings(Some(&settings));
         output.setAlwaysDiscardsLateVideoFrames(true);
         output.setSampleBufferDelegate_queue(
@@ -397,47 +404,89 @@ impl AvCamera {
     }
 }
 
-/// The picture of `sample`, its rows packed into `out`; its size.
+/// The colours of a picture. HD ones say BT.709, which is the encoder's
+/// own; the small ones BT.601.
+fn color_of(image: &CVPixelBuffer) -> ColorSpec {
+    // SAFETY: immutable constants of CoreVideo, and a valid buffer; the
+    // mode is not asked for.
+    let is_601 = unsafe {
+        image
+            .attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut())
+            .is_some_and(|matrix| {
+                let of_601: &CFType = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+                *matrix == *of_601
+            })
+    };
+    ColorSpec {
+        matrix: if is_601 { Matrix::Bt601 } else { Matrix::Bt709 },
+        range: Range::Limited,
+    }
+}
+
+/// The picture of `sample` as the encoder takes it, in `out`; its size.
 fn copy_out(sample: &CMSampleBuffer, out: &mut Vec<u8>) -> Result<(u32, u32), CameraError> {
     let bad = |what: String| CameraError::Decode(what);
     // SAFETY: a valid sample buffer; the image is retained.
     let image = unsafe { sample.image_buffer() }.ok_or_else(|| bad("no picture".into()))?;
-    let height = CVPixelBufferGetHeight(&image);
-    let side = |v: usize| u32::try_from(v).map_err(|_| bad(format!("a side of {v}")));
-    let (w, h) = (side(CVPixelBufferGetWidth(&image))?, side(height)?);
     let format = CVPixelBufferGetPixelFormatType(&image);
-    if format != kCVPixelFormatType_32BGRA {
+    if format != PICTURES || CVPixelBufferGetPlaneCount(&image) != 2 {
         return Err(bad(format!("pixel format {format:#x}")));
     }
+    let side = |v: usize| u32::try_from(v).map_err(|_| bad(format!("a side of {v}")));
+    let (width, height) = (
+        side(CVPixelBufferGetWidth(&image))?,
+        side(CVPixelBufferGetHeight(&image))?,
+    );
+    let color = color_of(&image);
     // SAFETY: a valid pixel buffer, unlocked below on every path.
     let locked = unsafe { CVPixelBufferLockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
     if locked != 0 {
         return Err(bad(format!("lock: CVReturn {locked}")));
     }
-    let stride = CVPixelBufferGetBytesPerRow(&image);
-    let base = CVPixelBufferGetBaseAddress(&image);
-    let copied = if base.is_null() {
-        Err("no base address".to_string())
-    } else {
-        // SAFETY: while locked, `base` points at `height` rows of
-        // `stride` bytes.
-        let rows = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), stride * height) };
-        yuv::pack_rows(rows, stride, w, h, out)
+    // A plane's bytes, and how long its rows are.
+    let plane = |i: usize| {
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(&image, i);
+        let rows = CVPixelBufferGetHeightOfPlane(&image, i);
+        let base = CVPixelBufferGetBaseAddressOfPlane(&image, i);
+        if base.is_null() {
+            return (&[][..], stride);
+        }
+        // SAFETY: while locked, `base` points at `rows` rows of `stride`
+        // bytes. The slice is read before the unlock below and kept by
+        // nobody.
+        let bytes = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), stride * rows) };
+        (bytes, stride)
     };
+    let ((y, y_stride), (uv, c_stride)) = (plane(0), plane(1));
+    let converted = nv12::from_camera(
+        &CameraPlanes {
+            y,
+            y_stride,
+            u: uv,
+            v: uv.get(1..).unwrap_or_default(),
+            c_stride,
+            c_step: 2,
+            width,
+            height,
+            color,
+        },
+        // iOS has turned it.
+        Turn::None,
+        &mut Vec::new(),
+        out,
+    );
     // SAFETY: locked above, with the same flags.
     let unlocked =
         unsafe { CVPixelBufferUnlockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
     if unlocked != 0 {
         warn!("camera: unlock: CVReturn {unlocked}");
     }
-    copied.map_err(bad)?;
-    Ok((w, h))
+    converted.map_err(bad)
 }
 
 impl Camera for AvCamera {
     fn frame(&mut self) -> Result<Frame, CameraError> {
         let mut data = self.spare.take().unwrap_or_default();
-        data.clear();
         // The camera thread is ours, not a run loop's: nobody else drains
         // what AVFoundation autoreleases on it.
         let (width, height) = autoreleasepool(|_| {
@@ -449,7 +498,7 @@ impl Camera for AvCamera {
             width,
             height,
             timestamp_ms: u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX),
-            format: PixelFormat::Bgra,
+            format: PixelFormat::Nv12,
         })
     }
 
@@ -479,6 +528,6 @@ impl Camera for AvCamera {
     }
 
     fn mode(&self) -> String {
-        format!("{}x{} {PHONE_FPS} fps BGRA", self.size.0, self.size.1)
+        format!("{}x{} {PHONE_FPS} fps NV12", self.size.0, self.size.1)
     }
 }

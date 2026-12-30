@@ -39,6 +39,10 @@ server has no changes: the apps can update by themselves.
   mobile data kept the radio from ever resting. Now it is every 20.
 - **Several cameras cost a phone less.** Their pictures are drawn
   together, up to 30 times a second, where each one redrew the screen.
+- **Your own camera costs a phone less.** Its picture was converted twice
+  on the way out; now it is once, for a quarter of the work.
+- **Noise removal rests while nobody speaks**, on phones and computers.
+  It is back before the first word: words start as they did.
 
 ### Fixed
 
