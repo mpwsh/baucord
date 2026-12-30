@@ -22,7 +22,7 @@ import { StartupView } from "startup.slint";
 import { Sidebar } from "sidebar.slint";
 import { Stage } from "stage.slint";
 import { Inbox, InboxEmpty } from "inbox.slint";
-import { LinkDetails } from "call.slint";
+import { LinkDetails, LinkSpot } from "call.slint";
 import { ChatPane } from "chat.slint";
 import { SettingsPanel, SettingsState, SettingsLogic, SettingsField } from "settings.slint";
 import { AdminPanel, AdminState, AdminLogic, AdminUserRow, AdminRoleRow, AdminRestrictionRow, AdminInviteRow, AdminChannelRow, AdminBlobRow, AdminAuditRow } from "admin.slint";
@@ -291,7 +291,7 @@ export component MainWindow inherits Window {
     property <int> tabs-focus-tick: 0;
     property <int> pane-focus-tick: 0;
     property <bool> can-step-back: State.phase == Phase.main && !root.pages-open
-        && (root.talk-open || (root.narrow && State.pane-open));
+        && (root.talk-open || (root.narrow && State.pane-open) || (Theme.touch && LinkSpot.shown));
     // Back has to reach a key handler that takes it, or Android ends
     // the activity: `nav-keys` sees keys only while it, or something
     // inside it, has the focus.
@@ -301,7 +301,9 @@ export component MainWindow inherits Window {
         }
     }
     function step-back() {
-        if (root.talk-open) {
+        if (Theme.touch && LinkSpot.shown) {
+            LinkSpot.close();
+        } else if (root.talk-open) {
             State.narrow-chat-open = false;
         } else {
             Logic.pane-back();

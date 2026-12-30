@@ -37,7 +37,7 @@ use objc2_video_toolbox::{
     VTSessionSetProperty,
 };
 
-use crate::upright::PHONE_FPS;
+use crate::upright::{Fit, PHONE_FPS};
 use crate::{
     annexb, CodecError, EncodedFrame, EncoderPreference, Frame, PixelFormat, Quality, VideoEncoder,
 };
@@ -91,6 +91,7 @@ pub struct VideoToolboxEncoder {
     want_keyframe: bool,
     /// Sessions lost one after the other, with no picture between.
     lost: u32,
+    fitted: Fit,
 }
 
 // SAFETY: `VTCompressionSession` may be used from any thread, one at a
@@ -112,6 +113,7 @@ impl VideoToolboxEncoder {
             session: None,
             want_keyframe: false,
             lost: 0,
+            fitted: Fit::default(),
         })
     }
 
@@ -321,9 +323,42 @@ impl VideoEncoder for VideoToolboxEncoder {
         if frame.format != PixelFormat::Bgra {
             return Err(CodecError::Encode("the camera's pictures are BGRA".into()));
         }
+        // Out of `self` while the session is fed from it.
+        let mut fitted = std::mem::take(&mut self.fitted);
+        let units = fitted
+            .fit(frame, self.quality.height())
+            .map_err(CodecError::Encode)
+            .and_then(|frame| self.encode_fitted(frame));
+        self.fitted = fitted;
+        units
+    }
+
+    fn force_keyframe(&mut self) {
+        self.want_keyframe = true;
+    }
+
+    fn set_bitrate_scale_pct(&mut self, pct: u32) {
+        self.bitrate_scale_pct = crate::clamp_bitrate_scale_pct(pct);
+    }
+
+    fn bitrate_scale_pct(&self) -> u32 {
+        self.bitrate_scale_pct
+    }
+
+    /// The next picture is made that size, never larger than the camera's.
+    fn set_quality(&mut self, quality: Quality) -> bool {
+        self.quality = quality;
+        true
+    }
+}
+
+impl VideoToolboxEncoder {
+    /// `frame`, at the size it is sent.
+    fn encode_fitted(&mut self, frame: &Frame) -> Result<Vec<EncodedFrame>, CodecError> {
         let size = (frame.width, frame.height);
         let bitrate = self.quality.scaled_bitrate(self.bitrate_scale_pct);
-        // The phone was turned: a stream of the new shape.
+        // The phone was turned, or the size stepped: a stream of the new
+        // shape.
         let session = match self.session.take() {
             Some(mut session) if session.size == size => {
                 if session.bitrate != bitrate {
@@ -390,23 +425,5 @@ impl VideoEncoder for VideoToolboxEncoder {
                 height: size.1,
             }]),
         }
-    }
-
-    fn force_keyframe(&mut self) {
-        self.want_keyframe = true;
-    }
-
-    fn set_bitrate_scale_pct(&mut self, pct: u32) {
-        self.bitrate_scale_pct = crate::clamp_bitrate_scale_pct(pct);
-    }
-
-    fn bitrate_scale_pct(&self) -> u32 {
-        self.bitrate_scale_pct
-    }
-
-    /// The camera's size is the phone's to choose: only the rate moves.
-    fn set_quality(&mut self, quality: Quality) -> bool {
-        self.quality = quality;
-        true
     }
 }

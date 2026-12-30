@@ -11,14 +11,11 @@
 use std::time::{Duration, Instant};
 
 use crate::yuv::Yuv420Layout;
+use crate::Frame;
 
 /// The frame rate a phone sends at most: smooth enough for a face, and
 /// a fifth less for the encoder than a webcam's thirty.
 pub const PHONE_FPS: u32 = 24;
-
-/// The short side a phone's camera is opened at. A picture on a tile is
-/// small, and every size up costs the encoder and the battery.
-pub const PHONE_SHORT_SIDE: u32 = 480;
 
 /// A turn clockwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,6 +101,93 @@ pub fn turn_into(src: &[u8], width: u32, turn: Turn, out: &mut Vec<u8>) -> Resul
         }
     }
     Ok(())
+}
+
+/// `src` (packed, four bytes a pixel) shrunk into `out` until its short
+/// side is `short`, its shape kept and both sides even; the size it came
+/// to. `None`, with `out` as it was, when it is no larger: the encoder
+/// takes it as it is. For a call that steps down while the camera stays
+/// open at its own size. Each pixel is blended from the four around its
+/// place, enough for the halves and two thirds asked of it.
+///
+/// # Errors
+/// `src` is smaller than its size says.
+pub fn shrink_into(
+    src: &[u8],
+    (width, height): (u32, u32),
+    short: u32,
+    out: &mut Vec<u8>,
+) -> Result<Option<(u32, u32)>, String> {
+    let least = width.min(height);
+    if short < 2 || least <= short {
+        return Ok(None);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let pixels = src.as_chunks::<4>().0;
+    if pixels.len() < w * h {
+        return Err(format!("{} bytes for a {w}x{h} picture", src.len()));
+    }
+    let to = |side: u32| side * short / least / 2 * 2;
+    let size = (to(width), to(height));
+    // Where each of `n` output pixels falls among `from`: the first of
+    // its two neighbours, and how far to the second, of 256.
+    let places = |n: u32, from: usize| -> Vec<(usize, u32)> {
+        (0..n as usize)
+            .map(|i| {
+                let at = ((2 * i + 1) * from * 128 / n as usize).saturating_sub(128);
+                (
+                    (at / 256).min(from - 2),
+                    if at / 256 > from - 2 {
+                        256
+                    } else {
+                        (at % 256) as u32
+                    },
+                )
+            })
+            .collect()
+    };
+    let (columns, rows) = (places(size.0, w), places(size.1, h));
+    out.resize(columns.len() * rows.len() * 4, 0);
+    for (row, &(y, fy)) in out.chunks_exact_mut(columns.len() * 4).zip(&rows) {
+        let (top, bottom) = (&pixels[y * w..][..w], &pixels[(y + 1) * w..][..w]);
+        for (d, &(x, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            for (c, d) in d.iter_mut().enumerate() {
+                let across = |row: &[[u8; 4]]| {
+                    u32::from(row[x][c]) * (256 - fx) + u32::from(row[x + 1][c]) * fx
+                };
+                *d = ((across(top) * (256 - fy) + across(bottom) * fy + 32_768) >> 16) as u8;
+            }
+        }
+    }
+    Ok(Some(size))
+}
+
+/// The size of a phone's pictures as `quality` sends them: the camera's
+/// own, or smaller once viewers lose packets.
+#[derive(Default)]
+pub struct Fit {
+    smaller: Option<Frame>,
+}
+
+impl Fit {
+    /// `frame`, or a smaller copy whose short side is `short`.
+    ///
+    /// # Errors
+    /// The frame's bytes are fewer than its size says.
+    pub fn fit<'a>(&'a mut self, frame: &'a Frame, short: u32) -> Result<&'a Frame, String> {
+        let mut data = self.smaller.take().map(|f| f.data).unwrap_or_default();
+        let size = shrink_into(&frame.data, (frame.width, frame.height), short, &mut data)?;
+        Ok(match size {
+            None => frame,
+            Some((width, height)) => self.smaller.insert(Frame {
+                data,
+                width,
+                height,
+                timestamp_ms: frame.timestamp_ms,
+                format: frame.format,
+            }),
+        })
+    }
 }
 
 /// Packed RGBA as BT.709 limited-range 4:2:0 in an encoder's buffer,
@@ -336,8 +420,41 @@ mod tests {
             (320, 240),
         ];
         assert_eq!(pick_size(&offers, 480), Some((640, 480)));
+        assert_eq!(pick_size(&offers, 720), Some((1280, 720)));
         assert_eq!(pick_size(&[(320, 240), (352, 288)], 480), Some((352, 288)));
         assert_eq!(pick_size(&[], 480), None);
+    }
+
+    #[test]
+    fn a_picture_shrinks_by_its_short_side_and_never_grows() {
+        let grey = |w: u32, h: u32| vec![90u8; (w * h * 4) as usize];
+        let mut out = Vec::new();
+        for (from, short, to) in [
+            ((720, 1280), 480, Some((480, 852))),
+            ((1280, 720), 480, Some((852, 480))),
+            ((960, 720), 480, Some((640, 480))),
+            ((480, 640), 480, None),
+            ((480, 640), 720, None),
+        ] {
+            let size = shrink_into(&grey(from.0, from.1), from, short, &mut out).unwrap();
+            assert_eq!(size, to, "{from:?} to {short}");
+            if let Some((w, h)) = size {
+                assert_eq!(out.len(), (w * h * 4) as usize);
+                assert!(out.iter().all(|&b| b == 90), "one grey stays that grey");
+            }
+        }
+        assert!(shrink_into(&[0; 16], (8, 8), 4, &mut out).is_err());
+    }
+
+    /// Left to right, dark to light: still in order, and the ends keep
+    /// their ends.
+    #[test]
+    fn a_shrunk_picture_is_blended_not_shuffled() {
+        let src: Vec<u8> = (0..6u8 * 6).flat_map(|i| [i % 6 * 50; 4]).collect();
+        let mut out = Vec::new();
+        assert_eq!(shrink_into(&src, (6, 6), 4, &mut out), Ok(Some((4, 4))));
+        let row: Vec<u8> = out[..16].iter().step_by(4).copied().collect();
+        assert_eq!(row, [13, 88, 163, 238]);
     }
 
     #[test]

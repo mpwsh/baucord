@@ -25,11 +25,20 @@ pub const SPOKE_FOR: Duration = Duration::from_millis(500);
 /// pause for breath does not take it away.
 pub const STAYS_FOR: Duration = Duration::from_secs(3);
 
+/// How many lines a camera's picture needs on its short side, by how many
+/// tiles share the window: a square of one or two is as large as the
+/// window, one of a dozen is a stamp. What a room costs to decode stays
+/// about what a full one does.
+#[must_use]
+pub const fn camera_lines(tiles: usize) -> u32 {
+    match tiles {
+        0..=2 => 1080,
+        3..=6 => 480,
+        _ => 360,
+    }
+}
+
 /// Someone in our channel, as the roster has them.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the roster row's flags one to one"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Person {
     pub id: u64,

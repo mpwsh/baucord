@@ -880,26 +880,22 @@ pub struct FfmpegDecoder {
     rgba_frame: Option<VideoFrame>,
     /// The split of the last call that produced a picture.
     last_timing: Option<crate::DecodeTiming>,
-    /// The largest picture handed out ([`VideoDecoder::set_output_bound`]).
-    bound: Option<(u32, u32)>,
+    /// The largest picture handed out ([`VideoDecoder::set_output_lines`]).
+    lines: Option<u32>,
 }
 
-/// `w × h` shrunk to fit `bound`, aspect kept, never upscaled, even.
-fn bounded(w: u32, h: u32, bound: Option<(u32, u32)>) -> (u32, u32) {
-    let Some((bw, bh)) = bound else {
+/// `w × h` shrunk until its short side is `lines`, aspect kept, never
+/// upscaled, even.
+fn bounded(w: u32, h: u32, lines: Option<u32>) -> (u32, u32) {
+    let short = w.min(h);
+    let Some(lines) = lines.filter(|lines| *lines < short) else {
         return (w, h);
     };
-    if w <= bw && h <= bh {
-        return (w, h);
-    }
-    let (w64, h64) = (u64::from(w), u64::from(h));
-    let (ow, oh) = if w64 * u64::from(bh) >= h64 * u64::from(bw) {
-        (u64::from(bw), h64 * u64::from(bw) / w64)
-    } else {
-        (w64 * u64::from(bh) / h64, u64::from(bh))
+    let to = |side: u32| {
+        let side = u64::from(side) * u64::from(lines) / u64::from(short);
+        u32::try_from(side & !1).unwrap_or(u32::MAX).max(2)
     };
-    let even = |v: u64| u32::try_from(v & !1).unwrap_or(u32::MAX).max(2);
-    (even(ow), even(oh))
+    (to(w), to(h))
 }
 
 /// Decoded widths that are a multiple of this convert straight into the
@@ -952,7 +948,7 @@ impl FfmpegDecoder {
             scratch_frame: VideoFrame::empty(),
             rgba_frame: None,
             last_timing: None,
-            bound: None,
+            lines: None,
         })
     }
 
@@ -1004,7 +1000,7 @@ impl FfmpegDecoder {
         let format = self.decoded_frame.format();
         let color_space = self.decoded_frame.color_space();
         let color_range = self.decoded_frame.color_range();
-        let (ow, oh) = bounded(w, h, self.bound);
+        let (ow, oh) = bounded(w, h, self.lines);
 
         // (Re)build the scaler when the source parameters change. This is
         // what makes mid-stream resolution/quality switches safe without
@@ -1096,8 +1092,8 @@ impl VideoDecoder for FfmpegDecoder {
         self.last_timing
     }
 
-    fn set_output_bound(&mut self, width: u32, height: u32) {
-        self.bound = Some((width, height));
+    fn set_output_lines(&mut self, lines: u32) {
+        self.lines = Some(lines);
     }
 
     fn flush(&mut self) {
@@ -1640,12 +1636,15 @@ fn scale_packed(
 mod tests {
     #[test]
     fn a_bounded_picture_keeps_its_aspect_and_is_never_upscaled() {
-        assert_eq!(bounded(1280, 720, Some((640, 360))), (640, 360));
-        assert_eq!(bounded(1920, 1080, Some((640, 360))), (640, 360));
-        assert_eq!(bounded(640, 480, Some((640, 360))), (480, 360));
-        assert_eq!(bounded(320, 240, Some((640, 360))), (320, 240), "never up");
+        assert_eq!(bounded(1280, 720, Some(360)), (640, 360));
+        assert_eq!(bounded(1920, 1080, Some(360)), (640, 360));
+        assert_eq!(bounded(640, 480, Some(360)), (480, 360));
+        assert_eq!(bounded(320, 240, Some(360)), (320, 240), "never up");
         assert_eq!(bounded(1280, 720, None), (1280, 720));
-        assert_eq!(bounded(1366, 768, Some((640, 360))), (640, 358), "even");
+        assert_eq!(bounded(1366, 768, Some(360)), (640, 360), "even");
+        // A phone held upright: it was 202 wide, on a square tile.
+        assert_eq!(bounded(720, 1280, Some(360)), (360, 640));
+        assert_eq!(bounded(480, 640, Some(480)), (480, 640));
     }
 
     use super::*;

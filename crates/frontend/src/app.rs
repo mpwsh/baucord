@@ -1310,6 +1310,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             if let Some((client_id, channel_id)) = app.drop_target(&data, channel_index) {
                 app.move_user_to(client_id, channel_id);
             }
+            // The menu a finger opened on its way to the drag, if any.
+            app.close_menu();
         });
     });
     // The LIVE chip: one click opens the sharer's viewer (or brings

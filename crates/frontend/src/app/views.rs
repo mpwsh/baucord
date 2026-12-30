@@ -46,6 +46,9 @@ pub(crate) struct Stage {
     /// Who gets a tile, and how many fit.
     pub picker: app_core::stage::Picker,
     pub capacity: usize,
+    /// What the cameras are decoded to ([`AppState::size_cameras`]); 0
+    /// until it is first said.
+    pub camera_lines: u32,
     /// The ids behind the tiles and the rest, as last picked.
     pub picked: app_core::stage::Pick,
     /// The server relays cameras (`features::CAMERA`).
@@ -638,7 +641,25 @@ impl AppState {
         self.sync_camera_watch();
     }
 
+    /// How large the cameras are drawn: a few tiles fill the window,
+    /// and each is decoded for that; in a crowd they are small. Said when
+    /// it changes.
+    fn size_cameras(&mut self) {
+        let stage = &mut self.session.stage;
+        let lines = app_core::stage::camera_lines(if stage.shown {
+            stage.picked.tiles.len()
+        } else {
+            // The box over a stream, or the preview in Settings.
+            3
+        });
+        if std::mem::replace(&mut stage.camera_lines, lines) != lines {
+            self.camera.shared.set_preview_lines(lines);
+            self.screen.tx.send(ScreenControl::CameraLines(lines)).ok();
+        }
+    }
+
     pub(super) fn sync_camera_watch(&mut self) {
+        self.size_cameras();
         let wanted: HashSet<u64> = if self.in_lobby() {
             HashSet::new()
         } else {
@@ -837,24 +858,33 @@ impl AppState {
             self.show_toast(ToastKind::Info, &t!("camera-join-first"));
             return;
         }
-        if crate::app::SINGLE_WINDOW_HOST {
-            // A phone asks for its camera at the first use.
-            crate::host::ask_camera(Box::new(|granted| {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_current(move |app| app.camera_answered(granted));
-                });
-            }));
-        } else {
-            self.turn_camera_on();
-        }
+        self.when_camera_allowed(Self::camera_answered);
     }
 
-    /// The person answered the phone's question about the camera, which
-    /// may have been up for a while.
-    fn camera_answered(&mut self, granted: bool) {
-        if !granted {
-            self.show_toast(ToastKind::Warning, &t!("camera-not-allowed"));
-        } else if !self.session.stage.sending
+    /// Do `then` once the camera may be used: a phone asks at the first
+    /// use, and says when it was not allowed; elsewhere the system asks
+    /// as the camera opens.
+    pub(crate) fn when_camera_allowed(&mut self, then: fn(&mut Self)) {
+        if !crate::app::SINGLE_WINDOW_HOST {
+            return then(self);
+        }
+        crate::host::ask_camera(Box::new(move |granted| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_current(move |app| {
+                    if granted {
+                        then(app);
+                    } else {
+                        app.show_toast(ToastKind::Warning, &t!("camera-not-allowed"));
+                    }
+                });
+            });
+        }));
+    }
+
+    /// The camera may be used. A phone's question may have been up for a
+    /// while: we may be gone from the room.
+    fn camera_answered(&mut self) {
+        if !self.session.stage.sending
             && !self.in_lobby()
             && self.our_channel().is_some()
             && host_visible()
@@ -878,13 +908,7 @@ impl AppState {
     /// Open the camera Settings → Camera names: sending, or for the
     /// preview alone.
     pub(crate) fn start_camera_thread(&self, send: bool) {
-        let cam = &self.settings.camera;
-        let (device, mirror) = if crate::app::SINGLE_WINDOW_HOST {
-            let (device, mirror) = self.phone_camera();
-            (Some(device), mirror)
-        } else {
-            (cam.device.clone(), cam.mirror)
-        };
+        let (device, mirror) = self.camera_and_mirror();
         self.camera
             .tx
             .send(client::camera::CameraControl::Start {
@@ -896,6 +920,17 @@ impl AppState {
                 quality: self.camera_quality(),
             })
             .ok();
+    }
+
+    /// The camera to open, and whether we see it as a mirror.
+    fn camera_and_mirror(&self) -> (Option<String>, bool) {
+        if crate::app::SINGLE_WINDOW_HOST {
+            let (device, mirror) = self.phone_camera();
+            (Some(device), mirror)
+        } else {
+            let cam = &self.settings.camera;
+            (cam.device.clone(), cam.mirror)
+        }
     }
 
     /// Which of a phone's cameras is on, and whether we see it as a
@@ -937,7 +972,7 @@ impl AppState {
     pub(super) fn resume_camera(&mut self) {
         let was_in = self.session.stage.paused_in.take();
         if was_in.is_some() && was_in == self.our_channel() {
-            self.camera_answered(true);
+            self.camera_answered();
         }
     }
 
@@ -975,7 +1010,7 @@ impl AppState {
         self.camera
             .tx
             .send(client::camera::CameraControl::Options {
-                mirror: self.settings.camera.mirror,
+                mirror: self.camera_and_mirror().1,
                 quality: self.camera_quality(),
             })
             .ok();

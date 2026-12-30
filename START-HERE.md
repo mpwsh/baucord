@@ -148,13 +148,13 @@ The full list is `docs/rules/`; these break things when forgotten:
 - **The server's identity folder must survive every deploy** — it is
   what every client has pinned.
 
-## 5. Where things stand (2026-12-29)
+## 5. Where things stand (2026-12-30)
 
 Rewritten at every release, in these lines.
 
-- **Version**: 2.0.0 in the crates, being finished: the new interface,
-  keyboard access, phone cameras, settings that apply at once. 1.7.0 is
-  the release before it.
+- **Version**: 2.0.1 in the crates, being finished: sharper cameras,
+  camera settings on phones, a stream's controls that go away. 2.0.0
+  (2026-12-30) is out.
 - **Desktop**: in production (Windows mostly), updating itself. macOS is
   a universal `baucord.app` in a disk image, signed and notarized when
   the secrets are set.
@@ -166,7 +166,7 @@ Rewritten at every release, in these lines.
 - **Server**: the Docker image, amd64.
 - **Not seen on a real device**: DEVICE-CHECKLIST.md has the lines. The
   iPhone's echo cancellation and the phones' cameras are among them.
-- **Next**: 2.0.0's release, then PRODUCTION-PLAN Milestone A.
+- **Next**: 2.0.1's release, then PRODUCTION-PLAN Milestone A.
 - **Words**: an *invite code* is what the server mints and a new device
   key needs to get in. An *invite string* (`host:port#SHA256:…`) is an
   address plus the server's fingerprint, which the client still accepts

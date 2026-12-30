@@ -23,7 +23,7 @@
 //! preview is the same thread without the encoder
 //! (`Start { send: false }`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -149,6 +149,8 @@ pub struct CameraShared {
     /// A buffer the UI is done with, for the next picture.
     spare: Mutex<Option<Vec<u8>>>,
     wanted: AtomicBool,
+    /// How many lines its picture needs ([`Self::set_preview_lines`]).
+    lines: AtomicU32,
 }
 
 impl CameraShared {
@@ -158,6 +160,13 @@ impl CameraShared {
     /// woken for every one, in the tray and behind Settings too.
     pub fn set_preview_wanted(&self, wanted: bool) {
         self.wanted.store(wanted, Ordering::Relaxed);
+    }
+
+    /// The self-view is drawn as large as everyone's tile: its short
+    /// side keeps this many lines, as theirs do
+    /// (`ScreenControl::CameraLines`).
+    pub fn set_preview_lines(&self, lines: u32) {
+        self.lines.store(lines, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -277,12 +286,6 @@ impl Audience {
         !self.resting
     }
 }
-/// The self-view's bound. Every frame gets one while it is shown: it
-/// was every second frame (15 a second from a 30 fps camera), and our
-/// own tile stuttered beside the others'.
-// A tile is small, but most screens are dense: the self-view is drawn
-// from up to 640×360 so it does not look soft beside the others.
-const PREVIEW_MAX: (u32, u32) = (640, 360);
 
 fn failure(e: &video::camera::CameraError) -> CameraFailure {
     use video::camera::CameraError as E;
@@ -410,6 +413,14 @@ struct StartWith {
     quality: Quality,
 }
 
+/// The camera's height as the qualities mean it: the short side. A phone
+/// held upright gives a picture taller than it is wide, and 480 across
+/// was taken for 640 lines.
+fn lines_of(camera: &dyn video::camera::Camera) -> u32 {
+    let (width, height) = camera.size();
+    width.min(height)
+}
+
 /// What a camera that delivers `height` can send when `wanted` is
 /// asked.
 fn top_for(wanted: Quality, height: u32) -> Quality {
@@ -426,7 +437,7 @@ fn start(with: &StartWith) -> Result<Running, CameraFailure> {
     let camera = video::camera::open(index, with.quality.height()).map_err(|e| failure(&e))?;
     // Never above what the camera delivers: the encoder does not
     // upscale, and a 720p label on a 480p picture would be a lie.
-    let ladder = Ladder::new(top_for(with.quality, camera.size().1));
+    let ladder = Ladder::new(top_for(with.quality, lines_of(&*camera)));
     info!("camera: sending at most {}", ladder.top);
     let (encoder, encoder_name) = if with.send {
         let (encoder, name) = encoder_for(ladder.quality, with.preference)?;
@@ -578,7 +589,8 @@ fn handle(
             // opened again; a smaller one is the encoder's alone. The
             // test read the size after capping it at the device's, and
             // so never passed: raising the quality did nothing.
-            if quality.height() > r.camera.size().1 && quality.height() > r.asked.height() {
+            let has = lines_of(&*r.camera);
+            if quality.height() > has && quality.height() > r.asked.height() {
                 let with = StartWith {
                     device: r.device.clone(),
                     preference: r.preference,
@@ -594,7 +606,7 @@ fn handle(
                 return true;
             }
             r.asked = quality;
-            let top = top_for(quality, r.camera.size().1);
+            let top = top_for(quality, has);
             if top != r.ladder.top {
                 r.ladder = Ladder::new(top);
                 if let Err(f) = reencode(r, top) {
@@ -818,8 +830,8 @@ fn self_view(frame: &video::Frame, mirror: bool, shared: &CameraShared, wake: &W
     let mut pixels = shared.next_buffer();
     let (width, height) = video::camera::downscale_rgba_into(
         frame,
-        PREVIEW_MAX.0,
-        PREVIEW_MAX.1,
+        // Before the UI has said: what a small tile takes.
+        shared.lines.load(Ordering::Relaxed).max(360),
         mirror,
         &mut pixels,
     );

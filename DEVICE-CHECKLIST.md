@@ -9,6 +9,26 @@ replaced (Settings' Save, the stage bar, the status block, the channel
 list's toggle), §0 has the new one. Whether to walk through the rest or
 waive them once is your call (review P2-134).
 
+## 00. 2.0.1
+
+Not run on a phone or on Windows where it was written.
+
+- [ ] iPhone and Android, front and back: a camera on in a call → sharp
+  on a desktop beside it, upright however the phone is held; the log says
+  `1280x720` (or `960x720`).
+- [ ] Settings → Camera on both: 480p and back to 720p during a call →
+  the picture changes within a second. Mirror off → your own tile turns
+  round, the others see no change. The preview starts, and stops on
+  leaving the page.
+- [ ] Ten minutes with a phone's camera on → warm, not hot. If hot, 480p.
+- [ ] Two in a call, then seven → cameras stay smooth on the slowest
+  desktop.
+- [ ] A stream on Windows and macOS → the bar goes as the mouse leaves
+  the window, and after three seconds at rest; not with the mouse on it.
+- [ ] A stream on a phone → one tap hides, one tap shows, two still fill
+  or zoom.
+- [ ] Hold someone, drag them to another channel → no menu is left.
+
 ## 0. 2.0.0
 
 What was checked without the machines: every test suite on Linux; the

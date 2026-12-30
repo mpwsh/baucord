@@ -27,7 +27,8 @@ use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput,
     AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureOutput,
-    AVCaptureSession, AVCaptureSessionPreset640x480, AVCaptureVideoDataOutput,
+    AVCaptureSession, AVCaptureSessionPreset, AVCaptureSessionPreset1280x720,
+    AVCaptureSessionPreset1920x1080, AVCaptureSessionPreset640x480, AVCaptureVideoDataOutput,
     AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
 use objc2_core_foundation::CFRetained;
@@ -46,9 +47,20 @@ use crate::{yuv, Frame, PixelFormat};
 
 /// How long the camera may say nothing before it is taken as gone.
 const SILENT: Duration = Duration::from_secs(5);
-/// What the preset gives, held upright or sideways.
-const LONG: u32 = 640;
-const SHORT: u32 = 480;
+/// The sizes asked for, smallest first: long side, short side.
+const SIZES: [(u32, u32); 3] = [(640, 480), (1280, 720), (1920, 1080)];
+
+/// The preset that gives a picture `short` on its short side.
+fn preset(short: u32) -> &'static AVCaptureSessionPreset {
+    // SAFETY: immutable constants of AVFoundation.
+    unsafe {
+        match short {
+            1080 => AVCaptureSessionPreset1920x1080,
+            720 => AVCaptureSessionPreset1280x720,
+            _ => AVCaptureSessionPreset640x480,
+        }
+    }
+}
 
 /// Which way up the screen is, as `UIInterfaceOrientation` numbers it;
 /// `AVCaptureVideoOrientation` numbers the same four the same way.
@@ -150,6 +162,27 @@ pub fn list() -> Vec<CameraInfo> {
         .collect()
 }
 
+/// The heights `device` can deliver, tallest first.
+fn heights_of(device: &AVCaptureDevice) -> Vec<u32> {
+    SIZES
+        .iter()
+        .rev()
+        .map(|&(_, short)| short)
+        // SAFETY: a valid device and a constant of AVFoundation.
+        .filter(|short| unsafe { device.supportsAVCaptureSessionPreset(preset(*short)) })
+        .collect()
+}
+
+/// The heights camera `index` can deliver, tallest first.
+pub fn heights(index: u32) -> Result<Vec<u32>, CameraError> {
+    let info = list()
+        .into_iter()
+        .nth(index as usize)
+        .ok_or(CameraError::NoCamera)?;
+    let device = device(info.name == FRONT).ok_or(CameraError::NoCamera)?;
+    Ok(heights_of(&device))
+}
+
 // ── An open camera ──────────────────────────────────────────────────────
 
 pub struct AvCamera {
@@ -161,6 +194,10 @@ pub struct AvCamera {
     slot: Arc<Slot>,
     rang: Receiver<()>,
     name: &'static str,
+    /// Its long and its short side, held upright or sideways.
+    size: (u32, u32),
+    /// What it could be opened at, tallest first.
+    heights: Vec<u32>,
     /// What the connection was last told ([`SCREEN`]).
     orientation: isize,
     opened: Instant,
@@ -210,7 +247,9 @@ fn allowed() -> bool {
     }
 }
 
-pub fn open(index: u32) -> Result<AvCamera, CameraError> {
+/// Camera `index`, at the smallest size whose short side is `short`, or
+/// the largest it has.
+pub fn open(index: u32, short: u32) -> Result<AvCamera, CameraError> {
     if !allowed() {
         return Err(CameraError::NotAllowed);
     }
@@ -221,6 +260,13 @@ pub fn open(index: u32) -> Result<AvCamera, CameraError> {
     let front = info.name == FRONT;
     let refused = |what: &str| CameraError::Backend(format!("{what} refused"));
     let device = device(front).ok_or(CameraError::NoCamera)?;
+    let heights = heights_of(&device);
+    let size = SIZES
+        .into_iter()
+        .filter(|(_, s)| heights.contains(s))
+        .find(|(_, s)| *s >= short)
+        .or_else(|| SIZES.into_iter().rev().find(|(_, s)| heights.contains(s)))
+        .unwrap_or(SIZES[0]);
 
     let (ring, rang) = sync_channel(1);
     let slot = Arc::new(Slot {
@@ -239,13 +285,14 @@ pub fn open(index: u32) -> Result<AvCamera, CameraError> {
             .map_err(|e| CameraError::Backend(e.localizedDescription().to_string()))?;
         let session = AVCaptureSession::new();
         session.beginConfiguration();
-        if session.canSetSessionPreset(AVCaptureSessionPreset640x480) {
-            session.setSessionPreset(AVCaptureSessionPreset640x480);
-        }
         if !session.canAddInput(&input) {
             return Err(refused("camera input"));
         }
         session.addInput(&input);
+        // After the input: what may be set depends on its camera.
+        if session.canSetSessionPreset(preset(size.1)) {
+            session.setSessionPreset(preset(size.1));
+        }
 
         let output = AVCaptureVideoDataOutput::new();
         let key: &NSString = {
@@ -287,6 +334,8 @@ pub fn open(index: u32) -> Result<AvCamera, CameraError> {
         slot,
         rang,
         name: if front { FRONT } else { BACK },
+        size,
+        heights,
         orientation: 0,
         opened: Instant::now(),
         pace: Pace::default(),
@@ -296,7 +345,7 @@ pub fn open(index: u32) -> Result<AvCamera, CameraError> {
     // SAFETY: a configured session; the call returns once it runs, or
     // has failed to, and then no picture comes and `next` says so.
     unsafe { camera.session.startRunning() };
-    info!("camera: {}, {LONG}x{SHORT}", camera.name);
+    info!("camera: {}, {}x{}", camera.name, size.0, size.1);
     Ok(camera)
 }
 
@@ -415,9 +464,9 @@ impl Camera for AvCamera {
     fn size(&self) -> (u32, u32) {
         // 3 and 4 are the sideways ones.
         if self.orientation >= 3 {
-            (LONG, SHORT)
+            self.size
         } else {
-            (SHORT, LONG)
+            (self.size.1, self.size.0)
         }
     }
 
@@ -426,10 +475,10 @@ impl Camera for AvCamera {
     }
 
     fn heights(&mut self) -> Vec<u32> {
-        vec![SHORT]
+        self.heights.clone()
     }
 
     fn mode(&self) -> String {
-        format!("{LONG}x{SHORT} {PHONE_FPS} fps BGRA")
+        format!("{}x{} {PHONE_FPS} fps BGRA", self.size.0, self.size.1)
     }
 }

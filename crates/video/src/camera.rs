@@ -630,8 +630,8 @@ pub fn list_cameras() -> Result<Vec<CameraInfo>, CameraError> {
 
 /// Open camera `index` (a [`CameraInfo::index`]) at the size closest
 /// to `height` (16:9, 30 fps); on macOS this may show the system's
-/// permission prompt and wait for the answer. A phone opens its cameras
-/// at one size (`upright::PHONE_SHORT_SIDE`), and has asked by now.
+/// permission prompt and wait for the answer. A phone has asked by now,
+/// and `height` is its picture's short side, however it is held.
 ///
 /// # Errors
 /// No such camera, access refused, or the device would not start.
@@ -642,13 +642,11 @@ pub fn open(index: u32, height: u32) -> Result<Box<dyn Camera>, CameraError> {
     }
     #[cfg(target_os = "android")]
     {
-        let _ = height;
-        Ok(Box::new(crate::camera2::open(index)?))
+        Ok(Box::new(crate::camera2::open(index, height)?))
     }
     #[cfg(target_os = "ios")]
     {
-        let _ = height;
-        Ok(Box::new(crate::avcapture::open(index)?))
+        Ok(Box::new(crate::avcapture::open(index, height)?))
     }
 }
 
@@ -661,19 +659,21 @@ pub fn heights(index: u32) -> Result<Vec<u32>, CameraError> {
     {
         desktop::heights_of(index)
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(target_os = "android")]
     {
-        let _ = index;
-        Ok(vec![crate::upright::PHONE_SHORT_SIDE])
+        crate::camera2::heights(index)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        crate::avcapture::heights(index)
     }
 }
 
-/// Shrink a frame by whole steps until neither side is longer than the
-/// longer of `max_w` and `max_h`, as RGBA in `out`, for the self-view;
-/// with `mirror`, flipped left to right as it is written. Returns the
-/// picture's width and height. Nearest-neighbour: the tile is small.
-/// Bounded on both sides at once, a 640×480 camera came out 320×240
-/// for a 640×360 bound, soft on a tile 560 px wide.
+/// Shrink a frame by whole steps, its short side no shorter than
+/// `lines`, as RGBA in `out`, for the self-view; with `mirror`, flipped
+/// left to right as it is written. Returns the picture's width and
+/// height. Nearest-neighbour. By the short side, as the tile it fills is
+/// a square, and an upright phone's is its width.
 ///
 /// `out` is the caller's to keep: one that already has the picture's
 /// size is written over as it is, so a self-view at the camera's own
@@ -681,17 +681,11 @@ pub fn heights(index: u32) -> Result<Vec<u32>, CameraError> {
 /// and a second pass over it for the mirror).
 pub fn downscale_rgba_into(
     frame: &Frame,
-    max_w: u32,
-    max_h: u32,
+    lines: u32,
     mirror: bool,
     out: &mut Vec<u8>,
 ) -> (u32, u32) {
-    let bound = max_w.max(max_h).max(1);
-    let step = frame
-        .width
-        .div_ceil(bound)
-        .max(frame.height.div_ceil(bound))
-        .max(1);
+    let step = (frame.width.min(frame.height) / lines.max(1)).max(1);
     let (width, height) = (frame.width / step, frame.height / step);
     let (w, h, step) = (width as usize, height as usize, step as usize);
     let src_row = frame.width as usize * 4;
@@ -963,14 +957,14 @@ mod tests {
             format: PixelFormat::Rgba,
         };
         let mut px = Vec::new();
-        let (w, h) = downscale_rgba_into(&frame, 320, 180, false, &mut px);
+        let (w, h) = downscale_rgba_into(&frame, 180, false, &mut px);
         assert_eq!((w, h), (320, 180));
         assert_eq!(px.len(), 320 * 180 * 4);
         assert!(px.iter().all(|&b| b == 7));
     }
 
     #[test]
-    fn a_four_by_three_camera_keeps_its_size_under_a_wide_bound() {
+    fn the_self_view_is_never_softer_than_asked() {
         let frame = Frame {
             data: vec![7; 640 * 480 * 4],
             width: 640,
@@ -979,20 +973,24 @@ mod tests {
             format: PixelFormat::Rgba,
         };
         let mut px = Vec::new();
-        assert_eq!(
-            downscale_rgba_into(&frame, 640, 360, false, &mut px),
-            (640, 480)
-        );
+        assert_eq!(downscale_rgba_into(&frame, 360, false, &mut px), (640, 480));
         let big = Frame {
             data: vec![7; 1920 * 1080 * 4],
             width: 1920,
             height: 1080,
             ..frame
         };
-        assert_eq!(
-            downscale_rgba_into(&big, 640, 360, false, &mut px),
-            (640, 360)
-        );
+        assert_eq!(downscale_rgba_into(&big, 360, false, &mut px), (640, 360));
+        // A phone held upright: 720 wide, on a tile of one or two.
+        let phone = Frame {
+            data: vec![7; 720 * 1280 * 4],
+            width: 720,
+            height: 1280,
+            ..big
+        };
+        for (lines, size) in [(1080, (720, 1280)), (480, (720, 1280)), (360, (360, 640))] {
+            assert_eq!(downscale_rgba_into(&phone, lines, false, &mut px), size);
+        }
     }
 
     /// A 4x2 frame whose pixels are numbered 0..8 in their red byte.
@@ -1015,32 +1013,32 @@ mod tests {
         let mut px = Vec::new();
         // Whole size: a copy, then the same rows right to left.
         assert_eq!(
-            downscale_rgba_into(&numbered(PixelFormat::Rgba), 4, 2, false, &mut px),
+            downscale_rgba_into(&numbered(PixelFormat::Rgba), 2, false, &mut px),
             (4, 2)
         );
         assert_eq!(reds(&px), [0, 1, 2, 3, 4, 5, 6, 7]);
-        downscale_rgba_into(&numbered(PixelFormat::Rgba), 4, 2, true, &mut px);
+        downscale_rgba_into(&numbered(PixelFormat::Rgba), 2, true, &mut px);
         assert_eq!(reds(&px), [3, 2, 1, 0, 7, 6, 5, 4]);
         // Half size: columns 0 and 2 of row 0, and mirrored the other
         // way round — what flipping the small picture gave.
         assert_eq!(
-            downscale_rgba_into(&numbered(PixelFormat::Rgba), 2, 1, false, &mut px),
+            downscale_rgba_into(&numbered(PixelFormat::Rgba), 1, false, &mut px),
             (2, 1)
         );
         assert_eq!(reds(&px), [0, 2]);
-        downscale_rgba_into(&numbered(PixelFormat::Rgba), 2, 1, true, &mut px);
+        downscale_rgba_into(&numbered(PixelFormat::Rgba), 1, true, &mut px);
         assert_eq!(reds(&px), [2, 0]);
     }
 
     #[test]
     fn the_self_view_reads_bgra_and_writes_over_a_buffer_it_is_given_again() {
         let mut px = Vec::new();
-        downscale_rgba_into(&numbered(PixelFormat::Bgra), 4, 2, false, &mut px);
+        downscale_rgba_into(&numbered(PixelFormat::Bgra), 2, false, &mut px);
         assert_eq!(&px[..4], &[200, 100, 0, 255], "blue and red change places");
         // The same buffer again, for a picture of the same size: its
         // memory is the one written, nothing new.
         let before = px.as_ptr();
-        downscale_rgba_into(&numbered(PixelFormat::Rgba), 4, 2, false, &mut px);
+        downscale_rgba_into(&numbered(PixelFormat::Rgba), 2, false, &mut px);
         assert_eq!(px.as_ptr(), before);
         assert_eq!(&px[..4], &[0, 100, 200, 255]);
     }
@@ -1050,12 +1048,12 @@ mod tests {
         let mut frame = numbered(PixelFormat::Rgba);
         frame.data.truncate(4 * 4); // one row of two
         let mut px = vec![9; 3];
-        assert_eq!(downscale_rgba_into(&frame, 4, 2, false, &mut px), (4, 2));
+        assert_eq!(downscale_rgba_into(&frame, 2, false, &mut px), (4, 2));
         assert_eq!(reds(&px), [0, 1, 2, 3, 0, 0, 0, 0]);
         assert_eq!(&px[16..20], &[0, 0, 0, 255]);
         // No width: no pixels.
         frame.width = 0;
-        assert_eq!(downscale_rgba_into(&frame, 4, 2, false, &mut px).0, 0);
+        assert_eq!(downscale_rgba_into(&frame, 2, false, &mut px).0, 0);
         assert!(px.is_empty());
     }
 }

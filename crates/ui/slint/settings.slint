@@ -170,8 +170,7 @@ export global SettingsState {
     in property <bool> stream-gpu-priority-available: false;
     // ── Camera (1.5): the picker ("First camera", then the system's),
     // a preview while the tab shows, the self-view's mirror, and the
-    // small size only. The tab is the desktops' for now.
-    in property <bool> camera-supported: false;
+    // size sent.
     in property <[string]> cameras;
     in-out property <int> camera-index: 0;
     in property <bool> camera-found: true;
@@ -873,7 +872,8 @@ component StreamSection inherits VerticalLayout {
 }
 
 component CameraSection inherits VerticalLayout {
-    PickerRow {
+    // A phone's two are switched in the call (Flip camera).
+    if !State.touch-host : PickerRow {
         text: Tr.camera;
         help: SettingsState.camera-found ? "" : Tr.camera-none;
         options: SettingsState.cameras;
@@ -902,7 +902,8 @@ component CameraSection inherits VerticalLayout {
             alignment: start;
             frame := Rectangle {
                 width: 320px;
-                height: 180px;
+                // A phone is held upright, and its picture is too.
+                height: State.touch-host ? 320px : 180px;
                 border-radius: Theme.radius-md;
                 background: Theme.bar;
                 border-width: 1px;
@@ -1452,16 +1453,11 @@ export component SettingsPanel inherits FocusScope {
     property <PageEntry> reset:      { id: -1, icon: IconSet.RotateCcw, text: Tr.reset-defaults, apart: true, negative: true };
     // Shortcuts need a keyboard the system lets us watch, and a phone
     // watches streams but sends none.
-    property <[PageEntry]> desk: SettingsState.camera-supported
-        ? [root.profile, root.general, root.appearance, root.audio, root.camera, root.sounds, root.keyboard,
-            root.stream, root.servers, root.debug, root.credits, root.about, root.licenses, root.reset]
-        : [root.profile, root.general, root.appearance, root.audio, root.sounds, root.keyboard,
-            root.stream, root.servers, root.debug, root.credits, root.about, root.licenses, root.reset];
-    property <[PageEntry]> phone: SettingsState.camera-supported
-        ? [root.profile, root.general, root.appearance, root.audio, root.camera, root.sounds,
-            root.servers, root.debug, root.credits, root.about, root.licenses, root.reset]
-        : [root.profile, root.general, root.appearance, root.audio, root.sounds,
-            root.servers, root.debug, root.credits, root.about, root.licenses, root.reset];
+    property <[PageEntry]> desk: [root.profile, root.general, root.appearance, root.audio, root.camera,
+        root.sounds, root.keyboard, root.stream, root.servers, root.debug, root.credits, root.about,
+        root.licenses, root.reset];
+    property <[PageEntry]> phone: [root.profile, root.general, root.appearance, root.audio, root.camera,
+        root.sounds, root.servers, root.debug, root.credits, root.about, root.licenses, root.reset];
 
     shell := PageShell {
         width: 100%;

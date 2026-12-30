@@ -74,6 +74,7 @@ pub fn order(screen: &str, phone: bool) -> Vec<&'static str> {
             "@invite-code",
         ]],
         "channels" if phone => &[&[
+            "Good, 18 ms",
             "@invite-people",
             "@admin-title",
             "@settings",
@@ -92,7 +93,14 @@ pub fn order(screen: &str, phone: bool) -> Vec<&'static str> {
         "chat" => &[&["@chat"], LIST, &["@chat-clear", "@activity-show"], WRITE],
         "activity" if phone => &[&["@chat-clear", "@activity-hide"], WRITE, &["@chat"]],
         "activity" => &[&["@chat"], LIST, &["@chat-clear", "@activity-hide"], WRITE],
-        "channel-view" if phone => &[&["Maru", "@mute", "@deafen", "@leave-call", "@view-call"]],
+        "channel-view" if phone => &[&[
+            "@settings",
+            "Maru",
+            "@mute",
+            "@deafen",
+            "@leave-call",
+            "@view-call",
+        ]],
         "channel-view" => &[&["@view-stage"], LIST, &["Maru"]],
         "messages" if phone => &[&["@inbox-search", "Ana", "@messages"]],
         "messages" => &[&["@messages"], LIST, &["@inbox-search", "Ana"]],
@@ -353,7 +361,6 @@ pub fn order(screen: &str, phone: bool) -> Vec<&'static str> {
         ]],
         "settings-camera" if phone => &[&[
             "@back",
-            "@camera",
             "@quality",
             "@camera-mirror",
             "@camera-preview-start",

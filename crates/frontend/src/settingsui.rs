@@ -903,8 +903,6 @@ pub fn populate(app: &mut AppState) {
         };
     }
     switches!(show);
-    // Cameras are sent from the desktops only so far (1.5).
-    s.set_camera_supported(cfg!(not(any(target_os = "android", target_os = "ios"))));
     s.set_tray_available(cfg!(feature = "tray"));
     s.set_notifications_available(crate::host::notifies());
     let sizes: Vec<slint::SharedString> = IMAGE_SIZES
@@ -1383,12 +1381,7 @@ fn wire(sf: SettingsSurface<'_>) {
             if camera_previewing(app) {
                 stop_camera_preview(app);
             } else {
-                surface(app).state().set_camera_previewing(true);
-                app.sync_self_view();
-                // A camera already on in a call shows here as it is.
-                if !app.session_camera_sending() {
-                    app.start_camera_thread(false);
-                }
+                app.when_camera_allowed(start_camera_preview);
             }
         });
     });
@@ -1704,7 +1697,7 @@ fn wire(sf: SettingsSurface<'_>) {
             if sf.tab() == TAB_LICENSES && sf.state().get_licenses().row_count() == 0 {
                 set_licenses(&sf.state());
             }
-            if sf.tab() == TAB_CAMERA {
+            if sf.tab() == TAB_CAMERA && sf.section_showing() {
                 refresh_cameras(app);
             } else {
                 stop_camera_preview(app);
@@ -2758,6 +2751,21 @@ pub(crate) fn camera_list(app: &AppState, names: Vec<String>) {
 /// Whether the Camera tab's preview is on.
 pub(crate) fn camera_previewing(app: &AppState) -> bool {
     surface(app).state().get_camera_previewing()
+}
+
+/// The preview on, once the camera may be used: a phone's question may
+/// have been up for a while, and the tab be gone.
+fn start_camera_preview(app: &mut AppState) {
+    let sf = surface(app);
+    if sf.tab() != TAB_CAMERA || !sf.showing() || !sf.section_showing() {
+        return;
+    }
+    surface(app).state().set_camera_previewing(true);
+    app.sync_self_view();
+    // A camera already on in a call shows here as it is.
+    if !app.session_camera_sending() {
+        app.start_camera_thread(false);
+    }
 }
 
 /// The preview off: the camera closes unless a call is sending it.

@@ -611,7 +611,6 @@ fn settings_data(h: &Harness) {
     s.set_stream_resolutions(strings(&["720p", "1080p"]));
     s.set_stream_frame_rates(strings(&["30", "60"]));
     s.set_stream_encoders(strings(&["Automatic"]));
-    s.set_camera_supported(true);
     s.set_cameras(strings(&["First camera"]));
     s.set_camera_qualities(strings(&["720p (default)"]));
     s.set_keybinds(model(vec![KeybindRow {

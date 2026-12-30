@@ -10,11 +10,14 @@
 //
 // A title strip names the stream (who is sharing, Live, its numbers)
 // and one bar over the picture's foot holds every control: our own
-// microphone and headphones, then the stream's own. In a window both are always there, the
-// strip over the picture and the bar on it. Full screen, and on a phone,
-// both float on the picture and go after five seconds without the
-// pointer, to come back on a move, a tap or a Tab; never while something
-// in them has the keyboard. Double-click or F toggles full screen,
+// microphone and headphones, then the stream's own. The bar floats on the
+// picture and goes when the pointer leaves the window or rests, to come
+// back on a move or a Tab; never while the pointer is on it or something
+// in it has the keyboard. On a phone a tap puts it away and brings it
+// back, and it goes by itself too. A window's strip has a place of its
+// own over the picture and stays; full screen, and on a phone, it comes
+// and goes with the bar. The pointer itself is the viewer's own: it is
+// never hidden nor held. Double-click or F toggles full screen,
 // Escape leaves it, M mutes, Back (Android) stops watching. (The chat
 // image viewer is gallery.slint.)
 //
@@ -55,7 +58,7 @@
 import { IconSet } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
-import { Pressable } from "kit/pressable.slint";
+import { FocusRing, Pressable } from "kit/pressable.slint";
 import { Btn, ToolIcon, ToolState } from "kit/buttons.slint";
 import { Slider } from "kit/inputs.slint";
 import { Chrome, ViewHeader, ResizeEdges, WindowLogic } from "kit/header.slint";
@@ -158,13 +161,24 @@ export component StreamViewerPanel inherits FocusScope {
         if (on) { root.focus-at = at; }
         else if (root.focus-at == at) { root.focus-at = 0; }
     }
-    property <bool> chrome-awake: true;
-    property <bool> chrome-shown: root.chrome-awake || !root.immersive;
+    property <bool> chrome-shown: true;
+    /// The pointer went out of the picture: the bar need not wait.
+    property <bool> pointer-left: false;
+    property <bool> over-bar: stage.has-hover
+        && stage.mouse-x >= bar.x && stage.mouse-x <= bar.x + bar.width
+        && stage.mouse-y >= bar.y && stage.mouse-y <= bar.y + bar.height;
     rest := Timer {
-        interval: 5s;
-        running: root.immersive && root.chrome-awake && !root.bar-focused
-            && !bar-hover.has-hover;
-        triggered => { root.chrome-awake = false; }
+        // A moment, not at once: the pointer may only cut a corner.
+        interval: root.pointer-left ? 300ms : Theme.touch ? 5s : 3s;
+        // On Android a tapped button has the focus too: only what the
+        // keyboard is on keeps the bar.
+        running: root.chrome-shown && !root.over-bar && !(root.bar-focused && FocusRing.shown);
+        triggered => { root.put-away(); }
+    }
+    function put-away() {
+        // The keys (Back, M) go on reaching the viewer.
+        if (root.bar-focused) { root.focus(); }
+        root.chrome-shown = false;
     }
     changed immersive => { root.wake(); }
     function wake() {
@@ -172,7 +186,13 @@ export component StreamViewerPanel inherits FocusScope {
         // would then stop: only one that counts is counted afresh, and
         // waking starts it by itself.
         if (rest.running) { rest.restart(); }
-        root.chrome-awake = true;
+        root.pointer-left = false;
+        root.chrome-shown = true;
+    }
+    /// The picture was moved or zoomed. With a mouse the bar is there
+    /// anyway; two fingers on a phone are on the picture, not after it.
+    function stir() {
+        if (!Theme.touch) { root.wake(); }
     }
     function toggle-mute() {
         root.stream-muted = !root.stream-muted;
@@ -249,13 +269,13 @@ export component StreamViewerPanel inherits FocusScope {
     /// Zoom to `target`, keeping what is under (cx, cy) there.
     function zoom-about(target: float, cx: length, cy: length) {
         root.place(target, (cx - root.pic-x) / root.pic-w, (cy - root.pic-y) / root.pic-h, cx, cy);
-        root.wake();
+        root.stir();
     }
     function reset-zoom() {
         root.zoom = 1.0;
         root.pan-x = 0px;
         root.pan-y = 0px;
-        root.wake();
+        root.stir();
     }
     // A new stream (the page empties its picture first) starts whole.
     changed has-frame => {
@@ -395,7 +415,18 @@ export component StreamViewerPanel inherits FocusScope {
     /// What floats along the top, where it does.
     property <length> top-clear: root.inset-t + (root.immersive ? Theme.header-h : 0px);
 
-    stage := Rectangle {
+    // Around everything it holds, so it knows of the pointer wherever it
+    // is in the picture, on a button too.
+    stage := TouchArea {
+        property <length> pointer-x: self.mouse-x;
+        property <length> pointer-y: self.mouse-y;
+        changed pointer-x => { root.stir(); }
+        changed pointer-y => { root.stir(); }
+        changed has-hover => {
+            if (Theme.touch) { return; }
+            root.pointer-left = !self.has-hover;
+            if (self.has-hover) { root.wake(); }
+        }
         x: (root.width - self.width) / 2;
         y: root.strip-h + (root.height - root.strip-h - self.height) / 2;
         width: root.w;
@@ -413,7 +444,7 @@ export component StreamViewerPanel inherits FocusScope {
                 root.pinch-zoom = root.zoom;
                 root.pinch-fx = (self.center.x - root.pic-x) / root.pic-w;
                 root.pinch-fy = (self.center.y - root.pic-y) / root.pic-h;
-                root.wake();
+                root.stir();
             }
             // Following the fingers' midpoint pans as it zooms.
             updated => {
@@ -440,9 +471,10 @@ export component StreamViewerPanel inherits FocusScope {
                 }
             }
 
-            // The pointer over the picture: movement (or a tap) wakes the
-            // chrome; a drag pans a picture larger than the surface; the
-            // wheel zooms where the pointer is; a double-click resets a zoom,
+            // The pointer over the picture: a tap on a phone puts the bar
+            // away or brings it back; a drag pans a picture larger than
+            // the surface; the wheel zooms where the pointer is; a
+            // double-click resets a zoom,
             // else toggles fullscreen (desktop) or fit ⇄ fill (a phone on
             // its side), else zooms in where it landed. Sits under the
             // chrome, so the controls still get their clicks.
@@ -450,16 +482,22 @@ export component StreamViewerPanel inherits FocusScope {
                 // Where the picture was when this press began.
                 property <length> drag-pan-x;
                 property <length> drag-pan-y;
-                mouse-cursor: root.pannable ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab)
-                    : root.chrome-shown ? MouseCursor.default : MouseCursor.none;
+                /// This press has moved: a drag, not a tap.
+                property <bool> slid;
+                mouse-cursor: !root.pannable ? MouseCursor.default
+                    : self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
+                        self.slid = false;
                         self.drag-pan-x = root.pic-x - (root.w - root.pic-w) / 2;
                         self.drag-pan-y = root.pic-y - (root.h - root.pic-h) / 2;
                     }
                 }
                 moved => {
-                    root.wake();
+                    if (Math.abs((self.mouse-x - self.pressed-x) / 1px) > 10
+                        || Math.abs((self.mouse-y - self.pressed-y) / 1px) > 10) {
+                        self.slid = true;
+                    }
                     if (self.pressed && root.pannable) {
                         root.pan-x = root.clamp-pan(self.drag-pan-x + self.mouse-x - self.pressed-x,
                             root.pic-w, root.w);
@@ -478,7 +516,12 @@ export component StreamViewerPanel inherits FocusScope {
                 }
                 clicked => {
                     root.focus();
-                    root.wake();
+                    if (!Theme.touch) { root.wake(); }
+                    // The second tap of two undoes the first: a double
+                    // tap leaves the bar as it was.
+                    else if (!self.slid) {
+                        if (root.chrome-shown) { root.put-away(); } else { root.wake(); }
+                    }
                 }
                 double-clicked => {
                     if (root.zoomed) {
@@ -490,9 +533,6 @@ export component StreamViewerPanel inherits FocusScope {
                     } else {
                         root.zoom-about(2.5, self.mouse-x, self.mouse-y);
                     }
-                }
-                changed has-hover => {
-                    if (self.has-hover) { root.wake(); }
                 }
             }
         }
@@ -648,7 +688,8 @@ export component StreamViewerPanel inherits FocusScope {
             // Hidden, its buttons take no taps: a tap to bring the bar
             // back must not land on Stop watching.
             visible: root.chrome-shown || self.opacity > 0.01;
-            bar-hover := TouchArea { enabled: root.chrome-shown; }
+            // Between its buttons is not the picture.
+            TouchArea { enabled: root.chrome-shown; }
 
             // Our own microphone and headphones. The rest of the call's
             // controls are in the main window.

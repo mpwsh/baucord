@@ -22,7 +22,7 @@ use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::native_window::NativeWindow;
 
 use crate::camera::{Camera, CameraError, CameraInfo, BACK, FRONT};
-use crate::upright::{self, Pace, Turn, PHONE_FPS, PHONE_SHORT_SIDE};
+use crate::upright::{self, Pace, Turn, PHONE_FPS};
 use crate::yuv::{self, ColorSpec, Matrix, Plane, Range, Yuv420Layout};
 use crate::{Frame, PixelFormat};
 
@@ -280,6 +280,15 @@ impl Lens {
             BACK
         }
     }
+
+    /// The short sides it offers, tallest first: what a height is to a
+    /// webcam, however the phone is held.
+    fn heights(&self) -> Vec<u32> {
+        let mut heights: Vec<u32> = self.sizes.iter().map(|&(w, h)| w.min(h)).collect();
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        heights.dedup();
+        heights
+    }
 }
 
 type Manager = Owned<ffi::ACameraManager>;
@@ -428,8 +437,9 @@ fn lens_at(manager: &Manager, index: u32) -> Result<Lens, CameraError> {
         .ok_or(CameraError::NoCamera)
 }
 
-fn opened_size(lens: &Lens) -> Option<(u32, u32)> {
-    upright::pick_size(&lens.sizes, PHONE_SHORT_SIDE)
+/// The heights camera `index` can deliver, tallest first.
+pub fn heights(index: u32) -> Result<Vec<u32>, CameraError> {
+    Ok(lens_at(&manager()?, index)?.heights())
 }
 
 // ── An open camera ──────────────────────────────────────────────────────
@@ -494,10 +504,11 @@ pub struct Camera2 {
     spare: Option<Vec<u8>>,
 }
 
-pub fn open(index: u32) -> Result<Camera2, CameraError> {
+/// Camera `index`, at the smallest size whose short side is `short`.
+pub fn open(index: u32, short: u32) -> Result<Camera2, CameraError> {
     let manager = manager()?;
     let lens = lens_at(&manager, index)?;
-    let size = opened_size(&lens).ok_or(CameraError::NoCamera)?;
+    let size = upright::pick_size(&lens.sizes, short).ok_or(CameraError::NoCamera)?;
     let rate = upright::pick_rate(&lens.rates);
 
     let (ring, rang) = sync_channel(1);
@@ -755,7 +766,7 @@ impl Camera for Camera2 {
     }
 
     fn heights(&mut self) -> Vec<u32> {
-        vec![self.size.0.min(self.size.1)]
+        self.lens.heights()
     }
 
     fn mode(&self) -> String {

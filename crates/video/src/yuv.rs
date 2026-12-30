@@ -209,17 +209,18 @@ impl Yuv420Layout {
         self
     }
 
-    /// Read every second pixel of every second row when that still fills
-    /// `max_w × max_h` on one side: a 720p camera for a 640×360 tile. The
+    /// Read every second pixel of every second row when that leaves
+    /// `lines` on the short side: a 720p camera for a tile of 360. The
     /// conversion is then a quarter of the work. A picture less than twice
-    /// the bound is left whole, or it would be drawn stretched. Call it
+    /// that is left whole, or it would be drawn stretched. Call it
     /// last, after [`Self::with_crop`].
     #[must_use]
-    pub const fn halved_for(mut self, max_w: u32, max_h: u32) -> Self {
+    pub const fn halved_for(mut self, lines: u32) -> Self {
         if self.step == 1
             && self.width >= 2
             && self.height >= 2
-            && (self.width / 2 >= max_w || self.height / 2 >= max_h)
+            && self.width / 2 >= lines
+            && self.height / 2 >= lines
         {
             self.width /= 2;
             self.height /= 2;
@@ -1072,7 +1073,7 @@ mod tests {
     #[test]
     fn only_a_picture_twice_the_bound_is_halved() {
         let size = |w: u32, h: u32| {
-            let l = Yuv420Layout::planar(w, h, w as usize, h as usize).halved_for(640, 360);
+            let l = Yuv420Layout::planar(w, h, w as usize, h as usize).halved_for(360);
             (l.width, l.height, l.step)
         };
         assert_eq!(size(1280, 720), (640, 360, 2));
@@ -1099,7 +1100,7 @@ mod tests {
             nv12,
             nv21,
         ] {
-            let half = whole.halved_for(640, 360);
+            let half = whole.halved_for(360);
             assert_eq!(
                 (half.width, half.height),
                 (whole.width / 2, whole.height / 2)

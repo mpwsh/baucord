@@ -247,3 +247,35 @@ fn a_toast_that_goes_does_not_take_the_keyboard_with_it() {
     h.settle();
     assert_eq!(on(&h), words("@chat-placeholder"));
 }
+
+/// The connection's numbers on a phone: a tap on the header opens them,
+/// a tap anywhere, Back or another page closes them, and the host works
+/// them out only in between.
+#[test]
+fn a_tap_opens_a_phones_connection_numbers_and_the_next_closes_them() {
+    let shown = |h: &Harness| common::heard(h, &["link-details-shown"]);
+    let (yes, no) = (["link-details-shown(true)"], ["link-details-shown(false)"]);
+    let h = Harness::on(screen("channels"), PHONE);
+    let _ = h.heard();
+
+    h.click_on("PhoneLinkTap::root");
+    h.settle();
+    assert_eq!(shown(&h), yes, "a tap on the header");
+    h.click(195.0, 500.0);
+    h.settle();
+    assert_eq!(shown(&h), no, "a tap on the list");
+
+    h.click_on("PhoneLinkTap::root");
+    h.settle();
+    assert_eq!(shown(&h), yes, "again");
+    h.key(Key::Back);
+    h.settle();
+    assert_eq!(shown(&h), no, "Back");
+
+    h.click_on("PhoneLinkTap::root");
+    h.settle();
+    assert_eq!(shown(&h), yes, "a third time");
+    state(&h).set_pane_open(true);
+    h.settle();
+    assert_eq!(shown(&h), no, "another page");
+}
