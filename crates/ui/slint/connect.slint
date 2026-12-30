@@ -10,6 +10,7 @@ import { Tr } from "tr.slint";
 import { State, Logic } from "globals.slint";
 import { Btn, BtnKind, ToolIcon } from "kit/buttons.slint";
 import { Field, Picker } from "kit/inputs.slint";
+import { Logo } from "kit/marks.slint";
 import { Pressable } from "kit/pressable.slint";
 import { Labelled } from "dialogs.slint";
 
@@ -35,11 +36,7 @@ export component ConnectView inherits Rectangle {
 
             HorizontalLayout {
                 alignment: center;
-                Image {
-                    width: 72px;
-                    height: 72px;
-                    source: @image-url("../../../assets/icons/window.png");
-                }
+                Logo { }
             }
             VerticalLayout {
                 spacing: Theme.gap-xs;

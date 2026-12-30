@@ -6,7 +6,7 @@ import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic, Phase } from "globals.slint";
 import { Btn, BtnKind } from "kit/buttons.slint";
-import { ProgressBar, Spinner } from "kit/marks.slint";
+import { Logo, ProgressBar, Spinner } from "kit/marks.slint";
 
 export component StartupView inherits Rectangle {
     background: Theme.ground;
@@ -17,11 +17,7 @@ export component StartupView inherits Rectangle {
         spacing: Theme.gap-lg;
         HorizontalLayout {
             alignment: center;
-            Image {
-                width: 72px;
-                height: 72px;
-                source: @image-url("../../../assets/icons/window.png");
-            }
+            Logo { }
         }
         VerticalLayout {
             spacing: Theme.gap-sm;

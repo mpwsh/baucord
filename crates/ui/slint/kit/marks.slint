@@ -246,3 +246,11 @@ export component LevelMeter inherits Rectangle {
         background: Theme.danger;
     }
 }
+
+/// The dog, on the pages before a server: a drawing, so it is sharp at
+/// every size and scale.
+export component Logo inherits Image {
+    width: 114px;
+    height: 128px;
+    source: @image-url("../../../../assets/icons/logo.svg");
+}
