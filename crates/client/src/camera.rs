@@ -180,6 +180,12 @@ impl CameraShared {
         self.preview.lock().ok()?.take()
     }
 
+    /// Whether a self-view picture waits to be taken.
+    #[must_use]
+    pub fn preview_waits(&self) -> bool {
+        self.preview.lock().is_ok_and(|p| p.is_some())
+    }
+
     /// A taken picture's buffer, back for the next one.
     pub fn recycle(&self, pixels: Vec<u8>) {
         if let Ok(mut spare) = self.spare.lock() {

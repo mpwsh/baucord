@@ -34,6 +34,11 @@ server has no changes: the apps can update by themselves.
   comes back when it moves. The mouse pointer is never hidden.
 - **On a phone, a tap on a stream hides its title and controls**, and the
   next one brings them back.
+- **A phone in your pocket uses its radio less.** In the lobby with the
+  app in the background it sent something every 5 seconds, which on
+  mobile data kept the radio from ever resting. Now it is every 20.
+- **Several cameras cost a phone less.** Their pictures are drawn
+  together, up to 30 times a second, where each one redrew the screen.
 
 ### Fixed
 

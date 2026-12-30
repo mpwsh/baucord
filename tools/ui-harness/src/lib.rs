@@ -66,6 +66,7 @@ const FRAME_MS: u64 = 16;
 
 thread_local! {
     static NOW_MS: Cell<u64> = const { Cell::new(0) };
+    static DRAWN: Cell<u64> = const { Cell::new(0) };
     /// The window Slint asked the platform for last: a component's own.
     static LAST_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
@@ -338,6 +339,13 @@ impl Harness {
         self.draw();
     }
 
+    /// Frames in which something changed and was drawn, so far: a phone
+    /// draws the whole screen for each.
+    #[must_use]
+    pub fn drawn(&self) -> u64 {
+        DRAWN.with(Cell::get)
+    }
+
     /// Frames until what an event started is over: a page's slide, a
     /// fade, a list measuring its rows.
     pub fn settle(&self) {
@@ -357,9 +365,11 @@ impl Harness {
             *pixels = vec![PremultipliedRgbaColor::default(); size];
             front.request_redraw();
         }
-        front.draw_if_needed(|renderer| {
+        if front.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, width as usize);
-        });
+        }) {
+            DRAWN.with(|n| n.set(n.get() + 1));
+        }
     }
 
     /// The window as it is now, painted anew.

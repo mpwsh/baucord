@@ -1227,14 +1227,19 @@ fn an_idle_connection_is_due_only_at_its_next_timer() {
 /// 30 s idle timeout that is five pings and their retransmissions.
 #[test]
 fn an_idle_connection_survives_heavy_loss_on_the_slow_keep_alive() {
-    assert_eq!(
-        Budget::client().keep_alive_interval,
-        Some(crate::config::CLIENT_KEEP_ALIVE)
-    );
-    for seed in [31, 32, 33] {
+    // Watched, and waiting in a pocket: there the server's ping every
+    // 20 s and its retransmissions have to do it.
+    for (seed, waiting) in [
+        (31, false),
+        (32, false),
+        (33, false),
+        (31, true),
+        (32, true),
+    ] {
         let mut p = pair(seed, LinkSpec::clean(Duration::from_millis(40)));
         let (server_peer, client_peer) = connect(&mut p);
         let (server, client) = (p.server, p.client);
+        p.net.driver(client).set_waiting(waiting);
         p.net.set_link(
             server,
             client,
@@ -1252,6 +1257,48 @@ fn an_idle_connection_survives_heavy_loss_on_the_slow_keep_alive() {
         assert!(!lost, "seed {seed}: the idle connection was dropped");
         assert!(p.net.driver(client).is_connected(server_peer));
         assert!(p.net.driver(server).is_connected(client_peer));
+    }
+}
+
+/// Datagrams over the link, both ways, in ten minutes of nothing to say.
+fn idle_datagrams(waiting: bool) -> u64 {
+    let mut p = pair(41, LinkSpec::clean(Duration::from_millis(40)));
+    let _ = connect(&mut p);
+    let client = p.client;
+    p.net.driver(client).set_waiting(waiting);
+    // Path MTU discovery and the last acks first.
+    run_on_events(&mut p.net, Duration::from_mins(1), |_| false);
+    let before = p.net.delivered;
+    run_on_events(&mut p.net, Duration::from_mins(10), |_| false);
+    p.net.delivered - before
+}
+
+/// Each packet keeps a cellular radio up for some ten seconds more: at
+/// one every five it never slept.
+#[test]
+fn a_phone_that_waits_lets_its_radio_sleep() {
+    let (watched, waiting) = (idle_datagrams(false), idle_datagrams(true));
+    println!("ten idle minutes: {watched} datagrams watched, {waiting} waiting");
+    // One round trip every 5 s, and every 20 s.
+    assert!((220..=260).contains(&watched), "{watched}");
+    assert!((55..=70).contains(&waiting), "{waiting}");
+}
+
+/// From Wi-Fi to the cellular network in a pocket: the server's pings go
+/// to an address nobody answers at, and the phone's own rare one tells it
+/// the new one before either side gives up.
+#[test]
+fn a_waiting_phone_that_changes_networks_keeps_its_session() {
+    for away in [1, 7, 13, 19] {
+        let mut p = pair(42, LinkSpec::clean(Duration::from_millis(40)));
+        let (server_peer, client_peer) = connect(&mut p);
+        let (server, client) = (p.server, p.client);
+        p.net.driver(client).set_waiting(true);
+        run_on_events(&mut p.net, Duration::from_secs(60 + away), |_| false);
+        p.net.set_addr(client, addr("10.0.0.99:40000"));
+        run_on_events(&mut p.net, Duration::from_mins(5), |_| false);
+        assert!(p.net.driver(client).is_connected(server_peer), "{away}");
+        assert!(p.net.driver(server).is_connected(client_peer), "{away}");
     }
 }
 

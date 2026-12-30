@@ -27,6 +27,9 @@ Not run on a phone or on Windows where it was written.
   the window, and after three seconds at rest; not with the mouse on it.
 - [ ] A stream on a phone → one tap hides, one tap shows, two still fill
   or zoom.
+- [ ] A phone on mobile data, in the lobby, screen off for an hour → still
+  connected, a DM arrives at once, and the battery page shows less than
+  2.0.0 did. Walk out of Wi-Fi meanwhile → the session stays.
 - [ ] Hold someone, drag them to another channel → no menu is left.
 
 ## 0. 2.0.0

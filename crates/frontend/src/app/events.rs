@@ -66,7 +66,6 @@ impl AppState {
         while let Ok(evt) = st.camera.event_rx.try_recv() {
             st.handle_camera_event(evt);
         }
-        st.take_camera_preview();
 
         // Non-frame screen events, forwarded by the present-prep
         // thread (which owns screen.event_rx now — see present.rs).
@@ -84,10 +83,36 @@ impl AppState {
         // paid on the prep thread; presenting is an Image wrap + a
         // property set. Newest-per-stream (older frames were coalesced
         // prep-side, before anyone paid for their conversion).
-        let prepared: Vec<crate::present::PreparedFrame> = {
+        let now = Instant::now();
+        let is_camera = |id: &u64| id & client::protocol::recording::CAMERA_TRACK_BIT != 0;
+        let (prepared, wait) = {
+            let st = &mut *st;
             let mut slots = st.present.slots.lock().unwrap();
-            slots.drain().map(|(_, f)| f).collect()
+            // A phone draws the whole screen for whatever changed, so its
+            // cameras wait for each other. A stream's picture draws it
+            // anyway, and takes them along.
+            let stream = !slots.keys().all(is_camera);
+            let wait = if SINGLE_WINDOW_HOST && !stream {
+                let waiting = !slots.is_empty() || st.camera.shared.preview_waits();
+                st.camera_pace.wait(waiting, now)
+            } else {
+                None
+            };
+            let prepared: Vec<_> = if wait.is_none() {
+                slots.drain().map(|(_, f)| f).collect()
+            } else {
+                Vec::new()
+            };
+            (prepared, wait)
         };
+        if let Some(wait) = wait {
+            if !st.camera_timer.running() {
+                st.camera_timer
+                    .start(slint::TimerMode::SingleShot, wait, super::wake);
+            }
+            return;
+        }
+        st.take_camera_preview();
         for frame in prepared {
             st.present_frame(frame);
         }

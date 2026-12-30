@@ -81,6 +81,8 @@ impl AppState {
         // service and its notification, D34, typed for the lobby or a
         // room, D63; nothing on the desktop).
         self.kept_alive = None;
+        // A new connection starts out watched.
+        self.waiting = false;
         self.sync_keep_alive(false);
         // Join ding, queued behind Start on the same channel so it
         // plays on the freshly started (or still-running) engine — for

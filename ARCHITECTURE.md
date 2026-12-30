@@ -277,7 +277,12 @@ bulk never fills the bottleneck queue that voice datagrams share.
 
 `config::Budget` holds every tunable: idle timeout (30 s both sides),
 client keep-alive (5 s; it was 2 s until 1.2.1 — the simulator holds
-an idle connection through 40 % loss on it), server keep-alive (a PING
+an idle connection through 40 % loss on it; since 2.0.1 a phone in the
+background and in no room leaves it to the server's ping, with one of
+its own after 22 s of quiet, `WAITING_KEEP_ALIVE`,
+`Driver::set_waiting`: 60 datagrams in ten minutes from 236, and a
+cellular radio that rests in between; a dead link is noticed there
+after up to about 50 s, not 35), server keep-alive (a PING
 after 20 s of quiet, `SERVER_KEEP_ALIVE`: it wakes a phone asleep in
 the lobby and keeps its NAT mapping, review 2026-10 P1-6, ANDROID-SPEC
 D74; the cost is that a client that vanished is noticed after up to

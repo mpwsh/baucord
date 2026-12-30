@@ -201,6 +201,7 @@ impl AppState {
     /// 2-second sample by themselves.
     pub(super) fn host_shown(&mut self) {
         self.set_app_shown(true);
+        self.sync_waiting();
         // The stream left in the background: asked for again; the
         // server starts it with a keyframe.
         // The sharer's camera on the page, asked for again.
@@ -236,6 +237,7 @@ impl AppState {
     /// keep iOS from suspending an app that is not even connected.
     pub(super) fn host_hidden(&mut self) {
         self.set_app_shown(false);
+        self.sync_waiting();
         // A phone in the background stops watching: nothing of the
         // stream comes any more, its sound included — about 3.6 GB an
         // hour came down for a page nobody saw (review 2026-10, P1-2;
