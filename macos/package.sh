@@ -89,17 +89,8 @@ for LPROJ in "$REPO"/ios/Resources/*.lproj; do
   cp "$LPROJ/InfoPlist.strings" "$CONTENTS/Resources/$(basename "$LPROJ")/"
 done
 
-# The icon, from the picture every platform uses (IOS-SPEC.md D11).
-ICONSET="$WORK/baucord.iconset"
-mkdir -p "$ICONSET"
-for SIZE in 16 32 128 256 512; do
-  sips -s format png -z "$SIZE" "$SIZE" "$REPO/assets/icons/icon.png" \
-    --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
-  DOUBLE=$((SIZE * 2))
-  sips -s format png -z "$DOUBLE" "$DOUBLE" "$REPO/assets/icons/icon.png" \
-    --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
-done
-iconutil -c icns -o "$CONTENTS/Resources/baucord.icns" "$ICONSET"
+# The icon, on macOS's own template (scripts/desktop-icons.py).
+iconutil -c icns -o "$CONTENTS/Resources/baucord.icns" "$REPO/macos/baucord.iconset"
 
 # ── Signing ───────────────────────────────────────────────────────────
 KEYCHAIN_ARGS=()
@@ -162,6 +153,12 @@ STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/baucord.app"
 ln -s /Applications "$STAGE/Applications"
+# How Finder lays the window out (scripts/dmg-layout.py), and the app's
+# icon on the volume. The icon is a nicety: SetFile comes with Xcode's
+# command line tools, and an image without it still works.
+cp "$HERE/dmg/DS_Store" "$STAGE/.DS_Store"
+cp "$CONTENTS/Resources/baucord.icns" "$STAGE/.VolumeIcon.icns"
+SetFile -a C "$STAGE" || echo "::warning::SetFile failed: the disk image has the system's icon"
 rm -f "$DMG"
 # hdiutil now and then fails on a busy runner ("Resource busy"): retry.
 for ATTEMPT in 1 2 3; do

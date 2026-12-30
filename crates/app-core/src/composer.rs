@@ -73,7 +73,7 @@ pub fn line_edge(text: &str, cursor: usize, to_end: bool) -> usize {
 /// take the first word's length and slice the line by it from the
 /// start: after a leading non-breaking or full-width space that offset
 /// fell inside a character and the app aborted, and longer words were
-/// cut in the wrong place (review P2-15).
+/// cut in the wrong place.
 #[must_use]
 pub fn split_command(rest: &str) -> Option<(&str, &str)> {
     let (command, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));

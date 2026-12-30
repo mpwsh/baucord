@@ -84,7 +84,7 @@ pub(crate) fn open(interest: Interest) -> Option<(Keys, Kick)> {
 /// version has to be asked for before anything else of `XInput`, and
 /// it decides what comes: a client that says 2.0 gets no raw events
 /// while another program holds a grab (a game, a full-screen app, a
-/// menu), which is when push-to-talk is held (P1-25). From 2.1 they
+/// menu), which is when push-to-talk is held. From 2.1 they
 /// come regardless. A server with only 2.0 answers 2.0 and works as
 /// before.
 fn select_raw_keys(conn: &RustConnection, root: u32) -> bool {

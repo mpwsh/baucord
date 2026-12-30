@@ -142,8 +142,7 @@ pub(crate) struct Viewing {
     /// (a phone in the background, a minimized viewer).
     unseen: u32,
     /// Frames the decoder refused, and what it said last: a line each
-    /// was a line per frame for as long as a broken stream lasted
-    /// (review P3-15).
+    /// was a line per frame for as long as a broken stream lasted.
     decode_errors: u32,
     last_decode_error: String,
 }
@@ -178,7 +177,7 @@ impl Viewing {
     }
 
     /// A frame dropped before the jitter buffer: nobody can see the
-    /// stream's picture right now (review P1-7).
+    /// stream's picture right now.
     pub(crate) fn on_unseen(&mut self) {
         self.unseen += 1;
     }
@@ -293,7 +292,7 @@ impl Viewing {
         if now.duration_since(self.window_start) >= SUMMARY_EVERY {
             // A window in which nothing came (a camera tile that sends
             // nothing, a still share) is no line: one every 5 s per
-            // tile said so (P3-17).
+            // tile said so.
             let silent = self.pictures == 0
                 && self.unseen == 0
                 && self.decode_errors == 0

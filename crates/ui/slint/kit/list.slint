@@ -1,0 +1,283 @@
+// kit/list.slint — section heads, rows and a setting's row.
+
+import { Icon, IconSet } from "@lucide";
+import { Theme } from "../theme.slint";
+import { Pressable, Ring } from "pressable.slint";
+import { Avatar, Glyph, StatusDot } from "marks.slint";
+
+/// A section's words in the middle of its rule.
+export component GroupHeader inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> detail;
+    padding-top: Theme.gap-md;
+    padding-bottom: Theme.gap-sm;
+    spacing: Theme.gap-md;
+    Rectangle {
+        horizontal-stretch: 1;
+        Rectangle { height: 1px; background: Theme.rule; }
+    }
+    HorizontalLayout {
+        horizontal-stretch: 0;
+        spacing: Theme.gap-sm;
+        Text {
+            text: root.text;
+            color: Theme.text-dim;
+            font-size: Theme.small;
+            font-weight: Theme.semibold;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.detail != "" : Text {
+            text: root.detail;
+            color: Theme.text-faint;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        horizontal-stretch: 1;
+        Rectangle { height: 1px; background: Theme.rule; }
+    }
+}
+
+/// One or two lines, with an icon or a person's picture before them and
+/// marks after them (the children).
+export component ListRow inherits Pressable {
+    in property <string> text;
+    in property <string> sub;
+    in property <bool> has-icon: false;
+    in property <Icon> icon;
+    in property <bool> chosen: false;
+    /// Opens a page: an arrow at the end.
+    in property <bool> drill: false;
+    in property <bool> negative: false;
+    in property <color> ink: root.negative ? Theme.danger
+        : root.chosen ? Theme.highlight-text : Theme.text;
+    in property <int> weight: root.chosen ? Theme.semibold : Theme.regular;
+    /// A person's row: their picture, or the letter on their colour.
+    in property <bool> person: false;
+    in property <image> picture;
+    in property <bool> has-picture: false;
+    in property <string> initial;
+    in property <color> tint;
+    in property <bool> speaking: false;
+    in property <bool> struck: false;
+
+    name: root.text;
+    description: root.sub;
+    height: root.sub == "" ? Theme.row-h : Theme.row2-h;
+    border-radius: Theme.radius-md;
+    ring-corner: root.border-radius;
+    opacity: root.enabled ? 1 : 0.4;
+    background: root.down ? Theme.pressed
+        : root.chosen ? Theme.highlight-soft
+        : root.hovered ? Theme.hover : transparent;
+    animate background { duration: Theme.quick; easing: ease-out; }
+    accessible-item-selectable: true;
+    accessible-item-selected: root.chosen;
+
+    HorizontalLayout {
+        padding-left: Theme.gap-sm;
+        padding-right: Theme.gap-sm;
+        spacing: Theme.gap-md;
+        if root.has-icon : Glyph {
+            icon: root.icon;
+            stroke: root.negative ? Theme.danger : root.chosen ? Theme.highlight-text : Theme.text-dim;
+        }
+        if root.person : Avatar {
+            side: root.sub == "" ? (Theme.touch ? 36px : 26px) : (Theme.touch ? 44px : 36px);
+            source: root.picture;
+            has-image: root.has-picture;
+            initial: root.initial;
+            tint: root.tint;
+            speaking: root.speaking;
+            struck: root.struck;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: root.ink;
+                font-size: Theme.body;
+                font-weight: root.sub == "" ? root.weight : Theme.semibold;
+                overflow: elide;
+            }
+            if root.sub != "" : Text {
+                text: root.sub;
+                color: Theme.text-dim;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+        }
+        @children
+        if root.drill : Glyph { icon: IconSet.ChevronRight; }
+    }
+}
+
+/// A setting: its name and a line of help at the left, its control at
+/// the right. Under each other where the control would not fit beside.
+export component SettingRow inherits Rectangle {
+    in property <string> text;
+    in property <string> help;
+    in property <bool> stacked: false;
+    in property <length> control-width: 240px;
+    height: body.preferred-height;
+    body := GridLayout {
+        // Placed by hand: the row's own width must not follow from what
+        // it holds, since `stacked` may depend on that width.
+        x: 0;
+        width: root.width;
+        padding-top: Theme.gap-sm;
+        padding-bottom: Theme.gap-sm;
+        spacing: root.stacked ? Theme.gap-sm : Theme.gap-lg;
+        VerticalLayout {
+            row: 0;
+            col: 0;
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: Theme.text;
+                font-size: Theme.body;
+                wrap: word-wrap;
+            }
+            if root.help != "" : Text {
+                text: root.help;
+                color: Theme.text-faint;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            row: root.stacked ? 1 : 0;
+            col: root.stacked ? 0 : 1;
+            alignment: center;
+            horizontal-stretch: 0;
+            min-width: root.stacked ? 0px : root.control-width;
+            @children
+        }
+    }
+}
+
+/// A record in a list: a title, a dim line, and one that says as much as
+/// it takes; its actions (the children) at the end, or under it where
+/// they would not fit beside. Not a button itself: the list around it
+/// has the ring, and its actions are Tab stops while it is there.
+export component EntryRow inherits Rectangle {
+    in property <string> text;
+    in property <color> ink: Theme.text;
+    /// Beside the title, dim: what the title is about.
+    in property <string> context;
+    in property <string> sub;
+    /// Wraps in full: a reason, a reported message.
+    in property <string> note;
+    /// Before the title. One of: online or not, an icon, a word in a box.
+    in property <bool> has-dot: false;
+    in property <bool> dot-on: false;
+    in property <bool> has-icon: false;
+    in property <Icon> icon;
+    in property <string> tag;
+    in property <bool> mono: false;
+    /// No longer in force.
+    in property <bool> faded: false;
+    /// The actions go under the words.
+    in property <bool> stacked: false;
+    in property <bool> ringed: false;
+    in property <int> index;
+    in property <int> total;
+    /// Where the row with the ring is, as that changes.
+    callback reached(y: length, h: length);
+    property <length> at: root.ringed ? root.absolute-position.y : -1px;
+    changed at => { if (root.ringed) { root.reached(root.absolute-position.y, root.height); } }
+
+    height: Math.max(Theme.row2-h, body.preferred-height);
+    accessible-role: list-item;
+    accessible-label: root.text;
+    accessible-description: root.sub;
+    accessible-item-index: root.index;
+    accessible-item-count: root.total;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+    Ring { on: root.ringed; inside: true; }
+    body := GridLayout {
+        x: 0;
+        width: root.width;
+        padding: Theme.gap-sm;
+        spacing-horizontal: Theme.gap-md;
+        spacing-vertical: Theme.gap-sm;
+        HorizontalLayout {
+            row: 0;
+            col: 0;
+            horizontal-stretch: 1;
+            spacing: Theme.gap-md;
+            if root.has-dot : StatusDot { tone: root.dot-on ? Theme.live : Theme.edge; }
+            if root.has-icon : Glyph { icon: root.icon; stroke: root.ink; }
+            if root.tag != "" : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 44px;
+                    height: Theme.small + 10px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.raised;
+                    Text {
+                        text: root.tag;
+                        color: Theme.text-dim;
+                        font-size: Theme.small;
+                        font-weight: Theme.semibold;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: Theme.gap-sm;
+                    Text {
+                        text: root.text;
+                        color: root.faded ? Theme.text-faint : root.ink;
+                        font-size: Theme.body;
+                        font-weight: Theme.semibold;
+                        font-family: root.mono ? "monospace" : "";
+                        // Whole, on as many lines as it takes: on a phone
+                        // one line cuts a file's name.
+                        wrap: root.context == "" ? TextWrap.word-wrap : TextWrap.no-wrap;
+                        overflow: elide;
+                        horizontal-stretch: root.context == "" ? 1 : 0;
+                    }
+                    if root.context != "" : Text {
+                        text: root.context;
+                        color: Theme.text-dim;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.sub != "" : Text {
+                    text: root.sub;
+                    color: Theme.text-dim;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                if root.note != "" : Text {
+                    text: root.note;
+                    color: Theme.text-dim;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            row: root.stacked ? 1 : 0;
+            col: root.stacked ? 0 : 1;
+            horizontal-stretch: 0;
+            spacing: Theme.gap-sm;
+            @children
+        }
+    }
+}

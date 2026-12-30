@@ -31,11 +31,7 @@ impl ChatServer {
         before: Option<u64>,
         limit: u16,
     ) {
-        let allowed = self
-            .user_of
-            .get(&client)
-            .is_some_and(|u| permissions::has(self.effective_permissions(u), permissions::PANEL));
-        if !allowed {
+        if !self.has_permission(client, permissions::PANEL) {
             self.send_msg(
                 client,
                 &ServerMessage::AdminResult {
@@ -103,7 +99,7 @@ impl ChatServer {
     pub(super) fn audit_target_name(&self, action: &str, target: &str) -> String {
         // The target decoded once and compared as bytes: encoding every
         // user's id for every row made some 200,000 strings for one
-        // audit page on a server with 1,000 users (review P3-10).
+        // audit page on a server with 1,000 users.
         let user_named = || {
             let short = short_id(target)?;
             self.policy
@@ -226,7 +222,7 @@ impl ChatServer {
                 AdminOutcome::Stats(StatsSummary {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: self.now.duration_since(self.started).as_secs(),
-                    online: u32::try_from(self.user_of.len()).unwrap_or(u32::MAX),
+                    online: u32::try_from(self.sessions.len()).unwrap_or(u32::MAX),
                     users: u32::try_from(self.policy.users.len()).unwrap_or(u32::MAX),
                     messages: self.stats.messages_count,
                     blobs: u32::try_from(self.policy.blobs.len()).unwrap_or(u32::MAX),
@@ -485,7 +481,7 @@ fn short_id(target: &str) -> Option<[u8; 8]> {
         return None;
     }
     let mut out = [0u8; 8];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
         let high = char::from(pair[0]).to_digit(16)?;
         let low = char::from(pair[1]).to_digit(16)?;
         *byte = u8::try_from(high * 16 + low).ok()?;

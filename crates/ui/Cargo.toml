@@ -1,6 +1,6 @@
 [package]
 name = "ui"
-version = "0.5.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "The baucord UI: .slint screens + generated-component glue. Compiles identically for desktop and the future mobile shells."
@@ -17,7 +17,7 @@ slint.workspace = true
 log.workspace = true
 
 [build-dependencies]
-slint-build = "~1.18.1"
+slint-build = "~1.19.1"
 # Lucide icons as pre-converted Slint Path elements, mounted as the
 # `@lucide` library in build.rs. Lives here (not in the shells) so
 # every shell gets the same icon set; needs Slint 1.15+ (Path in the

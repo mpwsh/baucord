@@ -1,5 +1,5 @@
 //! `updater` without one: no version check, no download, no install.
-//! A sideloaded APK updates by hand (ANDROID-SPEC.md §12, later).
+//! A sideloaded APK updates by hand (ANDROID-SPEC.md §0).
 
 /// No check to run — but the splash waits for the check's verdict, so
 /// deliver the "nothing new" verdict at once (the same call the real

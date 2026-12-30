@@ -129,7 +129,7 @@ impl ChatServer {
         // No viewer cap: a camera's viewers are its channel, already
         // bounded by the channel's own limit. The screen-share cap (8 on
         // the official server) kept the ninth person of a room of ten
-        // from seeing anyone's camera (P2-7).
+        // from seeing anyone's camera.
         self.cameras.subscribe(client, target);
         if self.cameras.allow_keyframe_request(self.now, target) {
             self.send_msg(

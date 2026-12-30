@@ -37,7 +37,7 @@
 //! category — the one Windows runs the endpoint's voice chain (the OEM
 //! or inbox AEC effect) on. Unless the setting is Off, "default" means
 //! the Default Communications Device, for the form factor Auto decides
-//! by ([`output_kind`]) as for the streams (review P1-18). Capture then
+//! by ([`output_kind`]) as for the streams. Capture then
 //! points the canceller at the output the user picked, or, none picked,
 //! has Windows follow the communications default itself (Windows 11
 //! 22H2+), and reads the effect list back to report whether an AEC
@@ -120,19 +120,19 @@ impl SampleLayout {
         let mut sum = 0.0f32;
         match self {
             Self::F32 => {
-                for c in frame.chunks_exact(4) {
+                for c in frame.as_chunks::<4>().0 {
                     sum += f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 }
             }
             Self::I16 => {
-                for c in frame.chunks_exact(2) {
+                for c in frame.as_chunks::<2>().0 {
                     sum += f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0;
                 }
             }
             Self::I32 { .. } => {
                 // Left-justified: the full-scale value is 2^31 regardless of
                 // how many of the low bits are valid.
-                for c in frame.chunks_exact(4) {
+                for c in frame.as_chunks::<4>().0 {
                     let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0;
                     sum += v;
                 }
@@ -543,8 +543,7 @@ fn engage_platform_aec(
     // Windows 11 22H2+: the reference is ours to name. A picked output
     // by its id; none picked, `None` has Windows follow the Default
     // Communications Device itself — the one render opened — also when
-    // that default changes later, which an id looked up here would not
-    // (review P1-18). Elsewhere (and when this fails) the effect picks
+    // that default changes later, which an id looked up here would not. Elsewhere (and when this fails) the effect picks
     // its own, usually the default communications render device.
     let mut named = false;
     match client.get_aec_control() {
@@ -669,7 +668,7 @@ fn form_factor(id: &str) -> windows::core::Result<u32> {
 /// away — a USB or Bluetooth headset unplugged — stops signalling, so
 /// the loops, which only ever asked the engine anything after an event,
 /// waited on it for good: a picked device stayed silent until the UI's
-/// device poll reset the pick (review P2-21). One cheap question to the
+/// device poll reset the pick. One cheap question to the
 /// engine per timeout answers it; a capture device that is merely
 /// quiet, or a render stream between events, answers without error.
 fn stopped_signalling(client: &AudioClient, what: &str) -> bool {
@@ -685,7 +684,7 @@ fn stopped_signalling(client: &AudioClient, what: &str) -> bool {
 /// The endpoint under a stream went away (unplugged, disabled, its
 /// format changed): the stream is dead and the supervisor reopens.
 /// Matched on the HRESULT; it was a search of the error's text for the
-/// code in hex (review P3-27).
+/// code in hex.
 fn is_device_gone(e: &WasapiError) -> bool {
     use windows::Win32::Media::Audio::{
         AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED,
@@ -1007,7 +1006,7 @@ fn run_capture(
             // total (`Overruns`), and a log line written from this
             // thread is a file write on the one thread that must not
             // wait — up to one a second while a game starved it, which
-            // is when it could least afford to (review P2-37).
+            // is when it could least afford to.
             if info.flags.data_discontinuity {
                 stats.input_overruns.fetch_add(1, Ordering::Relaxed);
             }
@@ -1415,8 +1414,7 @@ fn register(
     // A device going away needs no word of its own: the side using it
     // fails and says so, and a default it was moves with its own event.
     // Raising both "default changed" flags here reopened every stream
-    // that follows the default on any removal at all (review 2026-10,
-    // P3-32). A device coming (back) is news for a side waiting on one:
+    // that follows the default on any removal at all. A device coming (back) is news for a side waiting on one:
     // its retry wait starts over (`Health::DeviceArrived`).
     {
         let stats = stats.clone();

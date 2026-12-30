@@ -8,7 +8,7 @@
 //! lives in [`gate::Knobs`] behind an `Arc` the gate holds and reads
 //! every frame. The others are fixed when the chain is built: the
 //! compressor's [`compressor::Params`], the AGC's
-//! [`agc::TARGET_RMS`] (review 2026-10, P2-50).
+//! [`agc::TARGET_RMS`].
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -33,18 +33,16 @@ pub struct InputConfig {
     pub muted: AtomicBool,
 
     /// In a voice room. Out of one (the lobby, the AFK room) the relay
-    /// drops our voice, so the desktop treats it like mute: capture
-    /// stays open (PRODUCTION-PLAN.md §6, item 5) and its samples are
-    /// dropped before anything denoises, encodes or sends them (review
-    /// P1-6). The phones close the microphone instead
-    /// (`VoiceChat::set_presence`).
+    /// drops our voice and the microphone closes
+    /// (`VoiceChat::set_presence`). This stops what it hears at once,
+    /// before the stream has: nothing more is denoised, encoded or sent.
     pub in_room: AtomicBool,
 
     /// Someone can hear what is sent: off for a microphone test, the
     /// Settings meter and a room with nobody else in it. The chain
     /// still runs — the speaking light, the meters, the test's own
     /// playback — but no frame reaches the encoder: it encoded 50 a
-    /// second for nobody (review 2026-10, P2-37).
+    /// second for nobody.
     pub transmit: AtomicBool,
 
     /// Enable loopback monitoring (hear yourself through the output).
@@ -61,7 +59,7 @@ pub struct InputConfig {
     /// Samples the capture worker needs queued before it can make a
     /// frame: the callback rings it only once that many are in the ring
     /// (0: at every buffer). A 10 ms callback woke it twice per 20 ms
-    /// frame, the first time for nothing (P2-45).
+    /// frame, the first time for nothing.
     pub(crate) wake_at: AtomicUsize,
 }
 

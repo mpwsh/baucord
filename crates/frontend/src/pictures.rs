@@ -182,7 +182,7 @@ fn send(job: Job) {
 /// The decoder: one thread for every picture, the newest request
 /// first (it is the one on screen when someone scrolls fast), at most
 /// [`QUEUE_MAX`] waiting — the older ones are answered "skipped", and a
-/// row still on screen asks again (review 2026-10, P1-4). Each result
+/// row still on screen asks again. Each result
 /// goes back to the UI thread, which wraps the pixels in an image
 /// (`slint::Image` stays on the thread that draws it).
 fn start_decoder() -> Option<mpsc::Sender<Job>> {

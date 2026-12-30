@@ -14,7 +14,7 @@ use log::{LevelFilter, Log, Metadata, Record};
 
 struct Tee {
     /// `baucord.log`, rolled over to `baucord.log.1` past 5 MB — as it
-    /// is written, not only at launch (review P3-45).
+    /// is written, not only at launch.
     file: Option<FileSink>,
 }
 
@@ -23,7 +23,7 @@ struct Tee {
 /// warns that a non-redraw event came after the main event loop (its own
 /// event, every wake — up to 120 a second while anything animates), and
 /// it says `… is ignored on iOS` for each desktop-only window call
-/// Slint makes. None of it is actionable for the app (IOS-SPEC.md §14
+/// Slint makes. None of it is actionable for the app (IOS-SPEC.md
 /// D32), so below `Error` that module is dropped — before the line is
 /// formatted, so it costs nothing either.
 const NOISY: &str = "winit::platform_impl::ios";

@@ -11,10 +11,39 @@ use super::*;
 /// How many chat GIFs play by themselves at once (`cap_gif_autoplay`).
 const AUTOPLAY_GIFS: usize = 2;
 
+/// How a picture leaves the send preview ([`picture_route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PictureRoute {
+    /// It does not: we are muted in General's text chat.
+    Muted(TextMute),
+    /// As a file with a picture inside (spec §7), uploaded on the blob
+    /// path and shown as a picture on both ends once it lands.
+    File,
+    /// The live relay, General's on a memory-mode server, which keeps
+    /// no files.
+    Relay,
+}
+
+/// The way for a picture picked for `conv` (`None` = General). The text
+/// mute is General's: it does not reach a direct message.
+fn picture_route(
+    conv: Option<client::UserId>,
+    text_muted: Option<TextMute>,
+    server_persistent: bool,
+) -> PictureRoute {
+    match (conv, text_muted) {
+        (None, Some(mute)) => PictureRoute::Muted(mute),
+        (Some(_), _) => PictureRoute::File,
+        (None, None) if server_persistent => PictureRoute::File,
+        (None, None) => PictureRoute::Relay,
+    }
+}
+
 impl AppState {
     /// Ctrl/Cmd+C over messages picked by dragging across them
     /// (`ChatSelect`, desktop): their text, one message a line, oldest
     /// first; no names, times, file cards or day markers.
+    #[cfg(feature = "desktop")]
     pub(super) fn copy_picked_messages(&mut self) {
         let pick = self.main.global::<ChatSelect>();
         let (a, b) = (pick.get_anchor(), pick.get_focus());
@@ -219,10 +248,16 @@ impl AppState {
 
     // ── Files (spec §7) ─────────────────────────────────────────────
 
-    /// Announce a picked file to the server; the answer arrives as
-    /// `UploadDone` (→ `file_uploaded`) or `UploadRejected`.
-    pub fn begin_file_upload(&mut self, name: String, mime: String, bytes: Vec<u8>) {
-        if self.activity_shown() {
+    /// Announce a file picked for `conv` to the server; the answer
+    /// arrives as `UploadDone` (→ `file_uploaded`) or `UploadRejected`.
+    pub fn begin_file_upload(
+        &mut self,
+        conv: Option<client::UserId>,
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    ) {
+        if conv.is_none() && self.activity_shown() {
             self.set_general_view(false);
         }
         let upload_id = self.next_file_upload_id;
@@ -236,7 +271,6 @@ impl AppState {
         let client_ref = self.next_client_ref;
         self.next_client_ref = self.next_client_ref.wrapping_add(1).max(1);
         let placeholder = u64::MAX - u64::from(client_ref);
-        let conv = self.session.chat.active_dm;
         let now = u64::try_from(chrono::Local::now().timestamp_millis()).unwrap_or(0);
         let meta = Meta {
             id: placeholder,
@@ -346,8 +380,7 @@ impl AppState {
 
     /// A fetched file goes into Downloads, on a thread of its own: the
     /// write of a large one took the UI with it for as long as the
-    /// disk did, and on Android it also crossed into Java (review
-    /// P2-27). [`Self::download_saved`] takes the result back on the
+    /// disk did, and on Android it also crossed into Java. [`Self::download_saved`] takes the result back on the
     /// UI thread.
     pub(super) fn save_download(
         &mut self,
@@ -368,12 +401,8 @@ impl AppState {
                 });
             });
         if let Err(e) = spawned {
-            let error = e.to_string();
-            self.show_error(&t!(
-                "file-save-error",
-                "name" => shown_name.as_str(),
-                "error" => error.as_str()
-            ));
+            log::warn!("saving {shown_name}: no thread: {e}");
+            self.show_error(&t!("file-save-error", "name" => shown_name.as_str()));
         }
     }
 
@@ -395,11 +424,10 @@ impl AppState {
                 self.set_transfer(conv, msg_id, None);
                 self.show_toast(ToastKind::Success, &line);
             }
-            Err(e) => self.show_error(&t!(
-                "file-save-error",
-                "name" => name,
-                "error" => e.as_str()
-            )),
+            Err(e) => {
+                log::warn!("saving {name}: {e}");
+                self.show_error(&t!("file-save-error", "name" => name));
+            }
         }
     }
 
@@ -457,7 +485,7 @@ impl AppState {
             return;
         }
         // A program, a script or a shortcut is shown in its folder, not
-        // run on one click (review 2026-10, P1-9): what to do with it is
+        // run on one click: what to do with it is
         // then the person's own act, with the system's warning.
         let name = path
             .file_name()
@@ -475,7 +503,8 @@ impl AppState {
             path
         };
         if let Err(e) = crate::host::open_target(&target) {
-            self.show_error(&t!("file-open-error", "error" => e));
+            log::warn!("opening {name}: {e}");
+            self.show_error(&t!("file-open-error"));
         }
     }
 
@@ -539,7 +568,7 @@ impl AppState {
                 if let Some(blob) = blob {
                     self.session.transfers.pending_downloads.remove(&blob);
                     // A recording comes down streamed, to a file: its
-                    // own cancel, which also frees Save (P1-23). Clearing
+                    // own cancel, which also frees Save. Clearing
                     // the ring alone let it run to the end.
                     let control = if self.session.live.downloads.remove(&blob).is_some() {
                         NetworkControl::CancelDownload { blob_id: blob }
@@ -613,15 +642,25 @@ impl AppState {
             let row = self.chat_row_at(i);
             self.chat_model.insert(i, row);
         }
+        self.move_ring(&app_core::chat::RangeDelta {
+            start: 0,
+            removed: 0,
+            inserted,
+        });
         self.refresh_grouping(inserted);
     }
 
     /// Ask the server for the page before the oldest message shown.
     pub(super) fn load_earlier(&mut self, limit: u16) {
+        // Recordings, in a list of their own: not the DM store's.
+        if self.session.chat.active_dm == Some(SERVER_CONV_KEY) {
+            self.load_older_recordings();
+            return;
+        }
         if self.session.chat.history_page_pending.is_some() {
             return;
         }
-        // As far back as the list keeps (P3-51).
+        // As far back as the list keeps.
         if !self.history.room_for_page(limit) {
             self.push_system_here(&t!("chat-earlier-limit"));
             return;
@@ -670,6 +709,23 @@ impl AppState {
         self.main.invoke_focus_composer();
     }
 
+    /// Up in an empty composer: our newest message in the conversation
+    /// shown, if it can be edited. A direct message cannot, nor what is
+    /// not acknowledged yet, nor a picture or a file.
+    pub(super) fn edit_last(&mut self) {
+        if self.session.chat.active_dm.is_some() || self.activity_shown() {
+            return;
+        }
+        let texts = &self.session.chat.own_texts;
+        if let Some(id) = self
+            .history
+            .newest_own_text()
+            .filter(|id| texts.contains_key(id))
+        {
+            self.row_edit(id);
+        }
+    }
+
     pub(super) fn edit_cancel(&mut self) {
         let s = self.main.global::<State>();
         if let Some(edit) = self.session.chat.editing.take() {
@@ -702,19 +758,20 @@ impl AppState {
         {
             return;
         }
-        self.session.chat.pending_confirm = Some(Confirm::DeleteMessage { msg_id, by_admin });
-        let s = self.main.global::<State>();
-        s.set_confirm_title(t!("confirm-delete-message-title").into());
-        s.set_confirm_body(
-            t!(if by_admin {
-                "confirm-delete-message-body-admin"
-            } else {
-                "confirm-delete-message-body"
-            })
-            .into(),
+        self.ask(
+            Confirm::DeleteMessage { msg_id, by_admin },
+            &Question {
+                title: t!("confirm-delete-message-title"),
+                body: t!(if by_admin {
+                    "confirm-delete-message-body-admin"
+                } else {
+                    "confirm-delete-message-body"
+                }),
+                label: t!("confirm-delete-message"),
+                keep: None,
+                grave: false,
+            },
         );
-        s.set_confirm_label(t!("confirm-delete-message").into());
-        s.set_confirm_open(true);
     }
 
     /// Clear chat: at once with a pointer, which aims; after a question
@@ -724,12 +781,53 @@ impl AppState {
             self.clear_chat();
             return;
         }
-        self.session.chat.pending_confirm = Some(Confirm::ClearChat);
+        self.ask(
+            Confirm::ClearChat,
+            &Question {
+                title: t!("confirm-clear-chat-title"),
+                body: t!("confirm-clear-chat-body"),
+                label: t!("chat-clear"),
+                keep: None,
+                grave: false,
+            },
+        );
+    }
+
+    /// Ask before `then` is done: the one opener of the one question
+    /// dialog, for the chat, the roster, Settings and the admin panel.
+    pub(crate) fn ask(&mut self, then: Confirm, question: &Question) {
+        self.session.chat.pending_confirm = Some(then);
         let s = self.main.global::<State>();
-        s.set_confirm_title(t!("confirm-clear-chat-title").into());
-        s.set_confirm_body(t!("confirm-clear-chat-body").into());
-        s.set_confirm_label(t!("confirm-clear-chat").into());
+        s.set_confirm_title(question.title.as_str().into());
+        s.set_confirm_body(question.body.as_str().into());
+        s.set_confirm_label(question.label.as_str().into());
+        // Always set: an empty one is "Cancel", not the last question's.
+        s.set_confirm_cancel(question.keep.as_deref().unwrap_or_default().into());
+        s.set_confirm_grave(question.grave);
         s.set_confirm_open(true);
+    }
+
+    /// The admin panel is closing: what it asked goes with it.
+    pub(crate) fn drop_panel_question(&mut self) {
+        self.drop_question(|c| matches!(c, Confirm::Panel(..)));
+        let listed = |m: &Moderation| matches!(m.whom, Whom::Listed { .. });
+        if self.session.moderation.as_ref().is_some_and(listed) {
+            self.cancel_moderation();
+        }
+    }
+
+    /// The question open now is about something `stale` says is gone:
+    /// it closes, unanswered.
+    pub(crate) fn drop_question(&mut self, stale: impl FnOnce(&Confirm) -> bool) {
+        if self
+            .session
+            .chat
+            .pending_confirm
+            .as_ref()
+            .is_some_and(stale)
+        {
+            self.confirm_cancel();
+        }
     }
 
     pub(super) fn confirm_accept(&mut self) {
@@ -737,7 +835,12 @@ impl AppState {
         s.set_confirm_open(false);
         match self.session.chat.pending_confirm.take() {
             Some(Confirm::ClearChat) => self.clear_chat(),
+            Some(Confirm::ResetSettings) => crate::settingsui::reset(self),
+            Some(Confirm::Panel(command, tab)) => {
+                self.send_admin(command, PendingAdmin::Panel(tab));
+            }
             Some(Confirm::StopRecording { channel_id }) => self.stop_recording(channel_id),
+            Some(Confirm::RemoveRecording { blob }) => self.remove_recording(blob),
             Some(Confirm::DeleteMessage { msg_id, by_admin }) => {
                 if by_admin {
                     self.send_admin(AdminCommand::DeleteMessage { msg_id }, PendingAdmin::Show);
@@ -817,6 +920,7 @@ impl AppState {
         s.set_chat_new_count(0);
         s.set_active_dm(-1);
         s.set_conv_name("".into());
+        s.set_chat_ring(-1);
         s.set_dm_unread_total(0);
         let s = self.main.global::<State>();
         s.set_editing(false);
@@ -840,15 +944,65 @@ impl AppState {
         &mut self.gifs
     }
 
-    pub fn set_pending_preview(&mut self, png: Vec<u8>) {
-        self.pending_preview = Some(png);
+    pub fn set_pending_preview(&mut self, conv: Option<client::UserId>, bytes: Vec<u8>) {
+        self.pending_preview = Some(PendingPreview { conv, bytes });
     }
 
-    /// Close the send preview and let go of its full-resolution
-    /// texture: a property keeps its last image, and a 4K screenshot
-    /// previewed once is 32 MB that would otherwise stay until the
-    /// next one.
+    /// The preview's Send: the picture goes to the conversation it was
+    /// picked for.
+    pub(super) fn preview_send(&mut self) {
+        let pending = self.pending_preview.take();
+        self.preview_cancel();
+        let Some(PendingPreview { conv, bytes }) = pending else {
+            return;
+        };
+        match picture_route(
+            conv,
+            self.session.text_muted,
+            self.session.server_persistent,
+        ) {
+            PictureRoute::Muted(TextMute { until }) => {
+                // The server would drop it; say so here instead.
+                let kind = client::RestrictionKind::GeneralText;
+                self.show_toast(ToastKind::Warning, &restricted_line(kind, until, ""));
+            }
+            PictureRoute::File => {
+                // What is sent shows where it went: after a connection
+                // lost while the picture was being picked, General is
+                // open instead.
+                if let Some(user) = conv
+                    && conv != self.session.chat.active_dm
+                {
+                    let name = self.dm_name(&user);
+                    self.open_dm(user, &name);
+                }
+                self.session
+                    .transfers
+                    .pending_picture_uploads
+                    .insert(self.next_file_upload_id, bytes.clone());
+                // Named and typed for what it is: a GIF went as
+                // `picture.png`, and was refused as the wrong type.
+                let name = format!("picture.{}", app_core::images::extension_for(&bytes));
+                let mime = app_core::images::mime_for(&bytes).to_string();
+                self.begin_file_upload(conv, name, mime, bytes);
+            }
+            PictureRoute::Relay => self.send_image_with_card(bytes),
+        }
+    }
+
+    /// The preview's way out, and the keyboard back to where it was.
+    pub(super) fn preview_cancel(&mut self) {
+        self.close_preview();
+        self.main.invoke_focus_composer();
+    }
+
+    /// Close the send preview, sending nothing, and let go of its
+    /// full-resolution texture: a property keeps its last image, and a
+    /// 4K screenshot previewed once is 32 MB that would otherwise stay
+    /// until the next one.
     pub fn close_preview(&mut self) {
+        self.pending_preview = None;
+        self.preview_gif = None;
         let s = self.main.global::<State>();
         s.set_preview_open(false);
         s.set_preview_image(slint::Image::default());
@@ -899,7 +1053,7 @@ impl AppState {
                 if let Some(mut row) = self.chat_model.row_data(i)
                     && row.row_id == row_id
                 {
-                    row.image = image.clone();
+                    row.image = image;
                     self.chat_model.set_row_data(i, row);
                     break;
                 }
@@ -941,8 +1095,7 @@ impl AppState {
     /// At most [`AUTOPLAY_GIFS`] chat GIFs autoplay at once, the newest
     /// in chat order; older ones go back to their first frame (a hover
     /// still plays them). A history page used to start every GIF in it
-    /// at the same moment, each one a decode per tick on the UI thread
-    /// (review P2-39). Call after a player started autoplaying.
+    /// at the same moment, each one a decode per tick on the UI thread. Call after a player started autoplaying.
     pub fn cap_gif_autoplay(&mut self) {
         let autoplaying = self.gifs.values().filter(|p| p.autoplaying()).count();
         let mut excess = autoplaying.saturating_sub(AUTOPLAY_GIFS);
@@ -998,7 +1151,7 @@ impl AppState {
     /// One animation tick: advance every playing chat GIF and the
     /// overlay GIF by the time since the last tick, then set the ticker
     /// for the next frame due — none when nothing plays. It used to fire
-    /// every 33 ms whatever the GIFs asked for (review 2026-10, P3-6).
+    /// every 33 ms whatever the GIFs asked for.
     pub(super) fn gif_tick(&mut self) {
         use crate::media::GifStep;
 
@@ -1017,16 +1170,15 @@ impl AppState {
             }
         }
 
-        // Nothing of ours is on screen — a phone app in the
-        // background, the window in the tray or minimized (the gallery
+        // Nothing of ours is on screen — a phone app in the background,
+        // the window in the tray, minimized or covered (the gallery
         // and the preview are overlays of the main window, not windows
         // of their own): stop ticking, every frame would be a decode
         // and a redraw nobody sees. `resume_gifs` restarts the ticker
         // when the window is back, and the players carry on from where
         // they were. It kept running minimized, and in the tray for as
-        // long as the gallery had a GIF open (review P2-39).
-        let window = self.main.window();
-        if !host_visible() || !window.is_visible() || window.is_minimized() {
+        // long as the gallery had a GIF open.
+        if !window_on_screen(&self.main) {
             self.gif_ticker.stop();
             return;
         }
@@ -1057,7 +1209,7 @@ impl AppState {
                 if let Some(mut row) = self.chat_model.row_data(i)
                     && row.row_id == row_id
                 {
-                    row.image = image.clone();
+                    row.image = image;
                     self.chat_model.set_row_data(i, row);
                     break;
                 }
@@ -1086,4 +1238,157 @@ impl AppState {
     // ════════════════════════════════════════════════════════════════
     //  ROSTER / STATUS
     // ════════════════════════════════════════════════════════════════
+
+    /// A message in the general chat has a new text.
+    pub(super) fn on_message_edited(&mut self, msg_id: u64, text: &str) {
+        if self.session.chat.pending_edit == Some(msg_id) {
+            self.session.chat.pending_edit = None;
+        }
+        // A blocked person's message: not shown, not narrated.
+        if self.session.safety.hidden_messages.contains(&msg_id) {
+            return;
+        }
+        if let Some(own) = self.session.chat.own_texts.get_mut(&msg_id) {
+            text.clone_into(own);
+        }
+        let text = app_core::emoji::for_display(text);
+        // In place when the message is on screen; a notice
+        // when it scrolled out of the window (or predates it).
+        let edited =
+            self.with_conversation(None, |app| match app.history.edit_message(msg_id, &text) {
+                Some(delta) => {
+                    app.sync_range(&delta);
+                    true
+                }
+                None => false,
+            });
+        if !edited {
+            self.push_chat_system(&t!(
+                "chat-message-edited",
+                "text" => text.as_str()
+            ));
+        }
+    }
+
+    /// A message is gone from the general chat.
+    pub(super) fn on_message_deleted(&mut self, msg_id: u64) {
+        if self.session.chat.pending_delete == Some(msg_id) {
+            self.session.chat.pending_delete = None;
+        }
+        if self.session.safety.hidden_messages.remove(&msg_id) {
+            return;
+        }
+        self.session.chat.own_texts.remove(&msg_id);
+        if self
+            .session
+            .chat
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.msg_id == msg_id)
+        {
+            self.edit_cancel();
+        }
+        // Off screen (scrolled out, or never shown): nothing to
+        // say — an account's deletion takes up to 200 at once.
+        self.with_conversation(None, |app| {
+            if let Some(delta) = app.history.delete_message(msg_id) {
+                app.sync_range(&delta);
+            }
+        });
+    }
+
+    /// The server has the bytes we announced, just sent or from before:
+    /// the message or the profile that waited for them can name them.
+    pub(super) fn on_upload_done(&mut self, upload_id: u32, blob_id: client::protocol::BlobId) {
+        if let Some(upload) = self.session.transfers.pending_uploads.remove(&upload_id) {
+            self.file_uploaded(upload_id, upload, blob_id);
+        } else if upload_id == AVATAR_UPLOAD_ID {
+            // The picture is on the server: now the profile
+            // can point at it.
+            self.session.own_avatar_blob = Some(blob_id);
+            self.avatar_images
+                .entry(blob_id)
+                .or_insert_with(|| self.own_avatar.clone().unwrap_or_default());
+            self.send_own_profile();
+        }
+    }
+
+    /// The server refused an upload: its card goes, and we say why.
+    pub(super) fn on_upload_rejected(
+        &mut self,
+        upload_id: u32,
+        reason: client::protocol::UploadRejectReason,
+    ) {
+        if let Some(upload) = self.session.transfers.pending_uploads.remove(&upload_id) {
+            self.session
+                .transfers
+                .pending_picture_uploads
+                .remove(&upload_id);
+            self.session
+                .transfers
+                .shown
+                .remove(&(upload.conv, upload.placeholder));
+            self.with_conversation(upload.conv, |app| {
+                if let Some(delta) = app.history.discard_message(upload.placeholder) {
+                    app.sync_range(&delta);
+                }
+            });
+            let why = describe_upload_deny(reason, false);
+            let line = t!(
+                "file-upload-failed",
+                "name" => upload.name.as_str(),
+                "why" => why.as_str()
+            );
+            self.show_toast(ToastKind::Warning, &line);
+        } else if upload_id == AVATAR_UPLOAD_ID {
+            let why = describe_upload_deny(reason, true);
+            self.show_toast(
+                ToastKind::Warning,
+                &t!("profile-avatar-refused", "why" => why.as_str()),
+            );
+            // The rest of the look still goes out.
+            self.session.own_avatar_blob = None;
+            self.send_own_profile();
+        }
+    }
+
+    /// The server has no such file any more.
+    pub(super) fn on_blob_missing(&mut self, blob_id: client::protocol::BlobId) {
+        self.session.transfers.pending_pictures.remove(&blob_id);
+        if let Some(PendingDownload { name, conv, msg_id }) =
+            self.session.transfers.pending_downloads.remove(&blob_id)
+        {
+            self.set_transfer(conv, msg_id, None);
+            self.show_toast(
+                ToastKind::Warning,
+                &t!("file-download-failed", "name" => name.as_str()),
+            );
+        } else {
+            self.session.avatar_fetches.remove(&blob_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MUTED: Option<TextMute> = Some(TextMute { until: None });
+    const ANA: Option<client::UserId> = Some([7; 32]);
+
+    #[test]
+    fn the_general_mute_stops_a_picture_for_general_only() {
+        assert_eq!(
+            picture_route(None, MUTED, true),
+            PictureRoute::Muted(TextMute { until: None })
+        );
+        assert_eq!(picture_route(ANA, MUTED, true), PictureRoute::File);
+    }
+
+    #[test]
+    fn only_general_on_a_memory_mode_server_takes_the_live_relay() {
+        assert_eq!(picture_route(None, None, false), PictureRoute::Relay);
+        assert_eq!(picture_route(None, None, true), PictureRoute::File);
+        assert_eq!(picture_route(ANA, None, false), PictureRoute::File);
+    }
 }

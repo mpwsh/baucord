@@ -11,15 +11,15 @@ description = "Drives the chat pane's scrolling frame by frame and checks when i
 [workspace]
 
 [dependencies]
-slint = { version = "=1.18.1", default-features = false, features = ["std", "renderer-software", "compat-1-2"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software", "compat-1-2"] }
 # The pane's icons are SVGs: their loader is behind these.
-i-slint-core = { version = "=1.18.1", features = ["image-decoders", "svg"] }
+i-slint-core = { version = "=1.19.1", features = ["image-decoders", "svg"] }
 # The row caps an append trims to, from the app itself: a copy here
-# drifted silently (review 2026-10, P3-59).
+# drifted silently.
 app-core = { path = "../../crates/app-core" }
 
 [build-dependencies]
-slint-build = "=1.18.1"
+slint-build = "=1.19.1"
 lucide-slint = "=1.35.0"
 
 [profile.dev]

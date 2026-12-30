@@ -1,6 +1,6 @@
 [package]
 name = "audio"
-version = "0.8.2"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "audio components for baucord"
@@ -123,9 +123,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 # Cost note: pulls `windows` 0.62 — compile-time only on Windows targets,
 # zero footprint elsewhere (target-gated).
 [target.'cfg(target_os = "windows")'.dependencies]
-# Resolved to third_party/wasapi (0.24.0 + `AudioClient::as_iaudioclient`,
-# for the ducking opt-out) by the root `[patch.crates-io]`.
-wasapi = "0.24"
+# Not past 0.27: 0.28 removes `deinitialize()`, which every pump thread
+# ends with.
+wasapi = "0.26"
 # The endpoint form factor for echo cancellation (native/wasapi.rs,
 # AEC-SPEC.md §4.2): `wasapi` keeps its property accessor private. Same
 # 0.62 `wasapi` and `video` use, and features `wasapi` already turns on

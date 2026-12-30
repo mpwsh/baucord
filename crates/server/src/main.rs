@@ -267,9 +267,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Missing config: write defaults and continue. Present-but-invalid
     // config: refuse to start — never overwrite an operator's file with
     // defaults just because it failed to parse.
-    let mut config = if Path::new(&args.config).exists() {
+    let (mut config, ignored) = if Path::new(&args.config).exists() {
         match Config::from_file(&args.config) {
-            Ok(config) => config,
+            Ok(read) => read,
             Err(e) => {
                 eprintln!("Failed to parse config {}: {e}", args.config);
                 eprintln!("Fix the file, or delete it to regenerate defaults.");
@@ -282,7 +282,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(()) => eprintln!("Wrote default configuration to {}", args.config),
             Err(e) => eprintln!("Could not save default config to {}: {e}", args.config),
         }
-        config
+        (config, Vec::new())
     };
 
     if let Some(host) = args.host {
@@ -315,7 +315,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // The speech models live with the server's data, as the image puts
     // them (`RAMBLE_MODELS_DIR`): a server built and run by hand put
-    // up to 1 GB in the user's local data folder instead (P3-52). Set while
+    // up to 1 GB in the user's local data folder instead. Set while
     // this is the only thread: nothing else reads the environment yet.
     if config.recording.transcribe && std::env::var_os("RAMBLE_MODELS_DIR").is_none() {
         let models = Path::new(&config.identity.dir).join("models");
@@ -371,6 +371,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.server.name,
         env!("CARGO_PKG_VERSION")
     );
+    for line in &ignored {
+        warn!("{line}");
+    }
 
     // ── Identity ────────────────────────────────────────────────────
     let identity_dir = PathBuf::from(&config.identity.dir);
@@ -422,7 +425,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // (it is its only reader) until a datagram arrives — relayed the
     // moment it lands — or the next tick is due: the transport's next
     // deadline, the server's periodic jobs, a database answer it waits
-    // for, at most a second (review P1-2). It used to tick every 1, 5 or
+    // for, at most a second. It used to tick every 1, 5 or
     // 20 ms whatever happened.
     let mut last_rotate_check = Instant::now();
     let mut wait_failed = false;
@@ -432,8 +435,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             server.begin_shutdown(now, SHUTDOWN_REASON);
             // Let the close frames (and their acks) travel: a few ticks
             // is plenty, and a peer that is already gone costs nothing.
-            // They go before the database drain, which can take seconds
-            // (review P2-5).
+            // They go before the database drain, which can take seconds.
             let deadline = Instant::now() + SHUTDOWN_GRACE;
             while Instant::now() < deadline && server.driver().peer_count() > 0 {
                 let now = Instant::now();
@@ -448,7 +450,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             info!("Stopped");
             return Ok(());
         }
-        // The socket can give up on GSO at any send (review P1-14).
+        // The socket can give up on GSO at any send.
         server.driver().set_max_gso_segments(udp.max_gso_segments());
         let drained = match udp.recv_batch(|d| server.driver().handle_datagram(now, d)) {
             Ok(outcome) => outcome.drained,
@@ -510,7 +512,7 @@ fn rotate_key(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     println!("  old: {old} (retired)");
     println!("  new: {}", rotated.fingerprint());
     // What the new certificate actually carries, not what should be
-    // there (review P1-15): until 1.2.1 an old key's retirement counted
+    // there: until 1.2.1 an old key's retirement counted
     // from its creation, and this said "still vouching" regardless.
     let vouching = rotated.retired_fingerprints();
     let retired = ServerIdentity::retired_keys(&dir);
@@ -1303,7 +1305,7 @@ fn rotate_log_if_needed(path: &str, log_file: &Arc<Mutex<File>>) {
             Ok(new_file) => *guard = new_file,
             // The handle now points at `.1`: keep writing there. It
             // used to be truncated here, which threw away the log that
-            // had just been rotated (review P3-8). The next check
+            // had just been rotated. The next check
             // tries the reopen again. Said on stderr: the logger is
             // this very lock.
             Err(e) => {

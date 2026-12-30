@@ -73,9 +73,8 @@ impl ChatServer {
 
     /// Whether the session holds `bit` right now.
     pub(super) fn has_permission(&self, client: ClientId, bit: u64) -> bool {
-        self.user_of
-            .get(&client)
-            .is_some_and(|user| permissions::has(self.effective_permissions(user), bit))
+        self.user_of(client)
+            .is_some_and(|user| permissions::has(self.effective_permissions(&user), bit))
     }
 
     /// `has_permission`, and when it fails the session is told why
@@ -85,7 +84,7 @@ impl ChatServer {
         if self.has_permission(client, bit) {
             return true;
         }
-        let Some(user) = self.user_of.get(&client).copied() else {
+        let Some(user) = self.user_of(client) else {
             return false;
         };
         let now = self.wall_now();
@@ -118,12 +117,11 @@ impl ChatServer {
     /// no `SPEAK` right now. Called after every policy change.
     pub(super) fn refresh_enforcement(&mut self) {
         let muted: HashSet<ClientId> = self
-            .user_of
-            .iter()
+            .online()
             .filter(|(_, user)| {
                 !permissions::has(self.effective_permissions(user), permissions::SPEAK)
             })
-            .map(|(client, _)| *client)
+            .map(|(client, _)| client)
             .collect();
         self.muted = muted;
         self.blocked_pairs = self.compute_blocked_pairs();
@@ -162,18 +160,17 @@ impl ChatServer {
     /// process changed the file: bans land on live sessions, mutes take
     /// effect, and what changed reaches the clients. Only what changed:
     /// every reload used to send each session's `UserDetails` to every
-    /// session, about 66,000 messages at 256 sessions (review P1-22).
+    /// session, about 66,000 messages at 256 sessions.
     pub(super) fn apply_reloaded_policy(&mut self, policy: Policy) {
         let old = std::mem::replace(&mut self.policy, policy);
         let now = self.wall_now();
         let hit: Vec<(ClientId, Restriction)> = self
-            .user_of
+            .sessions
             .iter()
-            .filter_map(|(client, user)| {
-                let key = self.key_of.get(client)?;
+            .filter_map(|(client, session)| {
                 let ip = self.driver.remote_address(*client).map(|a| a.ip());
                 self.policy
-                    .server_ban(Some(user), key, ip, now)
+                    .server_ban(Some(&session.user), &session.key, ip, now)
                     .map(|r| (*client, r.clone()))
             })
             .collect();
@@ -188,18 +185,15 @@ impl ChatServer {
         // A kick from the CLI shows up as the session's key no longer
         // belonging to its user; `server key unlink` as the key being
         // retired, which is as gone as removed: the session it logged
-        // in used to stay connected until it left on its own (review
-        // P3-11).
+        // in used to stay connected until it left on its own.
         let kicked: Vec<ClientId> = self
-            .user_of
+            .sessions
             .iter()
-            .filter(|(client, user)| {
-                self.key_of.get(*client).is_none_or(|key| {
-                    self.policy
-                        .keys
-                        .get(key)
-                        .is_none_or(|k| k.user_id != **user || k.retired_at.is_some())
-                })
+            .filter(|(_, session)| {
+                self.policy
+                    .keys
+                    .get(&session.key)
+                    .is_none_or(|k| k.user_id != session.user || k.retired_at.is_some())
             })
             .map(|(client, _)| *client)
             .collect();
@@ -210,7 +204,7 @@ impl ChatServer {
         // An account the other process purged (`server user purge`):
         // its messages are gone from the database, and must leave the
         // replay ring and everyone's screen too, not wait for the 200
-        // messages after them (review P2-8).
+        // messages after them.
         let purged: Vec<u64> = self
             .recent
             .iter()
@@ -228,13 +222,12 @@ impl ChatServer {
         // The roster lines whose roles or level moved, to everyone who
         // knows the session.
         let details: Vec<(ClientId, ServerMessage)> = self
-            .user_of
-            .iter()
+            .online()
             .filter(|(_, u)| {
                 roles_in(&old, u) != roles_in(&self.policy, u)
                     || old.level_of(u) != self.policy.level_of(u)
             })
-            .map(|(c, u)| (*c, self.user_details(*c, u)))
+            .map(|(c, u)| (c, self.user_details(c, u)))
             .collect();
         for (subject, msg) in details {
             let recipients = self.audience_about(subject);
@@ -244,12 +237,11 @@ impl ChatServer {
         // gates follow a `server user grant` without a reconnect.
         let persistent = self.persist.is_persistent();
         let sessions: Vec<(ClientId, ServerMessage)> = self
-            .user_of
-            .iter()
+            .online()
             .filter_map(|(c, u)| {
                 let permissions = effective_in(&self.policy, u, now);
                 (permissions != effective_in(&old, u, now)).then_some((
-                    *c,
+                    c,
                     ServerMessage::Session {
                         user_id: *u,
                         permissions,
@@ -392,10 +384,9 @@ impl ChatServer {
     /// Live sessions of a user (normally one; a replacement in flight
     /// can make it two for a moment).
     pub(super) fn sessions_of(&self, user: &UserId) -> Vec<ClientId> {
-        self.user_of
-            .iter()
+        self.online()
             .filter(|(_, u)| *u == user)
-            .map(|(c, _)| *c)
+            .map(|(c, _)| c)
             .collect()
     }
 
@@ -423,11 +414,9 @@ impl ChatServer {
     pub(super) fn handle_admin(
         &mut self,
         client: ClientId,
+        actor: UserId,
         command: AdminCommand,
     ) -> Result<AdminOutcome, AdminError> {
-        let Some(actor) = self.user_of.get(&client).copied() else {
-            return Err(AdminError::NoPermission);
-        };
         let perms = self.effective_permissions(&actor);
         let need = |bit: u64| {
             if permissions::has(perms, bit) {
@@ -470,21 +459,12 @@ impl ChatServer {
                 duration_secs,
                 reason,
             } => {
-                if kind == RestrictionKind::Voice {
-                    if !permissions::has(perms, permissions::MUTE)
-                        && !permissions::has(perms, permissions::RESTRICT)
-                    {
-                        return Err(AdminError::NoPermission);
-                    }
-                } else {
-                    need(permissions::RESTRICT)?;
-                }
-                // A `server` restriction is a ban, whoever or whatever
-                // it names: a role that may restrict and not ban could
-                // ask for one on a person with a client of its own
-                // making (the rest of review P2-10).
+                need(kind.permission())?;
+                // Keeping someone out by this command takes the right to
+                // restrict as well: with `BAN` alone there is `Ban`,
+                // which names a person and never a key or an address.
                 if kind == RestrictionKind::Server {
-                    need(permissions::BAN)?;
+                    need(permissions::RESTRICT)?;
                 }
                 let (user_id, key_hash, ip) = match target {
                     AdminTarget::User(_) | AdminTarget::Name(_) => {
@@ -496,8 +476,7 @@ impl ChatServer {
                     // be kept out of the server (with the ban permission,
                     // above, like any other ban). A mute or a text
                     // restriction on one would name nobody, skipped the
-                    // rank rule, and showed in no one's session (review
-                    // P2-10).
+                    // rank rule, and showed in no one's session.
                     AdminTarget::Key(_) | AdminTarget::Address(_)
                         if kind != RestrictionKind::Server =>
                     {
@@ -545,28 +524,12 @@ impl ChatServer {
                 else {
                     return Err(AdminError::NoSuchRestriction);
                 };
-                if r.kind == RestrictionKind::Voice {
-                    if !permissions::has(perms, permissions::MUTE)
-                        && !permissions::has(perms, permissions::RESTRICT)
-                    {
-                        return Err(AdminError::NoPermission);
-                    }
-                } else {
-                    need(permissions::RESTRICT)?;
-                }
+                need(r.kind.permission())?;
                 self.lift_restriction(restriction_id, Some(actor));
                 Ok(AdminOutcome::Done)
             }
             AdminCommand::Unmute { target, kind } => {
-                if kind == RestrictionKind::Voice {
-                    if !permissions::has(perms, permissions::MUTE)
-                        && !permissions::has(perms, permissions::RESTRICT)
-                    {
-                        return Err(AdminError::NoPermission);
-                    }
-                } else {
-                    need(permissions::RESTRICT)?;
-                }
+                need(kind.permission())?;
                 let user_id = self.resolve_target(&target)?;
                 if self.lift_all(&user_id, kind, actor) == 0 {
                     return Err(AdminError::NoSuchRestriction);
@@ -616,15 +579,16 @@ impl ChatServer {
                 // alone and the log says so.
                 let session = self.sessions_of(&user_id).first().copied();
                 let key_hash = session
-                    .and_then(|c| self.key_of.get(&c).copied())
+                    .and_then(|c| self.sessions.get(&c))
+                    .map(|s| s.key)
                     .or_else(|| self.latest_key_of(&user_id));
                 let ip = session
                     .and_then(|c| self.driver.remote_address(c))
                     .map(|a| a.ip());
                 let shared = ip.is_some_and(|ip| {
-                    self.user_of.iter().any(|(client, user)| {
+                    self.online().any(|(client, user)| {
                         *user != user_id
-                            && self.driver.remote_address(*client).map(|a| a.ip()) == Some(ip)
+                            && self.driver.remote_address(client).map(|a| a.ip()) == Some(ip)
                     })
                 });
                 let ip = if shared {
@@ -671,19 +635,6 @@ impl ChatServer {
                 if sessions.is_empty() {
                     return Err(AdminError::NoSuchUser);
                 }
-                // Nobody is recorded without the REC label in front of
-                // them: an app too old to show it is refused the room
-                // when it joins (`JoinChannel`), and an admin's move
-                // put it there all the same.
-                if sessions
-                    .iter()
-                    .any(|session| !self.may_join_recording(*session, channel_id))
-                {
-                    return Err(AdminError::Invalid(
-                        "their app is too old to show that this channel is being recorded"
-                            .to_string(),
-                    ));
-                }
                 for session in sessions {
                     self.place_in_channel(session, channel_id);
                 }
@@ -724,7 +675,7 @@ impl ChatServer {
             }
             AdminCommand::DeleteMessage { msg_id } => {
                 need(permissions::DELETE_MESSAGES)?;
-                if self.handle_delete_message(client, msg_id, true) {
+                if self.handle_delete_message(client, actor, msg_id, true) {
                     self.audit(
                         Some(actor),
                         "message.delete",
@@ -928,7 +879,7 @@ impl ChatServer {
     }
 
     /// The target exists and is not the actor: enough for a disconnect
-    /// (spec §12: anyone with the permission may drop anyone; it costs
+    /// (DECISIONS.md S10: anyone with the permission may drop anyone; it costs
     /// a reconnect).
     fn check_reachable(&self, actor: UserId, target: &UserId) -> Result<(), AdminError> {
         if !self.policy.users.contains_key(target) {
@@ -940,7 +891,7 @@ impl ChatServer {
         Ok(())
     }
 
-    /// For a kick or a ban (spec §12): reachable, and not an
+    /// For a kick or a ban (DECISIONS.md S10): reachable, and not an
     /// administrator — the one protection; equal or higher rank
     /// below that is fair game.
     fn check_not_admin(&self, actor: UserId, target: &UserId) -> Result<(), AdminError> {
@@ -1122,8 +1073,8 @@ impl ChatServer {
         // users, about two million steps on the tick for a panel open
         // at 1,000 users.
         let mut session_of: HashMap<&UserId, ClientId> = HashMap::new();
-        for (client, user) in &self.user_of {
-            session_of.entry(user).or_insert(*client);
+        for (client, user) in self.online() {
+            session_of.entry(user).or_insert(client);
         }
         let mut keys_of: HashMap<UserId, Vec<KeySummary>> = HashMap::new();
         for (hash, k) in &self.policy.keys {

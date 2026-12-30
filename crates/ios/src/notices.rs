@@ -1,4 +1,4 @@
-//! Notifications on iOS (IOS-SPEC.md §14 D50): `UserNotifications`'
+//! Notifications on iOS (IOS-SPEC.md D50): `UserNotifications`'
 //! local notifications behind the frontend's `notify` hook — a direct
 //! message or a call starting while the app is in the background, and
 //! the message chime while it is on screen.
@@ -41,7 +41,7 @@ use objc2_user_notifications::{
 const ON_SCREEN: &str = "fg:";
 
 /// The chimes' files in `Library/Sounds`, by tone: a mention rang
-/// with the DM's chime (review 2026-10, P3-12).
+/// with the DM's chime.
 fn sound_file(tone: frontend::host::Tone) -> String {
     format!("baucord-{}.wav", tone.name())
 }

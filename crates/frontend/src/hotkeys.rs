@@ -57,7 +57,7 @@ static WAKE: OnceLock<WakeFn> = OnceLock::new();
 /// Whether keybinds can be watched without the user's say-so. Only
 /// macOS wants one (the Accessibility permission); without it a
 /// binding is a registered hotkey there, which works and takes its key
-/// from every other program. Never prompts (review P2-30).
+/// from every other program. Never prompts.
 #[must_use]
 pub fn access_granted() -> bool {
     keywatch::access_granted()

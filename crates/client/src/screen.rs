@@ -33,7 +33,7 @@ use video::buffer::{BufferedPacket, VideoJitterBuffer};
 use video::capture::{CaptureStatus, Capturer};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use video::codec::FfmpegDecoder;
-use video::codec::FfmpegEncoder;
+use video::codec::PlatformEncoder;
 use video::{CodecError, EncodedFrame, EncoderPreference, Quality, VideoDecoder, VideoEncoder};
 
 use crate::network::{MediaOut, NetworkControl};
@@ -92,7 +92,7 @@ pub enum ScreenControl {
     /// is that viewer's window (minimized and restored on the desktop).
     /// Unseen, a stream's frames are dropped before the jitter buffer —
     /// nothing is decoded — while its audio plays on; seen again, it
-    /// waits for a keyframe and asks for one (review P1-7).
+    /// waits for a keyframe and asks for one.
     SetVisible {
         client_id: Option<u64>,
         visible: bool,
@@ -228,7 +228,7 @@ pub struct SharedScreenState {
     /// viewer's summary line.
     pub present: PresentTallies,
     /// The voice output picked in Settings, set by the frontend: stream
-    /// audio plays there too, and moves when it changes (review P1-19).
+    /// audio plays there too, and moves when it changes.
     pub stream_output: audio::stream::OutputSelection,
 }
 
@@ -262,8 +262,7 @@ impl SharedScreenState {
 /// we watch (reassembly, decode, their audio) each run the same loop on
 /// a thread of their own, and a command goes to the one it is for. On
 /// one thread a sharer who also watched lost capture ticks to decoding:
-/// a decode pass may take 24 ms, a 60 fps tick comes every 16.7 (review
-/// P2-44).
+/// a decode pass may take 24 ms, a 60 fps tick comes every 16.7.
 #[derive(Clone)]
 pub struct ScreenTx {
     share: Sender<ScreenControl>,
@@ -343,7 +342,7 @@ impl ScreenThreadHandle {
     /// present thread, which wakes the UI once it has forwarded an
     /// event or prepared a frame. A wake here as well was an empty
     /// drain of the UI per decoded frame, with a phone in the
-    /// background too (review P1-8). A thread with nothing to do blocks
+    /// background too. A thread with nothing to do blocks
     /// on its channel and costs nothing. Dropping the handle stops
     /// both.
     #[must_use]
@@ -418,7 +417,7 @@ fn report_share_telemetry(
 ) {
     const TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
     // Called on every capture tick: a name, not a `String` made for it
-    // each time (review P3-16).
+    // each time.
     let share = ShareState {
         preset: state.quality.label(),
         bitrate_pct: state.ladder.pct(),
@@ -897,8 +896,7 @@ fn restart_system_audio(state: &mut CaptureState, media_tx: &Sender<MediaOut>, w
         Err(e) => Some(format!("restart failed ({why}): {e}")),
     };
     // A failed restart is tried again while the share runs
-    // (`revive_system_audio`): once it left the share silent for good
-    // (review 2026-10, P2-25). Said once, then quietly.
+    // (`revive_system_audio`): once it left the share silent for good. Said once, then quietly.
     if let Some(why) = failed {
         if state.system_audio_lost {
             log::debug!("System audio capture {why}");
@@ -913,8 +911,7 @@ fn restart_system_audio(state: &mut CaptureState, media_tx: &Sender<MediaOut>, w
 
 /// A system-audio capture that gave up (its device went, the audio
 /// engine kept failing) is started again. It used to log that the share
-/// went on without sound and leave it so until the share ended (review
-/// P2-22). Called on every capture tick: two loads when all is well.
+/// went on without sound and leave it so until the share ended. Called on every capture tick: two loads when all is well.
 fn revive_system_audio(state: &mut CaptureState, media_tx: &Sender<MediaOut>) {
     let dead = state.system_audio_lost
         || state
@@ -957,7 +954,7 @@ const ENCODE_FAILURES_BEFORE_SWITCH: u32 = 90;
 
 /// An encode failed: said once (each frame was a warning, 30–60 a
 /// second), and after [`ENCODE_FAILURES_BEFORE_SWITCH`] in a row the
-/// share takes the next encoder (review 2026-10, P2-11).
+/// share takes the next encoder.
 fn encode_failed(state: &mut CaptureState, e: &CodecError) {
     state.encode_failures += 1;
     if state.encode_failures == 1 {
@@ -970,7 +967,7 @@ fn encode_failed(state: &mut CaptureState, e: &CodecError) {
     }
     state.encode_failures = 0;
     let failing = state.encoder_name;
-    match FfmpegEncoder::new_with(state.quality, state.encoder_preference, &[failing]) {
+    match PlatformEncoder::new_with(state.quality, state.encoder_preference, &[failing]) {
         Ok(mut next) => {
             next.set_bitrate_scale_pct(state.encoder.bitrate_scale_pct());
             next.force_keyframe();
@@ -1006,8 +1003,7 @@ const VIEWERLESS_AFTER: Duration = Duration::from_secs(3);
 
 /// Nobody watches: the relay drops every chunk, so the share takes the
 /// still screen's pace — one capture a second — instead of capturing,
-/// encoding and uploading 30–60 frames a second for nobody (review
-/// 2026-10, P1-1). A viewer subscribing makes every shipped server ask
+/// encoding and uploading 30–60 frames a second for nobody. A viewer subscribing makes every shipped server ask
 /// for a keyframe, which ends this at once (`ForceKeyframe`).
 fn viewerless(state: &CaptureState, now: Instant) -> bool {
     state
@@ -1109,15 +1105,14 @@ struct PeerStream {
     decoder_lost: bool,
     /// Nobody can see the stream: its decoder was let go (with what it
     /// held — up to six pooled pictures, about 50 MB at 1080p), and a
-    /// new one starts at the first keyframe once it is seen again
-    /// (review 2026-10, P2-44). [`ParkedDecoder`] stands in meanwhile.
+    /// new one starts at the first keyframe once it is seen again. [`ParkedDecoder`] stands in meanwhile.
     decoder_parked: bool,
 }
 
 impl PeerStream {
     /// Frames of the stream that were never shown: missing, passed over
     /// for a newer keyframe, or broken by a gap. The sample said 0, from
-    /// a counter nothing added to (review 2026-10, P3-36).
+    /// a counter nothing added to.
     fn frames_dropped(&self) -> u64 {
         let stats = &self.jitter_buffer.stats;
         stats.gaps_detected
@@ -1170,8 +1165,7 @@ struct ScreenState {
     minimized: HashSet<u64>,
     /// Each watched stream's volume and mute as the viewer set them,
     /// kept for its sound's decoder: one set before the first sound
-    /// packet was lost, and the stream started at full volume (review
-    /// 2026-10, P2-14).
+    /// packet was lost, and the stream started at full volume.
     stream_levels: HashMap<u64, (f32, bool)>,
     running: bool,
 }
@@ -1243,7 +1237,7 @@ fn next_wake(st: &ScreenState, next_capture: Instant, now: Instant) -> Option<In
         .flat_map(|(&id, s)| {
             // A stream nobody sees has no picture to hand out, and its
             // log line waits for the next wake: it woke the loop every
-            // 5 s to say so (review 2026-10, P2-44).
+            // 5 s to say so.
             let seen = st.sees(id);
             [
                 s.jitter_buffer.next_due(now),
@@ -1283,8 +1277,7 @@ fn run_screen_loop(
     let mut _fine_timer: Option<audio::TimerResolutionGuard> = None;
 
     while st.running {
-        // Sleep until the earliest thing with a time of its own (review
-        // P1-7): a capture tick, a frame's playout slot, a picture the
+        // Sleep until the earliest thing with a time of its own: a capture tick, a frame's playout slot, a picture the
         // decoder may still hand out, a stream's log line. Frames and
         // commands wake the loop through the channel. It used to poll
         // every 4 ms while any stream was watched — 250 wakes a second
@@ -1312,10 +1305,8 @@ fn run_screen_loop(
         }
 
         // Frame buffers go round only while a picture is made or
-        // shown; with no share and nothing watched they are freed
-        // (review P2-43).
-        // Only streams someone sees: a hidden one decodes nothing
-        // (review 2026-10, P2-44).
+        // shown; with no share and nothing watched they are freed.
+        // Only streams someone sees: a hidden one decodes nothing.
         let busy = st.capture.is_some() || st.peer_streams.keys().any(|&id| st.sees(id));
         if busy != pooling {
             pooling = busy;
@@ -1326,7 +1317,7 @@ fn run_screen_loop(
             }
             // Capture ticks and playout slots are short timed waits:
             // on Windows they need the 1 ms timer, which the voice
-            // engine now holds only in a room (review P2-35).
+            // engine now holds only in a room.
             _fine_timer = busy.then(audio::TimerResolutionGuard::acquire);
         }
 
@@ -1412,7 +1403,7 @@ fn emit_picture(
                 decoded_at,
                 buffer_depth_ms: stream.jitter_buffer.depth_ms(),
                 // The buffer's steady hold; the reorder window this
-                // showed is gone (review P1-12).
+                // showed is gone.
                 buffer_target_ms: stream.jitter_buffer.playout_delay_ms(),
                 buffer_jitter_ms: stream.jitter_buffer.adaptive_jitter_ms(),
             },
@@ -2035,7 +2026,7 @@ fn capture_and_encode(
                 state.telemetry.2 += 1;
                 // A hardware encoder may still hold the last frames of
                 // the change: they leave now, not with the next change or
-                // the 1 s refresh (review P1-13).
+                // the 1 s refresh.
                 if state.encoder.frames_in_flight() > 0 {
                     match state.encoder.drain() {
                         Ok(aus) => send_encoded(state, aus, media_tx, shared),
@@ -2192,8 +2183,7 @@ fn send_encoded(
             // The network thread is behind. Its seq stays used, so the
             // viewers see the gap and wait rather than decode what
             // follows into smear; a keyframe now ends that wait, not
-            // their keyframe request a round trip later (review 2026-10,
-            // P3-36).
+            // their keyframe request a round trip later.
             Err(TrySendError::Full(_)) => {
                 log::debug!("Video frame seq={seq} dropped: the network queue is full");
                 state.forced_keyframes += 1;
@@ -2280,7 +2270,7 @@ fn create_encoder(
     quality: Quality,
     preference: EncoderPreference,
 ) -> Result<(Box<dyn VideoEncoder + Send>, &'static str), CodecError> {
-    match FfmpegEncoder::new_with(quality, preference, &[]) {
+    match PlatformEncoder::new_with(quality, preference, &[]) {
         Ok(enc) => {
             let name = enc.encoder_name();
             info!("Using FFmpeg encoder: {name}");
@@ -2295,7 +2285,7 @@ fn create_encoder(
 
 /// The largest picture a camera is decoded to: it is drawn in a tile at
 /// most 560 px wide, or a box over a stream, and the self-view beside
-/// it is drawn from the same 640×360 (P1-6).
+/// it is drawn from the same 640×360.
 const CAMERA_PICTURE: (u32, u32) = (640, 360);
 
 /// A decoder for `client_id`'s stream: a camera's (the camera bit set)
@@ -2350,7 +2340,7 @@ mod tests {
     use super::*;
 
     /// A command reaches the thread it is for, and only that one;
-    /// `Shutdown` reaches both (review P2-44).
+    /// `Shutdown` reaches both.
     #[test]
     fn commands_go_to_the_thread_they_are_for() {
         let (share, share_rx) = bounded(8);
@@ -2702,7 +2692,7 @@ mod tests {
         }
     }
 
-    /// Who can see a stream, and when the loop wakes (review P1-7).
+    /// Who can see a stream, and when the loop wakes.
     mod visibility {
         use super::*;
 
@@ -2797,7 +2787,7 @@ mod tests {
                 client_id: None,
                 visible: false,
             });
-            // What it held went with the decoder (review 2026-10, P2-44),
+            // What it held went with the decoder,
             // and is not counted as dropped.
             assert_eq!(h.depth(), 0);
             assert_eq!(h.st.peer_streams[&PEER].frames_dropped(), 0);
@@ -2816,6 +2806,57 @@ mod tests {
             assert_eq!(h.requests_after_a_drain(), 0, "asked once");
             h.frame(3, true);
             assert_eq!(h.depth(), 1);
+        }
+
+        /// What a decoder does with a stream over the size limit: every
+        /// frame refused, and, on the platforms whose decoder has to be
+        /// rebuilt after an error, a keyframe wanted.
+        struct Refusing {
+            wants_keyframe: bool,
+        }
+
+        impl VideoDecoder for Refusing {
+            fn decode(
+                &mut self,
+                _encoded: &EncodedFrame,
+            ) -> Result<Option<video::DecodedFrame>, CodecError> {
+                video::check_decoded_size(16_000, 16_000).map(|()| None)
+            }
+
+            fn needs_keyframe(&self) -> bool {
+                self.wants_keyframe
+            }
+        }
+
+        /// The size a frame announces and the size it decodes to have the
+        /// same limit: a stream the wire lets in is one the decoder takes.
+        const _: () =
+            assert!(video::MAX_DECODED_SIDE == protocol::video::MAX_VIDEO_DIMENSION as u32);
+
+        #[test]
+        fn a_refused_picture_asks_for_one_keyframe_at_most() {
+            for (wants_keyframe, asked) in [(false, 0), (true, 1)] {
+                let mut h = Harness::new();
+                h.frame(0, true);
+                h.st.peer_streams
+                    .get_mut(&PEER)
+                    .expect("made by its first frame")
+                    .decoder = Box::new(Refusing { wants_keyframe });
+                let mut requests = 0;
+                let mut seq = 0;
+                // Longer than the request cooldown, so that a second
+                // request would have gone out.
+                let until = Instant::now() + Duration::from_millis(1_600);
+                while Instant::now() < until {
+                    seq += 1;
+                    h.frame(seq, true);
+                    std::thread::sleep(Duration::from_millis(40));
+                    requests += h.requests_after_a_drain();
+                }
+                assert_eq!(requests, asked, "wants_keyframe: {wants_keyframe}");
+                assert!(h.st.peer_streams[&PEER].last_fed.is_some(), "it was fed");
+                assert_eq!(h.st.peer_streams[&PEER].frames_decoded_total, 0);
+            }
         }
 
         #[test]
@@ -2868,8 +2909,7 @@ mod tests {
             });
             h.frame(0, true); // the stream exists; the frame was dropped
             let now = Instant::now();
-            // Nobody sees it: no wake for its log either (review
-            // 2026-10, P2-44).
+            // Nobody sees it: no wake for its log either.
             assert_eq!(next_wake(&h.st, now, now), None);
 
             // Back on screen: the keyframe request is due at once.

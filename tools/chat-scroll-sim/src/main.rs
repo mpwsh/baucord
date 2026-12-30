@@ -7,19 +7,24 @@
 //!
 //!   cargo run --manifest-path tools/chat-scroll-sim/Cargo.toml
 //!
-//! `SHOT=<dir>` instead writes two screenshots (scrolled up with the
-//! new-messages pill, and back at the end) as PPM. `CHAT_DIR=<dir>`
+//! `SHOT=<dir>` instead writes three screenshots (scrolled up with the
+//! new-messages pill, back at the end, and with the keyboard's ring on a
+//! message) as PPM. `CHAT_DIR=<dir>`
 //! builds against another copy of crates/ui/slint, `JUMP` naming what
 //! its jump button called (the 1.2 test builds before this fix, with
 //! `JUMP='pane.scroll-to-end()'`, fail 9 of the 48 checks).
 slint::include_modules!();
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use slint::{
     platform::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
-        Platform, PointerEventButton, WindowAdapter, WindowEvent,
+        Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
     },
     ComponentHandle, LogicalPosition, Model, ModelRc, VecModel,
 };
@@ -137,9 +142,13 @@ impl Sim {
     /// What the reader is looking at: the middle of the list, without
     /// the scrollbar, the header and whatever floats over the bottom.
     fn view(&mut self) -> Vec<(u8, u8, u8)> {
+        self.view_between(140, 400)
+    }
+
+    fn view_between(&mut self, top: usize, bottom: usize) -> Vec<(u8, u8, u8)> {
         self.frame();
-        let mut out = Vec::with_capacity(340 * 260);
-        for y in 140..400 {
+        let mut out = Vec::with_capacity(340 * (bottom - top));
+        for y in top..bottom {
             for x in 20..360 {
                 let p = self.buf[y * 400 + x];
                 out.push((p.red, p.green, p.blue));
@@ -151,6 +160,10 @@ impl Sim {
     /// The reader's view did not move since `before`.
     fn report_still(&mut self, step: &str, before: &[(u8, u8, u8)]) {
         let now = self.view();
+        self.report_same(step, before, &now);
+    }
+
+    fn report_same(&mut self, step: &str, before: &[(u8, u8, u8)], now: &[(u8, u8, u8)]) {
         let moved = now.iter().zip(before).filter(|(a, b)| a != b).count();
         let ok = moved == 0;
         println!(
@@ -176,6 +189,48 @@ impl Sim {
             let s = self.ui.global::<State>();
             s.set_chat_new_count(s.get_chat_new_count() + i32::try_from(n).unwrap());
         }
+    }
+    /// A key pressed and let go.
+    fn key(&mut self, key: impl Into<slint::SharedString>) {
+        let text = key.into();
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        self.frames(6);
+    }
+    /// The row the keyboard's ring is on.
+    fn ring(&self) -> i32 {
+        self.ui.global::<State>().get_chat_ring()
+    }
+    fn check(&mut self, step: &str, ok: bool, seen: &str) {
+        println!("{} {step:<58} {seen}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            self.failures.push(step.to_string());
+        }
+    }
+    /// A message of `lines` lines at the end of the list.
+    fn append_lines(&mut self, lines: usize) -> i32 {
+        let mut r = self.row(false, false);
+        r.body = (1..=lines)
+            .map(|l| format!("line {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into();
+        let id = r.row_id;
+        self.model.push(r);
+        self.ui.invoke_appended();
+        id
+    }
+    fn short_rows(&mut self, n: usize) {
+        for _ in 0..n {
+            let mut r = self.row(false, false);
+            r.body = "short".into();
+            self.model.push(r);
+        }
+        self.ui.invoke_appended();
     }
     fn press(&mut self, x: f32, y: f32) {
         let position = LogicalPosition::new(x, y);
@@ -285,11 +340,8 @@ fn main() {
 
     if let Ok(dir) = std::env::var("SHOT") {
         let tr = sim.ui.global::<Tr>();
-        tr.set_dm_general("General".into());
+        tr.set_chat("General".into());
         tr.set_activity_show("Activity".into());
-        sim.ui
-            .global::<State>()
-            .set_users_count_label("7 online".into());
         sim.wheel(5);
         sim.frames(30);
         sim.append(3, 0);
@@ -303,6 +355,13 @@ fn main() {
         sim.ui.invoke_jump();
         sim.frames(90);
         sim.shot(&format!("{dir}/bottom.ppm"));
+        while sim.ring() < 0 {
+            sim.key(Key::Tab);
+        }
+        for _ in 0..3 {
+            sim.key(Key::UpArrow);
+        }
+        sim.shot(&format!("{dir}/ring.ppm"));
         return;
     }
     // Messages arrive while at the bottom (pictures among them).
@@ -500,7 +559,7 @@ fn main() {
     sim.frames(40);
     sim.report("released at the end, 2 arrive: followed", true, Some(true));
 
-    // ── The cap (review P3-43) ──────────────────────────────────────
+    // ── The cap ──────────────────────────────────────
     // The host keeps 500 rows: an append takes the oldest out from the
     // front. A reader at the newest rows must stay there through it.
     sim.ui.invoke_jump();
@@ -595,6 +654,11 @@ fn main() {
         sim.failures.push("the cap after the hold".into());
     }
 
+    folds(&mut sim);
+    keyboard(&mut sim);
+    emoji(&mut sim);
+    stream_bar(&mut sim);
+
     println!(
         "\n{} of the checks failed{}",
         sim.failures.len(),
@@ -606,4 +670,318 @@ fn main() {
     if !sim.failures.is_empty() {
         std::process::exit(1);
     }
+}
+
+/// The list's bottom edge: over the composer, one line high.
+const LIST_END: f32 = 584.0;
+
+/// A fresh conversation in the pane, pinned.
+fn conversation(sim: &mut Sim) {
+    let model = Rc::new(VecModel::<ChatRow>::default());
+    let state = sim.ui.global::<State>();
+    state.set_chat(ModelRc::from(model.clone()));
+    state.set_chat_ring(-1);
+    state.set_chat_new_count(0);
+    sim.model = model;
+    sim.ui.invoke_pin();
+}
+
+/// A long message folds and unfolds under the reader's eyes, and what
+/// they are looking at stays where it is.
+fn folds(sim: &mut Sim) {
+    // The newest message is long: twelve lines of it and the button.
+    conversation(sim);
+    sim.short_rows(30);
+    sim.append_lines(40);
+    sim.frames(60);
+    sim.report("fold: a long message arrives, folded", true, Some(true));
+    let before = sim.view();
+    // Show more, at the foot of the last row.
+    sim.press(80.0, LIST_END - 20.0);
+    sim.release(80.0, LIST_END - 20.0);
+    sim.frames(60);
+    sim.report("fold: Show more lets go of the end", false, Some(false));
+    let unfolded = sim.model.row_data(30).is_some_and(|r| r.expanded);
+    sim.check("fold: the click unfolded it", unfolded, "");
+    sim.report_still("fold: and the text read stays put", &before);
+    sim.short_rows(2);
+    sim.frames(40);
+    sim.report_still("fold: also when messages arrive", &before);
+
+    // Read to the end, then put away: the button is under the text, the
+    // top of the message far above the view. What follows stays put.
+    sim.ui.invoke_jump();
+    sim.frames(90);
+    sim.report("fold: down at the end again", true, Some(true));
+    let id = sim.model.row_data(30).expect("the long one").row_id;
+    let (top, end) = (LIST_END as usize - 80, LIST_END as usize);
+    let before = sim.view_between(top, end);
+    sim.ui.global::<State>().set_fold_row(id);
+    sim.frames(60);
+    let now = sim.view_between(top, end);
+    sim.report_same("fold: Show less keeps what is under it", &before, &now);
+    sim.report("fold: and the end is still held", true, Some(true));
+    let folded = sim.model.row_data(30).is_some_and(|r| !r.expanded);
+    sim.check("fold: it folded", folded, "");
+
+    // The same in the middle of a long history, away from the end.
+    sim.short_rows(60);
+    sim.frames(40);
+    sim.wheel(6);
+    sim.frames(30);
+    sim.report("fold: scrolled up", false, Some(false));
+    let at = sim.model.row_count();
+    let before = sim.view();
+    let long = sim.append_lines(60);
+    sim.short_rows(40);
+    sim.frames(40);
+    sim.report_still("fold: a long one arrives far below", &before);
+    sim.ui.global::<State>().set_fold_row(long);
+    sim.frames(40);
+    let untouched = sim.model.row_data(at).is_some_and(|r| !r.expanded);
+    sim.check("fold: a row out of view is not asked later", untouched, "");
+    sim.report_still("fold: and nothing moves for it", &before);
+}
+
+/// The history from the keyboard: one Tab stop, a ring over the rows.
+fn keyboard(sim: &mut Sim) {
+    let typed = Rc::new(RefCell::new(String::new()));
+    let menus = Rc::new(RefCell::new(Vec::new()));
+    let edits = Rc::new(Cell::new(0));
+    {
+        let logic = sim.ui.global::<Logic>();
+        let typed = Rc::clone(&typed);
+        logic.on_type_through(move |text| {
+            let letter = text.chars().all(|c| !c.is_control() && c < '\u{E000}');
+            if letter {
+                typed.borrow_mut().push_str(&text);
+            }
+            letter
+        });
+        let menus = Rc::clone(&menus);
+        logic.on_row_context(move |row, _, _, _, y| menus.borrow_mut().push((row.row_id, y)));
+        let edits = Rc::clone(&edits);
+        logic.on_edit_last(move || edits.set(edits.get() + 1));
+    }
+    conversation(sim);
+    sim.append(120, 6);
+    sim.frames(60);
+
+    let mut tabs = 0;
+    while sim.ring() < 0 && tabs < 9 {
+        sim.key(Key::Tab);
+        tabs += 1;
+    }
+    sim.check(
+        "keys: the history is the third Tab stop",
+        tabs == 3 && sim.ring() == 119,
+        &format!("after {tabs}, ring on {}", sim.ring()),
+    );
+    sim.report("keys: at the end, still followed", true, Some(true));
+    for _ in 0..12 {
+        sim.key(Key::UpArrow);
+    }
+    sim.check(
+        "keys: twelve up",
+        sim.ring() == 107,
+        &format!("ring on {}", sim.ring()),
+    );
+    sim.report("keys: the ring took the view with it", false, Some(false));
+    let before = sim.view();
+    sim.append(3, 2);
+    sim.frames(40);
+    sim.report_still("keys: arrivals do not move it", &before);
+
+    sim.key(Key::Return);
+    let row = sim.model.row_data(107).expect("a row").row_id;
+    let menu = menus.borrow().clone();
+    sim.check(
+        "keys: Enter opens that message's menu, in the window",
+        menu.len() == 1 && menu[0].0 == row && (44.0..=640.0).contains(&menu[0].1),
+        &format!("{menu:?}, row {row}"),
+    );
+    sim.key("h");
+    sim.key(" ");
+    sim.check(
+        "keys: letters and spaces go to the composer",
+        *typed.borrow() == "h ",
+        &format!("{:?}", typed.borrow()),
+    );
+
+    let gap = sim.state().1;
+    sim.key(Key::PageUp);
+    let (paged, ring) = (sim.state().1 - gap, sim.ring());
+    sim.check(
+        "keys: Page Up scrolls a page and the ring comes along",
+        (300.0..=600.0).contains(&paged) && ring < 107,
+        &format!("{paged:.0} px, ring on {ring}"),
+    );
+    let before = sim.view();
+    sim.key(Key::Return);
+    sim.report_still("keys: Enter there moves nothing", &before);
+    sim.check(
+        "keys: and its menu opened",
+        menus.borrow().len() == 2,
+        &format!("{:?}", menus.borrow()),
+    );
+    // The wheel takes the ring out of view; Enter brings it back.
+    sim.wheel(20);
+    sim.frames(30);
+    sim.key(Key::Return);
+    sim.frames(10);
+    let last = *menus.borrow().last().expect("menus");
+    sim.check(
+        "keys: Enter brings back a ring scrolled away",
+        menus.borrow().len() == 3 && (44.0..=640.0).contains(&last.1),
+        &format!("{last:?}"),
+    );
+    sim.key(Key::PageDown);
+    sim.key(Key::PageDown);
+    sim.check(
+        "keys: Page Down",
+        sim.ring() > ring,
+        &format!("ring on {}", sim.ring()),
+    );
+
+    sim.key(Key::Home);
+    sim.frames(40);
+    sim.report("keys: Home", false, Some(false));
+    sim.check(
+        "keys: Home is the first message",
+        sim.ring() == 0,
+        &format!("ring on {}", sim.ring()),
+    );
+    sim.key(Key::End);
+    sim.frames(90);
+    sim.report("keys: End holds the end", true, Some(true));
+    sim.append(2, 2);
+    sim.frames(40);
+    sim.report("keys: then 2 arrive: followed", true, Some(true));
+
+    // Shift+Tab and Tab: one stop, whatever the pointer rests on.
+    sim.drag_to(150.0, 300.0);
+    sim.key(Key::Tab);
+    let ring = sim.ring();
+    sim.key(Key::UpArrow);
+    sim.check("keys: one Tab leaves it", sim.ring() == ring, "");
+    sim.key(Key::Backtab);
+    sim.key(Key::UpArrow);
+    sim.check(
+        "keys: one Shift+Tab is back in it",
+        sim.ring() == i32::try_from(sim.model.row_count()).expect("small") - 2,
+        &format!("ring on {}", sim.ring()),
+    );
+
+    sim.ui.invoke_focus_composer();
+    sim.key(Key::UpArrow);
+    sim.check("keys: Up in an empty composer edits", edits.get() == 1, "");
+    sim.ui.global::<State>().set_draft("words".into());
+    sim.key(Key::UpArrow);
+    sim.check("keys: and not in a written one", edits.get() == 1, "");
+}
+
+/// The emoji palette from the keyboard.
+fn emoji(sim: &mut Sim) {
+    let rows: Vec<EmojiRow> = (0..100)
+        .map(|i| EmojiRow {
+            glyph: format!("{i}").into(),
+            code: format!("e{i}").into(),
+        })
+        .collect();
+    sim.ui
+        .global::<State>()
+        .set_emoji(ModelRc::from(Rc::new(VecModel::from(rows))));
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&picked);
+    sim.ui
+        .global::<Logic>()
+        .on_emoji_picked(move |glyph| seen.borrow_mut().push(glyph.to_string()));
+    sim.ui.invoke_focus_composer();
+    sim.key(Key::Backtab);
+    sim.key(Key::Return);
+    // Eight to a row at this width: one right, two down.
+    sim.key(Key::RightArrow);
+    sim.key(Key::DownArrow);
+    sim.key(Key::DownArrow);
+    sim.key(Key::Return);
+    sim.check(
+        "emoji: opened, walked and picked from the keyboard",
+        *picked.borrow() == ["17"],
+        &format!("{:?}", picked.borrow()),
+    );
+    sim.ui.invoke_focus_composer();
+    sim.key(Key::Backtab);
+    sim.key(Key::Return);
+    sim.key(Key::End);
+    sim.key(Key::Return);
+    sim.check(
+        "emoji: End is the last, out of view until then",
+        picked.borrow().last().is_some_and(|e| e == "99"),
+        &format!("{:?}", picked.borrow()),
+    );
+}
+
+/// The stream's bar where the picture has the whole screen: it goes
+/// after five seconds alone and comes back for a move or a Tab.
+fn stream_bar(sim: &mut Sim) {
+    let used = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&used);
+    sim.ui
+        .on_bar_used(move |what| seen.borrow_mut().push(what.to_string()));
+    sim.ui.set_watching(true);
+    let shown = |sim: &mut Sim| {
+        sim.view_between(500, 636)
+            .iter()
+            .any(|&(r, g, b)| r.max(g).max(b) > 60)
+    };
+    sim.frames(250);
+    let at_four = shown(sim);
+    sim.frames(80);
+    let at_five = shown(sim);
+    sim.check(
+        "bar: there at 4 s, gone past 5 s",
+        at_four && !at_five,
+        &format!("{at_four} {at_five}"),
+    );
+    // Hidden, it takes no press: this one, a finger's (no move before
+    // it), only wakes it.
+    sim.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(200.0, 560.0),
+        button: PointerEventButton::Left,
+    });
+    sim.frames(6);
+    sim.release(200.0, 560.0);
+    sim.frames(12);
+    let back = shown(sim);
+    sim.check(
+        "bar: a tap brings it back and presses nothing",
+        back && used.borrow().is_empty(),
+        &format!("{:?}", used.borrow()),
+    );
+    sim.frames(330);
+    let gone = !shown(sim);
+    sim.key(Key::Tab);
+    sim.frames(12);
+    let woke = shown(sim);
+    sim.check(
+        "bar: gone again, and a Tab brings it back",
+        gone && woke,
+        "",
+    );
+    sim.frames(400);
+    let kept = shown(sim);
+    sim.check("bar: it stays while it has the keyboard", kept, "");
+    // Microphone, Headphones.
+    for steps in [0, 1] {
+        for _ in 0..steps {
+            sim.key(Key::Tab);
+        }
+        sim.key(Key::Return);
+    }
+    sim.check(
+        "bar: our own controls reach the host, in their order",
+        *used.borrow() == ["mute", "deafen"],
+        &format!("{:?}", used.borrow()),
+    );
+    sim.ui.set_watching(false);
 }

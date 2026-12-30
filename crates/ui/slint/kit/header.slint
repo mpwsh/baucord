@@ -1,0 +1,378 @@
+// kit/header.slint — the one view header, the window's buttons and the
+// places to go: the rail on the desktop, the tab bar on a phone.
+
+import { Icon, IconSet, IconDisplay } from "@lucide";
+import { Theme } from "../theme.slint";
+import { Pressable, RovingList, Ring } from "pressable.slint";
+import { ToolIcon, ToolState } from "buttons.slint";
+import { Avatar, CountBubble, Mark } from "marks.slint";
+
+/// Who draws the window's frame.
+export enum Chrome {
+    /// The system, or a phone.
+    none,
+    /// The app, its three buttons at the right (Windows, Linux).
+    own,
+    /// The system's three buttons over the app's strip.
+    macos,
+}
+
+export enum WindowEdge { north, north-east, east, south-east, south, south-west, west, north-west }
+
+/// What the host does for the title strip.
+export global WindowLogic {
+    in-out property <Chrome> chrome: Chrome.none;
+    in-out property <bool> maximized: false;
+    callback drag();
+    /// Something in the strip takes drags of its own, while true: macOS
+    /// moves a window by anything in its title bar.
+    callback pin(on: bool);
+    callback zoom();
+    callback minimize();
+    callback close();
+    callback resize(edge: WindowEdge);
+    in-out property <string> minimize-name;
+    in-out property <string> maximize-name;
+    in-out property <string> restore-name;
+    in-out property <string> close-name;
+}
+
+/// Behind a strip's controls: moves the window, a double click zooms.
+export component StripDrag inherits TouchArea {
+    enabled: WindowLogic.chrome != Chrome.none;
+    pointer-event(ev) => {
+        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+            WindowLogic.drag();
+        }
+    }
+    double-clicked => { WindowLogic.zoom(); }
+}
+
+component CaptionButton inherits Pressable {
+    in property <Icon> icon;
+    in property <bool> closes: false;
+    tab-stop: false;
+    width: 46px;
+    background: root.closes && (root.hovered || root.down) ? Theme.danger-fill
+        : root.down ? Theme.pressed
+        : root.hovered ? Theme.hover : transparent;
+    IconDisplay {
+        icon: root.icon;
+        size: 16px;
+        stroke-width: 1.25;
+        stroke: root.closes && root.hovered ? Theme.on-danger : Theme.text;
+    }
+}
+
+export component CaptionButtons inherits HorizontalLayout {
+    CaptionButton {
+        icon: IconSet.Minus;
+        name: WindowLogic.minimize-name;
+        clicked => { WindowLogic.minimize(); }
+    }
+    CaptionButton {
+        icon: WindowLogic.maximized ? IconSet.Copy : IconSet.Square;
+        name: WindowLogic.maximized ? WindowLogic.restore-name : WindowLogic.maximize-name;
+        clicked => { WindowLogic.zoom(); }
+    }
+    CaptionButton {
+        icon: IconSet.X;
+        closes: true;
+        name: WindowLogic.close-name;
+        clicked => { WindowLogic.close(); }
+    }
+}
+
+component Edge inherits TouchArea {
+    in property <WindowEdge> edge;
+    pointer-event(ev) => {
+        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+            WindowLogic.resize(root.edge);
+        }
+    }
+}
+
+/// A window with no system frame has no edges to resize by. Last in the
+/// window, its full size.
+export component ResizeEdges inherits Rectangle {
+    property <length> side: 5px;
+    property <length> corner: 10px;
+    if WindowLogic.chrome == Chrome.own && !WindowLogic.maximized : Rectangle {
+        Edge { edge: WindowEdge.north; x: root.corner; y: 0; width: parent.width - 2 * root.corner; height: root.side; mouse-cursor: ns-resize; }
+        Edge { edge: WindowEdge.south; x: root.corner; y: parent.height - root.side; width: parent.width - 2 * root.corner; height: root.side; mouse-cursor: ns-resize; }
+        Edge { edge: WindowEdge.west; x: 0; y: root.corner; width: root.side; height: parent.height - 2 * root.corner; mouse-cursor: ew-resize; }
+        Edge { edge: WindowEdge.east; x: parent.width - root.side; y: root.corner; width: root.side; height: parent.height - 2 * root.corner; mouse-cursor: ew-resize; }
+        Edge { edge: WindowEdge.north-west; x: 0; y: 0; width: root.corner; height: root.corner; mouse-cursor: nwse-resize; }
+        Edge { edge: WindowEdge.south-east; x: parent.width - root.corner; y: parent.height - root.corner; width: root.corner; height: root.corner; mouse-cursor: nwse-resize; }
+        Edge { edge: WindowEdge.north-east; x: parent.width - root.corner; y: 0; width: root.corner; height: root.corner; mouse-cursor: nesw-resize; }
+        Edge { edge: WindowEdge.south-west; x: 0; y: parent.height - root.corner; width: root.corner; height: root.corner; mouse-cursor: nesw-resize; }
+    }
+}
+
+/// Names the view: its title, one line of context, Back where there is
+/// somewhere to go back to, and the view's actions (the children).
+export component ViewHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> context;
+    in property <bool> can-go-back: false;
+    in property <string> back-name;
+    /// What waits behind Back: unread messages in the list it leads to.
+    in property <int> back-count: 0;
+    /// A state of the whole view, in a word: Live.
+    in property <string> mark;
+    /// The view is about a person: their picture before the title.
+    in property <bool> person: false;
+    in property <image> picture;
+    in property <bool> has-picture: false;
+    in property <string> initial;
+    in property <color> tint;
+    /// This header ends at the window's right edge: the caption buttons
+    /// come after its actions.
+    in property <bool> ends-window: false;
+    /// It starts at the window's left edge: room for macOS's three.
+    in property <bool> starts-window: false;
+    callback back();
+    /// What a header that floats at a screen's edge keeps clear of: a
+    /// notch, the system's bars.
+    in property <length> inset-left: 0px;
+    in property <length> inset-top: 0px;
+    in property <length> inset-right: 0px;
+    height: Theme.header-h + root.inset-top;
+    background: Theme.touch ? Theme.ground : Theme.bar;
+    if !Theme.touch : Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+    StripDrag { }
+    HorizontalLayout {
+        padding-top: root.inset-top;
+        padding-left: root.inset-left + (root.starts-window && WindowLogic.chrome == Chrome.macos ? 78px
+            : root.can-go-back ? Theme.gap-xs : Theme.margin);
+        padding-right: root.inset-right + (root.ends-window && WindowLogic.chrome == Chrome.own ? 0px : Theme.gap-sm);
+        spacing: Theme.gap-sm;
+        if root.can-go-back : VerticalLayout {
+            alignment: center;
+            ToolIcon {
+                icon: IconSet.ArrowLeft;
+                name: root.back-name;
+                count: root.back-count;
+                tip-below: true;
+                clicked => { root.back(); }
+            }
+        }
+        if root.person : VerticalLayout {
+            alignment: center;
+            Avatar {
+                side: Theme.touch ? 36px : 28px;
+                source: root.picture;
+                has-image: root.has-picture;
+                initial: root.initial;
+                tint: root.tint;
+            }
+        }
+        if Theme.touch && root.mark != "" : VerticalLayout {
+            alignment: center;
+            Mark { text: root.mark; }
+        }
+        if Theme.touch : VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.title;
+                color: Theme.strong;
+                font-size: Theme.title;
+                font-weight: Theme.semibold;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.context != "" : Text {
+                text: root.context;
+                color: Theme.text-dim;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+        }
+        if !Theme.touch : HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.gap-md;
+            Text {
+                text: root.title;
+                color: Theme.strong;
+                font-size: Theme.large;
+                font-weight: Theme.semibold;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.mark != "" : VerticalLayout {
+                alignment: center;
+                Mark { text: root.mark; }
+            }
+            Text {
+                text: root.context;
+                color: Theme.text-dim;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: Theme.gap-xs;
+                @children
+            }
+        }
+        if root.ends-window && WindowLogic.chrome == Chrome.own : CaptionButtons { }
+    }
+}
+
+/// One place to go.
+export struct NavPlace {
+    id: int,
+    icon: Icon,
+    name: string,
+    count: int,
+    /// At the rail's foot.
+    foot: bool,
+}
+
+/// The desktop's places, down the window's left edge.
+export component Rail inherits Rectangle {
+    in property <[NavPlace]> places;
+    in property <int> chosen;
+    in property <string> name;
+    callback picked(id: int);
+    public function take-focus() {
+        list.current = root.open-at;
+        list.focus();
+    }
+    /// The row of the place that is open: where the ring starts.
+    property <int> open-at: 0;
+    width: Theme.rail-w;
+    background: Theme.bar;
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.rule;
+    }
+    list := RovingList {
+        count: root.places.length;
+        name: root.places[self.current].name;
+        entered => { self.current = root.open-at; }
+        activated(i) => { root.picked(root.places[i].id); }
+        VerticalLayout {
+            padding: Theme.gap-sm;
+            padding-top: Theme.gap-sm;
+            for part in [false, true] : VerticalLayout {
+                alignment: part ? end : start;
+                vertical-stretch: part ? 1 : 0;
+                spacing: Theme.gap-xs;
+                for p[i] in root.places : HorizontalLayout {
+                    alignment: center;
+                    if p.foot == part : ToolIcon {
+                        property <bool> open: p.id == root.chosen;
+                        init => { if (self.open) { root.open-at = i; } }
+                        changed open => { if (self.open) { root.open-at = i; } }
+                        size: 40px;
+                        icon: p.icon;
+                        icon-size: 20px;
+                        name: p.name;
+                        count: p.count;
+                        tab-stop: false;
+                        state: p.id == root.chosen ? ToolState.on : ToolState.rest;
+                        ringed: list.has-focus && list.current == i;
+                        clicked => {
+                            list.current = i;
+                            root.picked(p.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A phone's places, along the bottom, with their words.
+export component TabBar inherits Rectangle {
+    in property <[NavPlace]> places;
+    in property <int> chosen;
+    /// The room under it for the system's own bar.
+    in property <length> inset: 0px;
+    callback picked(id: int);
+    /// Bumped to give it the keyboard.
+    in property <int> focus-tick;
+    changed focus-tick => {
+        list.current = root.open-at;
+        list.focus();
+    }
+    /// The tab that is open: where the ring starts.
+    property <int> open-at: 0;
+    height: 60px + root.inset;
+    background: Theme.bar;
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: Theme.rule;
+    }
+    list := RovingList {
+        horizontal: true;
+        count: root.places.length;
+        name: root.places[self.current].name;
+        height: 60px;
+        y: 0;
+        entered => { self.current = root.open-at; }
+        activated(i) => { root.picked(root.places[i].id); }
+        HorizontalLayout {
+            for p[i] in root.places : tab := Pressable {
+                property <bool> on: p.id == root.chosen;
+                init => { if (self.on) { root.open-at = i; } }
+                changed on => { if (self.on) { root.open-at = i; } }
+                horizontal-stretch: 1;
+                preferred-width: 1px;
+                name: p.name;
+                tab-stop: false;
+                ringed: list.has-focus && list.current == i;
+                accessible-role: AccessibleRole.tab;
+                accessible-item-selected: tab.on;
+                clicked => {
+                    list.current = i;
+                    root.picked(p.id);
+                }
+                if tab.on : Rectangle {
+                    y: 0;
+                    width: 40px;
+                    height: 2px;
+                    background: Theme.highlight-text;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Theme.gap-xs;
+                    Rectangle {
+                        height: Theme.icon-lg;
+                        IconDisplay {
+                            icon: p.icon;
+                            size: Theme.icon-lg;
+                            stroke-width: tab.on ? Theme.stroke-strong : Theme.stroke-regular;
+                            stroke: tab.on ? Theme.highlight-text : Theme.text-dim;
+                        }
+                        CountBubble {
+                            x: parent.width / 2 + 4px;
+                            y: -4px;
+                            count: p.count;
+                        }
+                    }
+                    Text {
+                        text: p.name;
+                        color: tab.on ? Theme.highlight-text : Theme.text-dim;
+                        font-size: 12px;
+                        font-weight: Theme.semibold;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

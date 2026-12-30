@@ -58,7 +58,8 @@ pub struct RecordingSettings {
     /// Speech to text runs on this server, with `transcribe_model`,
     /// downloaded the first time into `RAMBLE_MODELS_DIR` (by default
     /// `models/` in `identity.dir`). Needs a server built with the
-    /// `transcribe` feature (the default).
+    /// `transcribe` feature: the Docker image is, and a build by hand is
+    /// with `--features transcribe`.
     pub transcribe: bool,
     /// The speech model transcripts are made with:
     ///
@@ -168,7 +169,7 @@ fn default_channels() -> Vec<ChannelSettings> {
 /// lobby (feature bit `LOBBY`) hides the row by this name.
 pub const LOBBY_NAME: &str = "";
 
-/// A channel list with the lobby appended (spec §12, 1.1.5): the
+/// A channel list with the lobby appended (DECISIONS.md S15): the
 /// room everyone connects into, announced to nobody, not in the
 /// config. Always last, so config and UI channels keep their ids.
 #[must_use]
@@ -209,7 +210,7 @@ pub struct NetworkSettings {
 
 /// The most `limits.max_chat_bytes` may be: a quarter of a history
 /// page's budget, so one message with its author and ids always fits a
-/// page (review 2026-10, P2-26).
+/// page.
 pub const MAX_CHAT_BYTES_LIMIT: usize = protocol::MAX_CHAT_TEXT_BYTES;
 
 /// Admission control. These are the real bandwidth ceiling: worst-case
@@ -229,8 +230,8 @@ pub struct LimitSettings {
     pub max_cameras_per_channel: usize,
     /// Chat messages longer than this (bytes) are truncated. At most
     /// [`MAX_CHAT_BYTES_LIMIT`]: one message must fit a history page.
-    /// 4000 since 1.7.0 (2000 before): the apps send up to 1000
-    /// characters, and a character can take four bytes.
+    /// 4000 by default, which the apps know: they send up to 2,000
+    /// characters and stop at 4,000 bytes.
     pub max_chat_bytes: usize,
     /// Per-client *transfer* budget: KiB of accepted uploads — files,
     /// pictures, and the legacy chat-image relay — per sliding minute.
@@ -422,22 +423,34 @@ fn unknown_sections(contents: &str) -> Vec<String> {
 }
 
 impl Config {
+    /// The config in `path`, and a line for the log about each section
+    /// of it this server does not read. Returned and not logged: at
+    /// startup the file is read before the logger exists, since it says
+    /// where the log goes.
+    ///
     /// # Errors
     /// Unreadable file or invalid YAML.
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn from_file<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
+        let path = path.as_ref();
         let contents = fs::read_to_string(path)?;
         let config = serde_yaml::from_str(&contents)?;
-        for key in unknown_sections(&contents) {
-            if key == "authentication" {
-                log::warn!(
-                    "server.yaml has an `authentication:` section; since 1.1 it is ignored — \
-                     invites are the only door"
-                );
-            } else {
-                log::warn!("server.yaml: `{key}:` is not a section this server reads; ignored");
-            }
-        }
-        Ok(config)
+        let ignored = unknown_sections(&contents)
+            .into_iter()
+            .map(|key| {
+                let file = path.display();
+                if key == "authentication" {
+                    format!(
+                        "{file} has an `authentication:` section; since 1.1 it is ignored — \
+                         invites are the only door"
+                    )
+                } else {
+                    format!("{file}: `{key}:` is not a section this server reads; ignored")
+                }
+            })
+            .collect();
+        Ok((config, ignored))
     }
 
     /// Write this config to a YAML file.

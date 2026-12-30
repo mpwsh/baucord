@@ -304,8 +304,8 @@ fn starting_a_new_group_while_the_old_is_unsent_resets_it() {
 /// What the application queues in one pass leaves in one pass: five
 /// voice packets and a control frame for one peer are one drain of its
 /// connection and one UDP datagram, where each send used to be a drain
-/// and a datagram of its own (review P2-31). And a payload shared
-/// between sends arrives as the one built per send does (P2-32).
+/// and a datagram of its own. And a payload shared
+/// between sends arrives as the one built per send does.
 #[test]
 fn one_pass_of_sends_is_one_packet_and_shared_bytes_arrive_whole() {
     let mut p = pair(18, LinkSpec::clean(Duration::from_millis(10)));
@@ -576,7 +576,7 @@ fn a_new_device_fetching_many_files_still_has_streams_left() {
     // A new device asks for every avatar at once: each file is a paced
     // media stream from the server. The client allowed 32 open at a
     // time, and a 33rd, or a camera's next video group, waited for
-    // one to finish (P1-24).
+    // one to finish.
     let mut p = pair(31, LinkSpec::clean(Duration::from_millis(10)));
     let (_server_peer, client_peer) = connect(&mut p);
     let server = p.server;
@@ -784,7 +784,7 @@ fn a_dead_peer_is_detected_by_the_idle_timeout() {
     // the last one received), so each takes its keep-alive interval
     // longer than the idle timeout: the client 5 s (review P2-49; in a
     // voice room it is sending all the time), the server 20 s since it
-    // keeps a quiet phone awake (review 2026-10, P1-6).
+    // keeps a quiet phone awake.
     let idle = Budget::client().max_idle_timeout;
     let slack = Duration::from_secs(5);
     let server_took = server_at.expect("seen") - cut_at;
@@ -1164,7 +1164,7 @@ fn stats_track_traffic() {
     let _ = Instant::now(); // keep the import honest for future timing asserts
 }
 
-/// Run on the loops' schedule (review P1-2): straight from one event to
+/// Run on the loops' schedule: straight from one event to
 /// the next — a datagram landing, a driver's deadline — never on a fixed
 /// tick, until `done` or `timeout` of simulated time. Returns whether
 /// `done` hit, and the wakes it took. A deadline whose work never
@@ -1193,7 +1193,7 @@ fn run_on_events(
     (done(net), wakes)
 }
 
-/// What lets the loops sleep (review P1-2): an idle connection is due
+/// What lets the loops sleep: an idle connection is due
 /// only at its next quinn timer — the client's keep-alive, the server's
 /// idle timeout — never a millisecond away.
 #[test]
@@ -1221,7 +1221,7 @@ fn an_idle_connection_is_due_only_at_its_next_timer() {
     assert!(wakes <= 20, "{wakes} wakes in two idle seconds");
 }
 
-/// The client's keep-alive is five seconds, not two (review P2-49). An
+/// The client's keep-alive is five seconds, not two. An
 /// idle connection — nothing sent but the keep-alives — must still
 /// outlive a link losing four packets in ten, both ways: inside the
 /// 30 s idle timeout that is five pings and their retransmissions.
@@ -1423,7 +1423,7 @@ fn stalled_groups_are_reset_at_their_deadlines_on_the_loops_schedule() {
     );
 }
 
-// ── What the simulator had never been made to do (review P3-4) ──────────
+// ── What the simulator had never been made to do ──────────
 
 /// The server closed the session while the client could not hear it,
 /// and has forgotten it by the time the link is back: the client's next
@@ -1479,7 +1479,7 @@ fn a_session_the_server_forgot_is_reset_at_the_clients_next_packet() {
 /// nothing of the client's session, and says so to its next packet:
 /// its reset key comes from its identity, the same after the restart.
 /// With a random key per start, the client waited out its 30 s idle
-/// timeout before reconnecting (P2-14).
+/// timeout before reconnecting.
 #[test]
 fn a_restarted_server_resets_a_session_it_never_closed() {
     let mut p = pair(43, LinkSpec::clean(Duration::from_millis(10)));

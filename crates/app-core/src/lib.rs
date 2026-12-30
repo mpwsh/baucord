@@ -30,6 +30,7 @@ pub mod markdown;
 pub mod menu;
 pub mod meter;
 pub mod roster;
+pub mod stage;
 pub mod stats;
 pub mod update;
 pub mod usage;

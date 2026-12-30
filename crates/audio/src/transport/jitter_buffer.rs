@@ -130,7 +130,7 @@ pub struct JitterStats {
     /// Clock-drift windows that ran clean to their end and measured a
     /// peer's skew, and how many of those left the correction switched
     /// on. The estimator needs ten seconds of one peer's unbroken speech
-    /// per window; the review doubted it ever gets them (P3-22). These
+    /// per window; the review doubted it ever gets them. These
     /// two are in the log for a release to answer that: if `drift_on`
     /// stays 0 in the field, the estimator and the micro rate
     /// adjustment it drives can go.
@@ -233,7 +233,7 @@ impl PeerBuffer {
 /// owner sets them. The output worker keeps a copy and looks at the
 /// locks only when [`Self::generation`] moved, and then without waiting
 /// (`try_lock`): it took both every 10 ms and one per packet, on the
-/// real-time output thread (review 2026-10, P3-26).
+/// real-time output thread.
 #[derive(Default)]
 pub struct PeerTable {
     settings: Mutex<HashMap<u64, PeerAudioSettings>>,
@@ -733,6 +733,8 @@ impl AdaptiveJitterBuffer {
                         for (o, s) in out.iter_mut().zip(&self.scratch[..n]) {
                             *o += s;
                         }
+                    } else {
+                        peer.packets.end_comfort_noise();
                     }
                     continue;
                 }
@@ -1006,7 +1008,7 @@ impl AdaptiveJitterBuffer {
         // Use 75th percentile across active peers instead of max.
         // This prevents one bad peer from inflating the buffer for everyone.
         // Into a list kept between calls: this runs 100 times a second
-        // and allocated one each time (review P3-21).
+        // and allocated one each time.
         let mut jitter_values = std::mem::take(&mut self.jitter_scratch);
         jitter_values.clear();
         jitter_values.extend(
@@ -1114,7 +1116,10 @@ impl AdaptiveJitterBuffer {
     /// Nothing to play and nothing on its way out: no peer playing,
     /// none with packets queued or a comfort-noise floor still fading,
     /// no self-monitor left. Pulling now only mixes silence, so the
-    /// output worker may rest until a packet comes (P2-44).
+    /// output worker may rest until a packet comes. Only a peer
+    /// with a floor to continue keeps it up between its refreshes: every
+    /// open microphone sends one each 400 ms, and most of them are
+    /// silence.
     #[must_use]
     pub fn is_quiet(&self) -> bool {
         self.loopback.is_empty()
@@ -1122,7 +1127,8 @@ impl AdaptiveJitterBuffer {
                 peer.settings.is_muted
                     || (!peer.playing
                         && peer.packets.is_empty()
-                        && peer.last_push.elapsed() >= CNG_MAX_GAP)
+                        && (!peer.packets.has_noise_floor()
+                            || peer.last_push.elapsed() >= CNG_MAX_GAP))
             })
     }
 
@@ -1222,10 +1228,7 @@ mod tests {
             let mut out = [0.0f32; 4];
             resample_linear(&input, &mut out);
             // A 1:1 resample copies samples verbatim.
-            #[expect(clippy::float_cmp)]
-            {
-                assert_eq!(out, input);
-            }
+            assert_eq!(out, input);
         }
 
         #[test]
@@ -1337,6 +1340,105 @@ mod tests {
             table.remove(7);
             jb.adapt();
             assert!(!jb.buffers.contains_key(&7), "its state went");
+        }
+
+        /// A microphone's DTX packets as they go on the wire: `level` of
+        /// noise a frame, `None` for the frames the encoder withholds.
+        fn dtx_frame(
+            enc: &mut opus::Encoder,
+            seq: &mut u32,
+            frame: u32,
+            level: f32,
+        ) -> Option<AudioPacket> {
+            let mut lcg = frame.wrapping_mul(2_654_435_761) | 1;
+            let pcm: Vec<f32> = (0..FRAME_SIZE)
+                .map(|_| {
+                    lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (lcg as f32 / u32::MAX as f32 * 2.0 - 1.0) * level
+                })
+                .collect();
+            let mut buf = vec![0u8; 1024];
+            let n = enc.encode_float(&pcm, &mut buf).expect("encode");
+            (n > 2).then(|| {
+                *seq += 1;
+                AudioPacket::new(*seq, frame * FRAME_SIZE as u32, 7, buf[..n].to_vec())
+            })
+        }
+
+        /// An open microphone with nothing on it still sends a refresh
+        /// every 400 ms. Each decodes to silence, so between two of them
+        /// there is nothing to play, and the output worker may rest.
+        #[test]
+        fn a_silent_peers_refreshes_leave_it_quiet_in_between() {
+            let mut jb = buffer();
+            let mut enc = encoder();
+            enc.set_complexity(7).expect("complexity");
+            enc.set_dtx(true).expect("dtx");
+            let mut out = vec![0.0f32; 480];
+            let mut seq = 0;
+            let (mut sent, mut hops, mut quiet) = (0, 0, 0);
+            // Half a second of noise, then five seconds of silence, faster
+            // than real time: `last_push` never gets a second old.
+            for frame in 0..275 {
+                let speaking = frame < 25;
+                let level = if speaking { 0.3 } else { 0.0 };
+                let packet = dtx_frame(&mut enc, &mut seq, frame, level);
+                // From one second in: the encoder has gone over to DTX.
+                let measured = frame >= 75;
+                if let Some(packet) = packet {
+                    sent += u32::from(measured);
+                    jb.push_packet(packet, Instant::now());
+                    assert!(!jb.is_quiet(), "a packet to play");
+                }
+                for _ in 0..2 {
+                    jb.pull_mixed(480, &mut out);
+                    if measured {
+                        hops += 1;
+                        quiet += u32::from(jb.is_quiet());
+                    }
+                }
+            }
+            assert!((9..=11).contains(&sent), "2.5 refreshes a second: {sent}");
+            // Each refresh is two hops of silence and the one that finds
+            // the buffer dry.
+            assert!(
+                hops - quiet <= sent * 3,
+                "busy for {} of {hops} hops, {sent} refreshes",
+                hops - quiet
+            );
+        }
+
+        /// A real noise floor is continued between refreshes, and keeps
+        /// the output worker up for it, until the refreshes stop coming.
+        #[test]
+        fn a_peer_with_a_noise_floor_is_not_quiet() {
+            // An odd and an even number of hops: a continued frame is two,
+            // and the half left over is not something queued.
+            for pause_hops in [39, 40] {
+                let mut jb = buffer();
+                // Deep enough that one leftover hop does not play by itself.
+                jb.set_pull_burst(4 * 480, 480);
+                let mut enc = encoder();
+                let mut out = vec![0.0f32; 480];
+                let mut seq = 0;
+                for frame in 0..20 {
+                    let packet = dtx_frame(&mut enc, &mut seq, frame, 0.004).expect("no DTX");
+                    jb.push_packet(packet, Instant::now());
+                }
+                for _ in 0..41 {
+                    jb.pull_mixed(480, &mut out);
+                }
+                for hop in 0..pause_hops {
+                    jb.pull_mixed(480, &mut out);
+                    assert!(out.iter().any(|&s| s != 0.0), "no comfort noise, hop {hop}");
+                    assert!(!jb.is_quiet(), "a floor is playing, hop {hop}");
+                }
+                // The peer left, or its link did.
+                let peer = jb.buffers.get_mut(&7).expect("the peer");
+                peer.last_push = Instant::now().checked_sub(CNG_MAX_GAP).expect("uptime");
+                jb.pull_mixed(480, &mut out);
+                assert!(jb.is_quiet(), "nothing after {pause_hops} hops of floor");
+            }
         }
 
         /// Packet 2 is never delivered; packet 3 carries a RED copy of it.

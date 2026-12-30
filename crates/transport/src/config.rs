@@ -62,7 +62,7 @@ pub const INITIAL_MTU: u16 = 1200;
 /// How long a client lets its connection sit silent before it pings.
 /// It was 2 s, which on a phone in the lobby — nothing to say, nothing
 /// to hear — was a packet every two seconds for hours, and a cellular
-/// radio that never idled (review P2-49). Five seconds is well inside
+/// radio that never idled. Five seconds is well inside
 /// any NAT's UDP timeout (30 s at the tightest), and inside the 30 s
 /// idle timeout it is still five pings and their retransmissions: the
 /// simulator holds an idle connection through twenty minutes of 40 %
@@ -101,7 +101,7 @@ impl Budget {
             // What the server may have open to us at once: every file it
             // sends is a stream, and so is each camera's and share's
             // video group. At 32, a new device fetching every avatar left
-            // none for a camera's next group (P1-24). A stream costs
+            // none for a camera's next group. A stream costs
             // nothing until used; `receive_window` still bounds the bytes.
             max_concurrent_uni_streams: 256,
             max_concurrent_bidi_streams: 4,

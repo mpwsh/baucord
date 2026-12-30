@@ -46,13 +46,13 @@ viewer on an 8 Mbit/s share or a 20-second blackout, run as an ordinary
 
 | crate       | depends on                    | owns                                                                    |
 | ----------- | ----------------------------- | ----------------------------------------------------------------------- |
-| `protocol`  | bytes, serde                  | wire types, lanes, framing, voice/video/system-audio packing            |
+| `protocol`  | bytes, serde, postcard        | wire types, lanes, framing, voice/video/system-audio packing            |
 | `transport` | protocol, quinn-proto, rustls | `Driver`, `UdpIo`, identity/pinning, budgets, the simulator             |
 | `server`    | protocol, transport           | `ChatServer` (lib) + binary; relay, admission, config, hot reload       |
 | `gateway`   | protocol, transport, tungstenite, opus | `baucord-gateway` (a bot's WebSocket door: session, wire, voice sink) + the `Bot` library; `examples/music.rs` |
 | `client`    | protocol, transport, audio, video | network/voice/screen threads, settings, invites, client key         |
 | `app-core`  | —                             | UI-agnostic view models: roster, chat, composer, images, emoji, stats   |
-| `frontend`  | client, app-core, ui, i18n    | the UI logic every host runs: `AppState`, the models, settings/admin/viewer, the host seams |
+| `frontend`  | client, transport, audio, video, app-core, ui, i18n, keywatch | the UI logic every host runs: `AppState`, the models, settings/admin/viewer, the host seams |
 | `desktop`   | frontend                      | the desktop binary: `main.rs` only (logging, config dir, single instance, panic hook) |
 | `android`   | frontend                      | the Android host: a cdylib under `NativeActivity`, JNI, the `Hooks` |
 | `ios`       | frontend                      | the iPhone host: a binary on UIKit through `objc2`, the `Hooks`        |
@@ -67,7 +67,8 @@ viewer on an 8 Mbit/s share or a 20-second blackout, run as an ordinary
 `gateway` is a library (`Bot`) with a thin binary too, and knows
 nothing of `client` — it is a second, smaller client of the same
 protocol; its design (the session thread, the wire, the voice sink's
-pacing) is in `crates/gateway/README.md`. Since 1.7.0 each bot's
+pacing) is in `crates/gateway/README.md`. Which file holds what is
+SESSION-GUIDE.md §2. Since 1.7.0 each bot's
 WebSocket thread blocks on its socket and is woken for outbound events
 (it polled every 25 ms, P1-8), the voice queue is bounded and paced per
 bot (a `STOP` drops only that bot's audio), and the session re-resolves
@@ -116,9 +117,9 @@ list. The 1.0 core is the session (`Hello`, `Welcome`, `Refused`,
 `UserMovedChannel`), channels, chat, screen sharing (`ScreenShare*`,
 `Subscribe*`, `KeyframeRequested`, `StreamHealth`), receiver reports
 and telemetry. 1.1 appended accounts, roles, history, DMs, blobs,
-profiles and the admin commands (PERSISTENCE-SPEC §10, §12); 1.2 the
+profiles and the admin commands (PERSISTENCE-SPEC §10); 1.2 the
 safety messages — `Block`, `Report`, `DeleteAccount`, `ChatFrom`,
-`Authors` (PERSISTENCE-SPEC §12 S1).
+`Authors` (DECISIONS SERVER S1).
 
 Serialization is `postcard` (positional, compact varints) via
 `encode_*_message` / `decode_*_message`; an undecodable message is
@@ -140,10 +141,10 @@ message fails there, which no round-trip test can catch.
   peers fail the TLS handshake and the client shows `OUTDATED_MESSAGE`.
 - Additive capability → a bit in `protocol::features`, offered in
   `Hello`, announced in `Welcome`, `negotiate()`d to the intersection.
-  Bits run up to `ADMIN_PAGES` (19) in 1.2.1 and `CAMERA` (23) in 1.5
-  (`CHANNEL_CLOCK` 20, `RECORDING` 21, `LARGE_BLOBS` 22); every appended variant
-  gets a new one, since a client that negotiated an older bit cannot
-  decode it (PERSISTENCE-SPEC §12). The server enforces this in one
+  `features::ALL` lists them, up to `TRANSCRIPTS` (25). Every appended
+  variant gets a new one, since a client that negotiated an older bit
+  cannot decode it (docs/rules/protocol.md). A peer older than 1.5 lacks
+  bits of the floor (`features::FLOOR`, 2.0) and is told to update. The server enforces this in one
   place: `send_msg` drops a message whose `required_feature()` the
   session did not negotiate. `QUIET_REPORTS` adds no message: a client
   with it is sent no `VoiceReceiverReport` for an interval in which
@@ -329,14 +330,14 @@ resends the one whose failure turned it off (review P1-14).
 any number of `DriverHost`s on links with delay, jitter, loss, a
 bandwidth bottleneck with a bounded queue, and address changes, on a
 fake clock. `ChatServer` implements `DriverHost`, so
-`server/tests/e2e.rs` runs a real server against real client drivers
+`server/tests/e2e/` runs a real server against real client drivers
 through the full QUIC stack. The 24 transport scenarios in
 `sim/tests.rs` are the acceptance suite for everything above.
 
 ## 5. Server (`crates/server`)
 
 `main.rs` owns the socket, the loop, the log file, signals, and the
-`rotate-key`, `backup` and `db check` subcommands. `ChatServer` is pure
+CLI's subcommands (`server --help`). `ChatServer` is pure
 policy.
 
 ### Tick
@@ -393,8 +394,8 @@ own session. Then, in order:
 10. feature negotiation (`SERVER_1_1`), `Welcome { user_id: Some }`,
     `Session { user_id, permissions, persistent }`, then the `Init`
     snapshot — filtered: lobby members other than the newcomer are
-    left out, because a fresh session sits in the **lobby** (spec
-    §12, 1.1.5) and is announced to nobody. The lobby is the channel
+    left out, because a fresh session sits in the **lobby**
+    (DECISIONS S15) and is announced to nobody. The lobby is the channel
     the server appends after the config and UI channels (empty name,
     `config::with_lobby`). The first `JoinChannel` into a room is
     what a connect used to be: `announce` broadcasts `UserJoined`
@@ -466,10 +467,10 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   lobby or AFK, none running there, `recording.max_concurrent`, the
   `recording.total_cap_gb` storage cap — recordings only, apart from
   `files.total_cap_gb` (P2-2) — every member's client having the bit),
-  announces `RecordingStarted` to the channel's clients, refuses a join
-  by a client without the bit while it runs, and writes a
-  `recording_access` row for everyone placed in the channel while it
-  runs — so the participants survive a crash. A client sends its
+  announces `RecordingStarted` to the people in the channel at that
+  moment, and writes a `recording_access` row for each, so the
+  participants survive a crash. Whoever joins later is not recorded, does
+  not see the mark and gets no file (2.0, `ActiveRecording::participants`). A client sends its
   microphone while its room records even when nobody else is in it
   (`sync_voice_room`; otherwise it sends only with company, and a
   recording made alone came back silent). The relay copies each
@@ -504,17 +505,17 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   prunes the rows (0 keeps them for good). A recording's bytes are
   served to its participants alone (`may_fetch`, also on `FetchBlob`).
 - **Transcripts** (1.7.0, `recording.transcribe`, cargo feature
-  `transcribe`, on by default; `recorder/transcribe.rs`,
+  `transcribe`, off by default and on in the Docker image; `recorder/transcribe.rs`,
   `recorder/transcript.rs`, bit `TRANSCRIPTS`, migration 9). A
   transcribed recording's mixer keeps each speaker's decoded audio
   apart as it places it (`Mixer::tap`); the recorder thread hands it,
   with its timeline position, to the `transcriber` thread on an
   unbounded queue (late, never incomplete). That thread uses
-  ramble-core 0.3.1, from `main` by commit
-  (`default-features = false, features = ["stt"]`: no microphone, no
-  cpal): per speaker a 16 kHz resampler and a Silero
-  segmenter (cut at 30 s, as Ramble cuts), one Parakeet `Transcriber` for every speaker
-  and recording (word timestamps). A gap in a speaker's audio (they
+  ramble-core, a git dependency pinned to a commit (its `stt` feature
+  alone: no microphone, no cpal): per speaker a 16 kHz resampler and a
+  Silero segmenter (cut at 30 s, as Ramble cuts), one transcriber for
+  every speaker and recording — Parakeet, with word timestamps, or
+  Canary, which is told the language (`recording.transcribe_model`). A gap in a speaker's audio (they
   send nothing while silent) is fed as up to 1.2 s of silence, enough
   to close the segment, and a longer one is skipped and noted
   (`Voice::jumps`), so word times map back to the recording's clock.
@@ -595,8 +596,13 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   quality list is what the camera reports (`CameraControl::Probe`,
   `Quality::camera_choices`); its picker names the camera, kept by the
   system's name
-  (`settings.camera`). The phones' capture and
-  encoders are still to come (PRODUCTION-PLAN CAM-3).
+  (`settings.camera`). The phones send their own camera since 2.0:
+  Camera2 through the NDK into MediaCodec (`video::camera2`,
+  `mediacodec_encoder.rs`), `AVCaptureSession` into VideoToolbox
+  (`video::avcapture`, `videotoolbox_encoder.rs`), at 640x480, turned
+  upright before it is encoded (`video::upright`). The permission is
+  asked for at the first press (`Hooks::ask_camera`), and the camera
+  pauses while the app is off screen.
   1.7.0 (review 2026-11): with no `CameraHealth` or keyframe request for
   3 s (`UNWATCHED`, `Audience` in `client/camera.rs`) nobody is
   subscribed, and the encoder rests — frames are still read for the
@@ -616,15 +622,15 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
 A profile (spec §7.1: name color, name style, avatar hash) lives on
 the user row and follows the key. The server is the gate: 3:1
 contrast against the chat background, the gold band (HSV hue
-38°–65°, saturation ≥ 0.35) refused without `ADMIN`, one change per
+38°–65°, saturation ≥ 0.35) refused without `GOLD_NAME`, one change per
 30 s, the `profile` restriction as an admin lock (`ResetProfile {
 lock }`). `UserProfile` rides after each `UserDetails` (a batch after
 `Init`), `ProfileUpdated` on change, both only to sessions that
 negotiated `PROFILES`. `UserProgress { client_id, xp, level }` rides
-the same way under `PROGRESS` — the batch after `Init` (the newcomer
+the same way under `PROGRESS_ALL` — the batch after `Init` (the newcomer
 included), the newcomer to everyone, and once a minute from
 `flush_progress` for whoever gained xp — so every client can draw the
-card's bar (spec §12). `SetNickname` renames a live session under the
+card's bar (DECISIONS S12). `SetNickname` renames a live session under the
 `Hello` name rules and broadcasts `UserRenamed`.
 
 Blobs (spec §7) are the `UploadBegin/Accept/Chunk/Done/Rejected` and
@@ -658,7 +664,8 @@ log uploads are stored under `<identity.dir>/logs/`.
 
 ### Persistence (`persistence/`)
 
-The tick never touches disk (PERSISTENCE-SPEC.md §0, rule 1). One
+The tick never waits for the database (PERSISTENCE-SPEC.md §0, rule 1).
+It does stat the config file every 3 s and write an uploaded log. One
 `persistence` thread owns the SQLite connection (`rusqlite`, bundled,
 WAL, `synchronous=NORMAL`, `data/baucord/baucord.db`); the tick holds a
 `Persist` handle:
@@ -753,7 +760,7 @@ P2-5). The reason string is a wire contract with the client
   moved), and otherwise sleeps until `VoiceChat::next_service()` — a
   side waiting to be reopened, or the 2 s default-device poll where
   streams are open and the OS sends no device events — or an hour
-  (`IDLE_WAIT`). A phone in the lobby with nothing open, or a Windows
+  (`IDLE_WAIT`). In a room it also wakes every 10 s for the stats line. A phone in the lobby with nothing open, or a Windows
   desktop whose device watcher runs, has nothing due at all; it ticked
   every second whenever an engine existed (review 2026-10, P2-41).
   Receives `SetUplinkLoss` / `SetLinkRtt` from receiver reports.
@@ -807,7 +814,8 @@ client_key, portable }` → `Driver::connect`. On the transport's
 Ending a session produces one of:
 
 - `Disconnected { kind: DisconnectKind, detail }` — final. `UserRequested`,
-  `Refused(reason)`, `Outdated`, `LocalError`, `Other`.
+  `Refused(reason)`, `Outdated`, `LocalError`, `Other`, and `Removed
+  { kind, reason, by }` (a disconnect, a kick or a ban).
 - `ConnectionLost { kind: LossKind, detail }` — the app reconnects with
   backoff, five attempts: 2/4/8/16/30 s, and 5/10/20/40/60 s for
   `Full`, each moved by up to half either way so the clients of one
@@ -815,8 +823,8 @@ Ending a session produces one of:
   2026-10, P2-16). `Timeout`, `Reset`, `Unreachable` (handshake or
   Hello never got through), `ServerRestart`, `Full` (the server refused
   the connection, `DisconnectReason::Refused`: it is full).
-- `NeedInvite { why }` — the server wants a code (first visit, or the
-  one sent was refused); has its own inline prompt.
+- `NeedInvite { why }` — the server wants a code (a first visit); has its
+  own inline prompt. `InviteInvalid` and `NameInUse` say the other two.
 - `IdentityChanged { expected, observed }` — refused before any data;
   the user edits or clears the pin.
 
@@ -853,8 +861,8 @@ the transport's wording and goes to the log only.
   starts one. Each 20 ms packet of every watched stream was a wake of
   the screen thread (review 2026-10, P2-45).
 - Images: `send_media` on one paced stream; progress from
-  `upload_progress`. Inbound chunks are reassembled per (sender,
-  upload) and hash-checked.
+  `upload_progress`. Inbound chunks are reassembled per sender and
+  content hash, and checked against it.
 - Blobs: `UploadBlob` takes its turn (`upload_turns.rs`: one announced
   upload a session at a time), is hashed on an `upload-prep` worker,
   announces (`UploadBegin`), sends the chunks only on `UploadAccept {
@@ -865,7 +873,8 @@ the transport's wording and goes to the log only.
 
 ### Link feedback
 
-Every 2 s `sample_link_stats` publishes `NetworkStats` (path RTT/loss/
+Every 2 s, while something shows them (`stats_wanted`),
+`sample_link_stats` publishes `NetworkStats` (path RTT/loss/
 throughput — UI only) and `UplinkVideo` (groups started and abandoned,
 path loss, RTT, send rate: the screen ladder and the sharer's summary
 line), and logs `video uplink: abandoned N/M groups
@@ -892,7 +901,9 @@ the first connection).
 ### Settings (`config.rs`)
 
 `Settings` persists to `settings.json`, next to the executable when
-writable (portable) else the platform config dir. A save that would
+writable (portable) else the platform config dir. A change is written
+once the changes pause (`save_soon`), and before anything that may end the
+app (`save_settings_now`). A save that would
 write what the file already says writes nothing (review 2026-10,
 P3-43); otherwise it writes a file beside it, syncs it to the disk and
 renames it into place, keeping the previous one as
@@ -949,8 +960,8 @@ the events — Windows wakes the thread for other messages too. Once
 proven, for every later watcher of the process as well (a rebind, a
 reconnect), an idle keyboard costs nothing (review 2026-10, P2-34).
 
-Profile flow: `send_own_profile` runs after `Session` and on Save &
-close of Settings when the look changed (`profile_dirty`); with a
+Profile flow: `send_own_profile` runs after `Session` and when the look
+changes in Settings (`profile_dirty`); with a
 picture the blob goes first under `AVATAR_UPLOAD_ID` and `UploadDone`
 calls back with the hash. Everyone's look is `profiles: ClientId →
 Profile`; pictures are `avatar_images: hash → slint::Image`, warmed
@@ -977,71 +988,50 @@ and `views` (the places, Channel view, cameras) — each a child of
 `app` so nothing private had to open up; new methods go in the child
 that owns the concern.
 
-The main screen (1.5) is laid out from a rail down the left of the
-window at every width (`Rail`, with the admin panel and Settings at its
-foot). Its first two buttons pick the main column (`State.view-main`):
-the channel list or, in a call, Channel view — either one, the one
-showing hidden by a second press while the chat is there to take the
-room. Chat shows or hides the chat (`view-chat`); with no main column
-the chat shows. Channel view takes the room the chat leaves, beside the
-list the chat does, and the strips between drag the list's and the
-chat's widths. A window too narrow for two (`MainWindow.narrow`) shows
-one: the main column if any, else the chat, Chat swapping them
-(`last_main` remembers which to come back to). `ui.view_list` (a main
-column or none) and `ui.view_chat` are kept; joining a channel
-ourselves, or leaving the lobby, puts Channel view up (`joined_voice`),
-its back arrow swaps it for the list (`stage_back`), and the chat's
-arrow hides the chat (`chat_back`). Messages (`view-messages`) is the
-window's other mode: an inbox and the conversation picked in it, the
-whole window: each row has the person, the newest
-line and its time (the server sends those lines after its list, as
-`ConversationPreviews`, feature bit `DM_PREVIEW`; live ones replace
-them), and a search over the names hides rows rather than removing
-them, so a row's index stays its place in `dm_order`. Any DM coming on
-screen — the inbox, a menu's Message, `/dm`, a notice — takes the
-window there (`panel_follows`), and leaving it puts the server's chat
-back in the pane. A DM is drawn as bubbles, ours on the right. On a
-narrow window a conversation from the inbox slides in over the page.
-Channel view's tiles (5:4, square on an upright phone, in the column
-count that makes them biggest) are built from the roster's
-own rows of our channel (`rebuild_stage`, with every roster rebuild; a
-speaking edge rewrites one tile), so the look, the menu and the
-speaking light are the roster's; a tile with a picture takes the
-picture's main color for its ground (`app_core::roster::picture_tint`,
-sampled from the decoded avatar's pixels in `tile_of`). `Logic.stage-shown` reports whether
-it can be seen, and the cameras of our channel are watched only while
-it can: their frames (stream id with `CAMERA_TRACK_BIT`) go from the
-present-prep thread to the tile instead of a viewer window. A tile's
-Live badge opens that person's stream (`Logic.watch-user`); while a
-viewer of theirs is open (1.5.2) their camera is watched whether or
-not Channel view is seen, its frames go to the viewer
-(`Viewer::set_camera`, drawn by `StreamViewerPanel` as a box the viewer
-moves, resizes and hides) and the tile shows their picture and
-"Watching" (`StageTile.watching`). Opening or closing a viewer runs
-`viewers_changed` (the camera watch, then the tiles); every close goes
-through `close_viewer`. A minimized viewer stops decoding the camera
-with the stream. The call's
-buttons are one set (`controls.slint`) that the channel list's control
-bar, Channel view's bar (ending in Leave call) and the inbox's call
-bar are built from; since 1.7.0 Record (`RecordBtn`, shown by
-`RecordGate`: `State.stage-can-record` or, while recording,
-`stage-can-stop`, from `refresh_stage_header`) follows the camera in
-Channel view's bar, and in the list's where the sidebar is wide enough
-(`record-fits`). Channel view's `UsageIsle` repeats the sidebar's
-status block — `status-color`, `latency-line`, `resource-line` — and
-`stream-watching` while we share, from the same 2 s `NetworkStats`
-sample and the share's stats timer (`UsageLines`); it sits left of
-the bar where it fits beside it (`isle-beside`), and otherwise floats
-above the bar, centred on it. **Leave call** moves us to the lobby
-(`hang_up`: a `JoinChannel` for the lobby's id), still connected and
-unseen; from the lobby the button is Disconnect. The sidebar's old
-Messages section and the "Admin logs" conversation are gone, and the
-audit lives in the admin panel's Audit tab, which takes `AuditLine`s
-live while it is open. "General" is called Chat. The windows draw
-in Inter (`crates/ui/fonts`, imported by `main.slint` and embedded by
-the build; `default-font-family` on each window), subset with
-`pyftsubset` to the scripts the app shows, unhinted, so every
-platform renders the same type.
+The main screen (2.0; `main.slint`, `app/views.rs`) is a rail, the
+channel list and a pane with one of three places (`Pane`): Channel view,
+Chat (the server's one conversation) or Messages (an inbox and the
+conversation picked in it). Admin and Settings are at the rail's foot and
+take the list and the pane while they are open (`PageShell`, `page.slint`).
+The call has a card at the foot of the channel list (`CallCard`), and its
+buttons are one set (`call.slint`) used there, in Channel view and in the
+stream window. Under 640 px, and on a phone, the list or the pane shows,
+not both (`MainWindow.narrow`); a phone has a tab bar in place of the rail
+(`Theme.touch`). A conversation slides over the inbox where there is no
+room for the two (`drill`). F6 goes from one part of the window to the
+next.
+
+On the desktop the app draws the window's title strip itself
+(`titlebar.rs`, DECISIONS V8). A form is a card on the desktop and a sheet
+on a phone (`FormDialog`); a question is a `QueryDialog`. Every control is
+built on the kit (`crates/ui/slint/kit/`): `Pressable` gives it the
+keyboard, the focus ring, its name and its tooltip.
+
+The inbox's rows come from `dm_order`, each with its newest line and time
+(`ConversationPreviews`, bit `DM_PREVIEW`; live lines replace them). A
+search hides rows rather than removing them, so a row's index stays its
+place in `dm_order`. A DM is drawn as bubbles, ours on the right.
+
+Channel view's tiles are equal squares. Who gets one is `app_core::stage`'s
+to say: everyone while they fit, then the people heard last, each in a tile
+that does not move, and a "+N more" label for the rest.
+They are built from the roster's own rows (`rebuild_stage`, with every
+roster rebuild; a speaking edge rewrites one tile), so the look, the menu
+and the speaking light are the roster's. Cameras are watched only while
+the view can be seen (`Logic.stage-shown`): their frames (a stream id with
+`CAMERA_TRACK_BIT`) go from the present-prep thread to the tile. A press on
+the tile of someone who shares opens their stream; while a viewer of theirs
+is open their camera is watched whether or not Channel view is seen, and
+goes to the viewer as a box over the picture (`Viewer::set_camera`).
+Opening or closing a viewer runs `viewers_changed`; every close goes
+through `close_viewer`. **Leave call** moves us to the lobby, still
+connected and unseen (`hang_up`). The audit is Admin's Audit section, which
+takes `AuditLine`s live while it is open.
+
+The windows draw in Open Sans (`crates/ui/fonts`), embedded and cut to the
+scripts the app shows, so every platform renders the same type. Colours,
+sizes and durations are `Theme`'s, set for every window from the settings
+and the system's reduced-motion setting (`look.rs`).
 
 Some of that work is held to what can be seen or used. The roster model
 is rebuilt at most once per event-loop pass and only while the main
@@ -1058,8 +1048,10 @@ the bound keys (`HotkeyManager::set_connected`, review P1-3). Pictures
 from the wire decode only as PNG, JPEG or GIF
 (`images::decode_received`, review P1-20).
 
-Nothing that decodes, reads or hashes a file runs on the UI thread;
-each worker starts when there is work and none stays behind idle:
+Decoding, reading and hashing files is off the UI thread, but for three
+small cases (the send preview's decode, the log's last 128 KB, our own
+avatar). Each worker starts when there is work, and all but
+`picture-decode`, which parks, end with it:
 `picture-decode` (a chat picture's preview while its row is on screen,
 newest request first, at most 12 waiting; `pictures.rs`, review
 2026-10, P1-4), `gif-decode` (every playing GIF's next frame, one
@@ -1087,9 +1079,9 @@ deliberately free of Slint so it can be unit-tested and reused.
 ### 7.2 The hosts
 
 Three hosts run `frontend::app::run()`; the UI is the same `.slint`
-tree everywhere, with `State.touch-host` and the window's size deciding
-the phone layout (the sidebar and the chat as pages, Settings and the
-stream viewer as pages inside the one window, ANDROID-SPEC D22/D23).
+tree everywhere, with `Theme.touch` and the window's size deciding the
+layout (§7.1); on a phone the stream viewer is a page inside the one
+window (ANDROID-SPEC D23).
 
 - **Desktop** (`crates/desktop`): winit, Skia (software raster by
   default), the tray, global hotkeys, the self-updater, native dialogs —
@@ -1117,11 +1109,9 @@ on iOS the moment to ask for notifications), keep the screen on, and
 the notification calls (§7.4). A phone tells the app when it goes to the
 background (`set_host_visible`), and what only feeds the screen waits
 until it comes back (`set_app_shown`, the desktop's tray and minimize
-too): the network thread stops handing over the link stats, the
-resource line's timer stops, the GIFs pause, the stats lines skip
-their update, and the device poll slows from every 2.5 s to every
-10 s — it still runs, so a picked device that went away falls back to
-the default (review 2026-10, P2-33). A phone also stops watching: the
+too): the network thread stops handing over the link stats, the GIFs
+pause, the stats lines skip their update, and the device poll, every
+10 s, returns at once on a hidden phone (review 2026-10, P2-33). A phone also stops watching: the
 stream page stays, but the app unsubscribes, nothing of the stream
 comes, its sound included, and it subscribes again on return, starting
 from a keyframe (review 2026-10, P1-2; ANDROID-SPEC D74).
@@ -1132,7 +1122,7 @@ from a keyframe (review 2026-10, P1-2; ANDROID-SPEC D74).
 |---|---|---|---|---|
 | Windows | WASAPI, event-driven on an MMCSS thread (`native/wasapi.rs`); cpal enumerates, and opens only if that stream will not (CLI-12) | the Communications category in a voice room only, verified (AEC-SPEC §4) | FFmpeg (static) | DXGI (`dxgi.rs`), screenshots where it fails |
 | macOS | cpal (CoreAudio) | none yet (VPIO planned, AEC-SPEC §9) | FFmpeg (static) | screenshots (xcap) |
-| Linux | cpal (ALSA/PipeWire) | none | FFmpeg (system) | X11: damage-driven reads (`x11.rs`); Wayland: screenshots (xcap) |
+| Linux | cpal (ALSA/PipeWire) | none | FFmpeg (static in a release) | X11: damage-driven reads (`x11.rs`); Wayland: screenshots (xcap) |
 | Android | AAudio voice-call streams (`native/aaudio.rs`, `native/android.rs`) | `AcousticEchoCanceler` on the capture session, read back (E9) | MediaCodec (`video::mediacodec`, `video::yuv`) | — |
 | iPhone | the VPIO unit for both sides (`native/vpio.rs`, `native/avsession.rs`) | VPIO, bypass read back (E10) | VideoToolbox (`video::videotoolbox`, `video::annexb`) | — |
 
@@ -1163,23 +1153,26 @@ The phones open only what their presence needs
 Android and a plain output on iOS (to stay alive in the background);
 in a room both sides on the call path; muted, the microphone closed
 (or muted on iOS's voice unit). The AFK room counts as out of a room
-(review P1-6). The desktop keeps both streams open and, muted or out
-of a room, drops what the microphone hears before anything processes
-it (`InputConfig::in_room`).
+(review P1-6). The desktop opens the microphone in a voice room only
+(2.0, `VoiceChat::capture_wanted`), keeps it while muted, so unmuting is
+instant, and drops what it hears then before anything processes it; its
+playback stays open.
 
 The audio workers wait on their device's latch — the callback rings it
 — with a 200 ms safety wait, and their owner rings it on drop so a stop
-is immediate (review P1-4). Muted or out of a room, the capture callback
+is immediate (review P1-4). Muted in a room, the desktop's capture callback
 pushes nothing and stops ringing, and the worker waits 5 s at a time
 (`SILENCED_WAIT`): unmuting rings it at once. It was the 200 ms safety
-wait, five wakes a second for as long as one stayed muted or in the
-lobby (review 2026-10, P3-24). The chain resets once, on the unmute
+wait, five wakes a second for as long as one stayed muted (review
+2026-10, P3-24). The chain resets once, on the unmute
 edge.
 
 1.7.0 (review 2026-11, P2-44, P2-45): the capture callback rings only
 once a frame's worth is queued (`InputConfig::wake_at`), one wake per
-20 ms frame instead of two. The output worker *rests*: with nothing
-queued for 500 ms (`RESTING_WAIT`; no voice, no stream, no sound) the
+20 ms frame instead of two. The output worker *rests*: with nothing to
+play (`AdaptiveJitterBuffer::is_quiet`: a peer whose last packet is over a
+second old counts as nothing, and since 2.0 so does one that only
+refreshes its silence), for 500 ms at a time (`RESTING_WAIT`), the
 render callback plays silence by itself and stops ringing
 (`latch::Ring::gated`), and whatever feeds the output — a voice
 packet, a stream's audio, a chime — rings the worker's `Doorbell`
@@ -1239,7 +1232,7 @@ first YUV picture and ended with the last stream's buffers — a scope
 per picture started up to three threads a frame, review 2026-10,
 P2-35) → the UI takes the newest prepared frame per stream and sets it
 as an `Image`. Skia then copies it into a buffer of its own to draw it
-(SESSION-GUIDE §4, Memory). A device
+(docs/history/session-guide-rules.md, "Memory"). A device
 that cannot keep up shows fewer frames, never older ones: the picture
 stays live with its sound (MOB-18). Frame buffers go round
 `video::pool` instead of being allocated per frame — DXGI's captures
@@ -1312,7 +1305,7 @@ service, so a phone whose app is closed or suspended gets nothing
 | lane tags, `u32 LE` framing, track header   | `protocol::lanes`, `frame`, `transport` | every peer                                     |
 | successor-proof OID `2.25.3276867917789066850` | `transport::identity`                | every pinned client after a rotation           |
 | exporter label `baucord-client-auth`        | `transport::identity`                   | every user id changes                          |
-| close reason `"server restarting"`          | server `main.rs`, `client::network`     | clients stop auto-reconnecting on deploys      |
+| close reason `"server restarting"`          | `protocol::SERVER_RESTART_REASON`       | clients stop auto-reconnecting on deploys      |
 | close reason `"no hello"`                   | `server::server`, `client::network`     | lost-Hello stops counting as transient         |
 | `VoiceReceiverReport` cadence 2 s, ≥15 pkt gate | server, `client::network`           | audio ladder behavior                          |
 | `KEYFRAME_INTERVAL_MS = 2000`               | `video::codec`                          | max freeze after a reset; group length         |
@@ -1320,20 +1313,21 @@ service, so a phone whose app is closed or suspended gets nothing
 ## 9. Testing
 
 ```bash
-cargo test --all                # everything; media crates need their system libs
+cargo test --locked             # the desktop's and the server's crates; media crates need their system libs
 cargo test -p transport         # the sim scenarios among them
 cargo test -p server            # unit tests, and the e2e suite through the simulator
 cargo clippy --all-targets      # all = deny, pedantic = warn
 cargo +nightly fmt --all        # imports_granularity/group_imports are nightly-only
 ```
 
-CI (`pr-check.yaml`) runs the same with `--locked`, formats with a
+`--all` would add the phones' crates, which are built with `-p android` and
+`-p ios` only. CI (`pr-check.yaml`) runs the same, formats with a
 dated nightly (`nightly-2026-10-10`: move it on purpose, with a format
 commit), type-checks the Windows-only code from Linux with MinGW
 (`windows` job: `clippy --target x86_64-pc-windows-gnu` over the crates
 without a UI), and runs the chat pane's scrolling harness,
 `tools/chat-scroll-sim` (`cargo run` in it): the real `.slint` pane
-driven headless through 48 cases (ANDROID-SPEC D66), with the row caps
+driven headless through its cases (ANDROID-SPEC D66), with the row caps
 taken from `app_core::chat` (review 2026-10, P3-59).
 
 Adding a server behavior: write it as an `e2e.rs` test first — `World`
@@ -1348,7 +1342,7 @@ link you want to hurt.
   diagnostic; the readme describes how to read them. The client logs
   `link:` only at ≥5 % path loss (at debug while our video flows: the
   `sharing` line has it), and one summary line per stream every 5 s
-  (`viewing …`, `sharing …`, `client::viewlog`; SESSION-GUIDE.md §4
+  (`viewing …`, `sharing …`, `client::viewlog`; docs/rules/diagnosis.md
   says how to read them) — at warn only when something is wrong, so a
   log without warnings is a healthy one.
 - A crash on a client ends `baucord.log` with `PANIC in thread … at

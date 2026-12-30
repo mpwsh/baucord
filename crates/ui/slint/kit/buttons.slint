@@ -1,0 +1,148 @@
+// kit/buttons.slint — the button and the icon-only button.
+
+import { Icon, IconDisplay } from "@lucide";
+import { Theme } from "../theme.slint";
+import { Pressable } from "pressable.slint";
+import { Glyph, CountBubble } from "marks.slint";
+
+export enum BtnKind {
+    /// The one thing this view is for.
+    primary,
+    normal,
+    /// Ends or deletes something.
+    negative,
+    /// The same in a list, a row apart from the next: the words are red,
+    /// the face is not.
+    negative-quiet,
+    /// No face until it is pointed at.
+    flat,
+}
+
+export component Btn inherits Pressable {
+    in property <string> text;
+    in property <BtnKind> kind: BtnKind.normal;
+    in property <Icon> icon;
+    in property <bool> has-icon: false;
+    /// For a row or a card, where a full one would shout.
+    in property <bool> small: false;
+    property <color> face:
+        root.kind == BtnKind.primary ? Theme.highlight
+        : root.kind == BtnKind.negative ? Theme.danger-fill
+        : root.kind == BtnKind.flat ? transparent
+        : Theme.raised;
+    property <color> ink:
+        root.kind == BtnKind.primary ? Theme.on-highlight
+        : root.kind == BtnKind.negative ? Theme.on-danger
+        : root.kind == BtnKind.negative-quiet ? Theme.danger
+        : root.kind == BtnKind.flat ? Theme.strong
+        : Theme.text;
+    property <bool> faced: root.kind != BtnKind.flat;
+
+    name: root.text;
+    ring-corner: root.border-radius;
+    height: root.small ? Math.max(28px, Theme.small + 12px) : Theme.control-h;
+    min-width: row.preferred-width;
+    border-radius: root.small ? Theme.radius-sm + 2px : Theme.radius-btn;
+    opacity: root.enabled ? 1 : 0.4;
+    drop-shadow-color: root.faced && !root.down ? Theme.lift : transparent;
+    drop-shadow-blur: Theme.lift-blur;
+    drop-shadow-offset-y: Theme.lift-y;
+    background: root.down && (root.kind == BtnKind.normal || root.kind == BtnKind.negative-quiet) ? Theme.pressed
+        : root.down && root.faced ? root.face.darker(12%)
+        : root.down ? Theme.pressed
+        : root.faced ? @linear-gradient(180deg, root.face.brighter(5%) 0%, root.face 100%)
+        : transparent;
+
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.hovered && !root.down ? Theme.hover : transparent;
+        animate background { duration: Theme.quick; easing: ease-out; }
+    }
+    row := HorizontalLayout {
+        // Two pixels less on an icon's side: they balance by eye.
+        padding-left: (root.small ? Theme.gap-md : Theme.gap-lg) - (root.has-icon ? 2px : 0px);
+        padding-right: (root.small ? Theme.gap-md : Theme.gap-lg) - (root.text == "" ? 2px : 0px);
+        spacing: Theme.gap-sm;
+        alignment: center;
+        if root.has-icon : Glyph {
+            icon: root.icon;
+            size: root.small ? Theme.icon-sm : Theme.icon-md;
+            stroke: root.ink;
+            stroke-width: Theme.stroke-strong;
+        }
+        // Without words it is its icon: give it a `name` then.
+        if root.text != "" : Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.small ? Theme.small : Theme.body;
+            font-weight: Theme.semibold;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export enum ToolState {
+    rest,
+    /// Chosen, or switched on.
+    on,
+    /// Switched off in a way others notice: muted, deafened.
+    off-danger,
+    /// Ends the call.
+    negative,
+}
+
+/// An icon-only button. `name` is what a screen reader says and what
+/// the tooltip shows.
+export component ToolIcon inherits Pressable {
+    in property <Icon> icon;
+    in property <ToolState> state: ToolState.rest;
+    in property <length> size: Theme.control-h + (Theme.touch ? 0px : 2px);
+    in property <length> icon-size: Theme.touch ? Theme.icon-lg : Theme.icon-md;
+    /// On a face of its own at rest: the call's controls.
+    in property <bool> faced: false;
+    /// `on` fills with the highlight, not only a softer ground.
+    in property <bool> fill-on: false;
+    in property <int> count: 0;
+    /// The icon at rest.
+    in property <color> ink: Theme.text-dim;
+    property <bool> filled: root.state == ToolState.on && root.fill-on;
+
+    tip: root.name;
+    width: root.size;
+    height: root.size;
+    border-radius: root.faced ? Theme.radius-btn : root.height / 2;
+    ring-corner: root.border-radius;
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-checkable: root.state == ToolState.on || root.state == ToolState.off-danger;
+    accessible-checked: root.state == ToolState.on || root.state == ToolState.off-danger;
+    background: root.state == ToolState.negative ? (root.down ? Theme.danger-fill.darker(12%) : Theme.danger-fill)
+        : root.down ? Theme.pressed
+        : root.filled ? Theme.highlight
+        : root.state == ToolState.on ? Theme.highlight-soft
+        : root.state == ToolState.off-danger ? Theme.danger-soft
+        : root.faced ? Theme.raised
+        : transparent;
+    animate background { duration: Theme.quick; easing: ease-out; }
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.hovered && !root.down ? Theme.hover : transparent;
+        animate background { duration: Theme.quick; easing: ease-out; }
+    }
+    IconDisplay {
+        icon: root.icon;
+        size: root.icon-size;
+        stroke-width: root.state == ToolState.rest ? Theme.stroke-regular : Theme.stroke-strong;
+        stroke: root.state == ToolState.negative ? Theme.on-danger
+            : root.filled ? Theme.on-highlight
+            : root.state == ToolState.off-danger ? Theme.danger
+            : root.state == ToolState.on || root.hovered ? Theme.strong
+            : root.ink;
+    }
+    if root.count > 0 : CountBubble {
+        x: root.width / 2 + 2px;
+        y: Math.max(0px, root.height / 2 - self.height);
+        count: root.count;
+    }
+}

@@ -110,7 +110,7 @@ pub fn prefer_voice_io() {
 /// Out of a room: the session's preferred IO buffer back to a long one
 /// for the lobby's silent output. The 10 ms a voice unit asked for
 /// stayed, about 100 callbacks and worker passes a second for hours in
-/// the background (review 2026-10, P1-7).
+/// the background.
 pub fn prefer_quiet_io() {
     // SAFETY: the shared session; a plain setter.
     let session = unsafe { AVAudioSession::sharedInstance() };

@@ -180,9 +180,9 @@
             Messages are stored on the server so that people can read
             them later, and are deleted automatically after 90 days.
             Voice is recorded only when someone with that permission
-            starts a recording in your room, and everyone in the room
-            sees a REC label and hears a chime. Screen shares and
-            cameras are never recorded.
+            starts a recording in your room. Everyone it records sees a
+            REC label and hears a chime. Screen shares and cameras are
+            never recorded.
           </li>
           <li>
             Connections are encrypted, but not end to end: the server, and
@@ -262,13 +262,13 @@
       <h3>Recordings of a voice room</h3>
       <p>
         A person the server's operator has given the recording
-        permission can record a voice room. While a recording runs,
-        everyone in the room sees a REC label on it and hears a chime
-        when it starts, when it stops and when they join it; an app too
-        old to show the label cannot be in a room that is being
-        recorded. The server stores the recording as one audio file of
-        the voices in the room. Only the people who were in the room
-        while it ran can download it, and it is deleted after 30 days.
+        permission can record a voice room. A recording is of the people
+        who are in the room when it starts. They see a REC label while it
+        runs and hear a chime when it starts, when it stops and when they
+        come back to the room. Someone who joins later is not recorded:
+        their voice is not in the file. The server stores the recording
+        as one audio file of those people's voices. Only they can
+        download it, and it is deleted after 30 days.
         If the operator has turned transcripts on, the server also
         writes down what was said and by whom: the transcript is made
         on that server, sent nowhere else, available to the same

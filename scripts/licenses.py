@@ -12,8 +12,8 @@ Two sources, merged into one list:
   license file under licenses/native/ (fetched from each project's own
   repository): Skia and what it bundles, FFmpeg and x264 in the desktop
   builds, libopus, the GPU encoders' headers, ONNX Runtime in the
-  server's image, the Lucide icons, the Inter
-  typeface — and Slint, whose crates carry no license file; and, on the site's page
+  server's image, the Lucide icons, the Open
+  Sans typeface — and Slint, whose crates carry no license file; and, on the site's page
   only, the website's own Alpine.js.
 
 CI runs it before every build (.github/workflows/licenses.yml), so the
@@ -53,6 +53,19 @@ def own_crates() -> set[str]:
 
 
 OWN = own_crates()
+
+
+def pins() -> dict[str, str]:
+    """What the desktop build says it builds, so the notices cannot name
+    another version. A pin that is not there stops the script."""
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    found = dict(re.findall(r"^  (FFMPEG_VERSION|VCPKG_COMMIT|X264_COMMIT): *(\S+)", workflow, re.M))
+    if len(found) != 3:
+        raise SystemExit(f"release.yml no longer pins all three: found {sorted(found)}")
+    return found
+
+
+PINS = pins()
 
 # The native code, and baucord itself first. `texts` are files under
 # licenses/native (or the repo's LICENSE), in order; `note` is the
@@ -96,9 +109,10 @@ COMPONENTS = [
         "note": (
             "Copyright © the FFmpeg developers. https://ffmpeg.org — built "
             "with --enable-gpl and libx264, which puts it under the GPL. "
-            "Source: FFmpeg 7.1.2, https://ffmpeg.org/releases/ffmpeg-7.1.2.tar.xz "
-            "(Linux, macOS); FFmpeg 7.1.2 from vcpkg at commit "
-            "34823ada10080ddca99b60e85f80f55e18a44eea (Windows)."
+            f"Source: FFmpeg {PINS['FFMPEG_VERSION']}, "
+            f"https://ffmpeg.org/releases/ffmpeg-{PINS['FFMPEG_VERSION']}.tar.xz "
+            f"(Linux, macOS); FFmpeg {PINS['FFMPEG_VERSION']} from vcpkg at commit "
+            f"{PINS['VCPKG_COMMIT']} (Windows)."
         ),
         "texts": ["ffmpeg.md", "GPL-2.0.txt"],
     },
@@ -108,7 +122,7 @@ COMPONENTS = [
         "note": (
             "Copyright © 2003-2024 x264 project. "
             "https://www.videolan.org/developers/x264.html — source: commit "
-            "31e19f92f00c7003fa115047ce50978bc98c3a0d (0.164.3108) of "
+            f"{PINS['X264_COMMIT']} of "
             "https://code.videolan.org/videolan/x264. The license text is "
             "the GPL 2.0 under FFmpeg."
         ),
@@ -195,11 +209,11 @@ COMPONENTS = [
         "texts": ["lucide.txt"],
     },
     {
-        "name": "Inter (the app's typeface)",
+        "name": "Open Sans (the app's typeface)",
         "license": "SIL Open Font License 1.1",
-        "note": "Copyright (c) 2016 The Inter Project Authors — https://github.com/rsms/inter, "
-        "version 4.1, cut to the scripts the app shows (crates/ui/fonts).",
-        "texts": ["inter-OFL.txt"],
+        "note": "Copyright 2020 The Open Sans Project Authors — https://github.com/googlefonts/opensans, "
+        "version 3.003, cut to the scripts the app shows (crates/ui/fonts).",
+        "texts": ["opensans-OFL.txt"],
     },
     # `site`: on the website's page only — the apps do not contain it.
     {

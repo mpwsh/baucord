@@ -8,7 +8,7 @@
 //!
 //! All of it needs the Accessibility permission, which is checked
 //! without asking ([`access_granted`]); the prompt is
-//! [`ask_for_access`]'s, behind a button (review P2-30). Without the
+//! [`ask_for_access`]'s, behind a button. Without the
 //! permission [`open`] fails and the bindings are registered as
 //! hotkeys instead. With it but no tap (the system refused one), the
 //! state is read on a clock.

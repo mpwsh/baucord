@@ -84,7 +84,7 @@ pub struct Room<'a> {
     pub blocked: &'a HashSet<(ClientId, ClientId)>,
     /// Voice in the AFK channel goes nowhere (spec §5).
     pub afk_channel: Option<u16>,
-    /// Voice from the lobby goes nowhere (spec §12, 1.1.5).
+    /// Voice from the lobby goes nowhere (DECISIONS.md S15).
     pub lobby: u16,
     pub channel_of: &'a HashMap<ClientId, u16>,
     /// Channels being recorded (1.5): their packets are also copied
@@ -140,7 +140,7 @@ impl VoiceRelay {
             // A muted sender is told and stops; this is the backstop.
             // One set lookup per sender, before its packets. Voice in
             // the AFK channel goes nowhere either (spec §5), nor out
-            // of the lobby (spec §12, 1.1.5).
+            // of the lobby (DECISIONS.md S15).
             let sender_muted = muted.contains(sender)
                 || (afk_channel.is_some() && sender_channel == afk_channel)
                 || sender_channel == Some(lobby);
@@ -152,7 +152,7 @@ impl VoiceRelay {
                 // room, the lobby) still arrived, and leaving it out
                 // made the sender's first packets back in a room read
                 // as every one of those lost — up to half the report,
-                // and its audio ladder stepped down hard (review P2-2).
+                // and its audio ladder stepped down hard.
                 let parsed = parse_voice(&message);
                 if let Some((hdr, _)) = &parsed {
                     self.seq.note(*sender, hdr.seq);
@@ -286,7 +286,7 @@ pub struct StreamHealthReport {
 /// How many reports one health figure looks back over. A group is a
 /// whole GOP — two seconds of video on a still screen — so one
 /// one-second interval often saw no group start at all, and a viewer
-/// losing every group read as 0 % in it (review P2-3). Five seconds
+/// losing every group read as 0 % in it. Five seconds
 /// always holds at least two.
 const HEALTH_WINDOW: usize = 5;
 
@@ -355,7 +355,7 @@ impl VideoRelay {
     }
 
     /// What this relay carries, for its log lines: the camera relay
-    /// logged as "screen" (P3-5).
+    /// logged as "screen".
     fn label(&self) -> &'static str {
         if self.track_bit == 0 {
             "Screen"
@@ -580,7 +580,7 @@ impl VideoRelay {
             }
             return;
         }
-        // The set itself, not a copy: this runs per chunk (P3-6). The
+        // The set itself, not a copy: this runs per chunk. The
         // fields borrowed below are other fields than `subscribers`.
         let none = HashSet::new();
         let track = self.track(sender);

@@ -1,0 +1,298 @@
+// stage.slint — Channel view: the people of our channel, every tile the
+// same square.
+//
+// The host picks who gets a tile (app-core's `stage`) for as many as
+// fit, which this view tells it; the rest are a number in the corner.
+
+import { IconSet, IconDisplay } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, StageTile } from "globals.slint";
+import { Avatar, Glyph, Mark, RoleGlyph } from "kit/marks.slint";
+import { Pressable, Ring, RovingList } from "kit/pressable.slint";
+import { ViewHeader } from "kit/header.slint";
+import { RecMark, StageControls } from "call.slint";
+
+/// Over a picture nobody chose for its contrast.
+component Plate inherits Rectangle {
+    background: #000000B0;
+    border-radius: Theme.radius-sm;
+}
+
+component Tile inherits Pressable {
+    in property <StageTile> tile;
+    /// Their camera's picture.
+    in property <image> frame;
+    property <bool> opens-stream: tile.sharing && !tile.is-us;
+    property <bool> pointed: root.hovered || (root.ringed && root.focus-shown);
+    in property <bool> focus-shown;
+    /// What the "+N more" label takes of the tile's foot.
+    in property <length> taken: 0px;
+    property <length> corner: Math.clamp(self.width * 0.08, 10px, 20px);
+
+    tab-stop: false;
+    ring-corner: root.corner;
+    border-radius: root.corner;
+    cursor: tile.is-us && !tile.sharing ? MouseCursor.default : MouseCursor.pointer;
+    name: root.opens-stream
+        ? tile.name + ", " + (tile.watching ? Tr.tile-watching-tip : Tr.watch-stream) : tile.name;
+    background: tile.camera ? #000000 : tile.tile-tint.darker(0.45);
+    clip: true;
+    clicked => { Logic.tile-activated(tile.index, root.absolute-position.x + root.pointer-x, root.absolute-position.y + root.pointer-y); }
+    menu(mx, my) => { Logic.tile-context(tile.index, root.absolute-position.x + mx, root.absolute-position.y + my); }
+
+    if tile.camera : Image {
+        width: 100%;
+        height: 100%;
+        source: root.frame;
+        image-fit: cover;
+    }
+    if !tile.camera : Avatar {
+        side: root.width * 0.42;
+        source: tile.avatar;
+        has-image: tile.has-avatar;
+        initial: tile.initial;
+        tint: tile.tile-tint;
+    }
+    // What a click does, said where the pointer is.
+    if root.opens-stream && root.pointed : Rectangle {
+        background: #00000099;
+        Plate {
+            width: says.preferred-width;
+            height: says.preferred-height;
+            border-radius: Theme.radius-md;
+            says := HorizontalLayout {
+                padding: Theme.gap-md;
+                spacing: Theme.gap-sm;
+                Glyph { icon: IconSet.MonitorPlay; stroke: Theme.strong; stroke-width: Theme.stroke-strong; }
+                Text {
+                    text: tile.watching ? Tr.tile-watching-tip : Tr.watch-stream;
+                    color: Theme.strong;
+                    font-size: Theme.body;
+                    font-weight: Theme.semibold;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+    Plate {
+        x: Theme.gap-sm;
+        y: parent.height - self.height - Theme.gap-sm - (tile.xp-pct >= 0 ? 4px : 0px);
+        width: Math.min(parent.width - 2 * Theme.gap-sm - root.taken, words.preferred-width);
+        height: Theme.small + 12px;
+        words := HorizontalLayout {
+            padding-left: Theme.gap-sm;
+            padding-right: Theme.gap-sm;
+            spacing: 6px;
+            Text {
+                text: tile.name;
+                color: tile.has-name-color ? tile.name-color : Theme.strong;
+                font-size: Theme.small;
+                font-weight: Theme.semibold;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if tile.role-icon != "" : RoleGlyph {
+                name: tile.role-icon;
+                size: Theme.icon-sm;
+                stroke: tile.has-role-color ? tile.role-color : Theme.strong;
+            }
+            if tile.role-icon == "" && (tile.role == 1 || tile.role >= 3) : Glyph {
+                icon: tile.role == 4 ? IconSet.Shield : tile.role == 3 ? IconSet.Wrench : IconSet.CircleDashed;
+                size: Theme.icon-sm;
+                stroke: Theme.strong;
+            }
+            if tile.level-short != "" : Text {
+                text: tile.level-short;
+                color: #FFFFFFC8;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            if tile.not-recorded : Text {
+                text: Tr.recording-not-in-it;
+                color: #FFFFFFC8;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            if tile.self-deafened || tile.self-muted : Glyph {
+                icon: tile.self-deafened ? IconSet.HeadphoneOff : IconSet.MicOff;
+                size: Theme.icon-sm;
+                stroke: Theme.danger;
+                name: tile.self-deafened ? Tr.is-deafened : Tr.is-muted;
+            }
+        }
+    }
+    if tile.xp-pct >= 0 : Rectangle {
+        x: 0;
+        y: parent.height - 4px;
+        height: 4px;
+        background: #00000080;
+        Rectangle {
+            x: 0;
+            width: parent.width * Math.clamp(tile.xp-pct, 0, 100) / 100;
+            background: Theme.highlight;
+        }
+    }
+    if tile.sharing : Mark {
+        x: parent.width - self.width - Theme.gap-sm;
+        y: Theme.gap-sm;
+        text: tile.watching ? Tr.tile-watching : Tr.live;
+        quiet: tile.watching;
+        has-icon: tile.watching;
+        icon: IconSet.Eye;
+    }
+    // Drawn last, over the picture: the ring says who speaks.
+    Rectangle {
+        border-radius: root.corner;
+        border-width: tile.speaking ? 3px : root.opens-stream && root.pointed ? 2px : 0px;
+        border-color: tile.speaking ? Theme.live : Theme.highlight-text;
+    }
+}
+
+/// How many have no tile, in the corner of the squares.
+component MoreLabel inherits Plate {
+    accessible-role: AccessibleRole.text;
+    accessible-label: State.stage-more-line;
+    width: count.preferred-width + 2 * Theme.gap-sm;
+    height: Theme.small + 12px;
+    count := Text {
+        text: State.stage-more-line;
+        color: Theme.strong;
+        font-size: Theme.small;
+        font-weight: Theme.semibold;
+        vertical-alignment: center;
+    }
+}
+
+export component Stage inherits Rectangle {
+    in property <bool> can-go-back: false;
+    in property <bool> ends-window: false;
+    in property <int> focus-tick;
+    changed focus-tick => { grid.focus(); }
+    callback back();
+    background: Theme.ground;
+
+    property <int> n: State.stage-tiles.length;
+    property <length> gap: Theme.gap-md;
+    property <length> grid-w: grid.width;
+    property <length> grid-h: grid.height - root.alone-room;
+    property <length> alone-room: root.n <= 1 ? Theme.small + Theme.gap-xl : 0px;
+    /// Someone alone is not a wall of one colour.
+    property <length> most: root.n <= 1 && !Theme.touch ? 560px : 100000px;
+    /// No square is smaller than this; who does not fit is counted.
+    property <length> least: 128px;
+
+    pure function rows(c: int) -> int { return Math.ceil(root.n / c); }
+    pure function side-in(c: int) -> length {
+        return Math.min(root.most, (root.grid-w - (c - 1) * root.gap) / c,
+            (root.grid-h - (root.rows(c) - 1) * root.gap) / Math.max(1, root.rows(c)));
+    }
+    // The column count with the biggest squares, the fewest on a tie.
+    property <int> best2: root.side-in(2) > root.side-in(1) + 0.5px ? 2 : 1;
+    property <int> best3: root.side-in(3) > root.side-in(root.best2) + 0.5px ? 3 : root.best2;
+    property <int> best4: root.side-in(4) > root.side-in(root.best3) + 0.5px ? 4 : root.best3;
+    property <int> best5: root.side-in(5) > root.side-in(root.best4) + 0.5px ? 5 : root.best4;
+    property <int> best6: root.side-in(6) > root.side-in(root.best5) + 0.5px ? 6 : root.best5;
+    property <int> cols: root.n <= 1 ? 1 : Math.min(root.n, root.best6);
+    property <length> side: Math.max(0px, root.side-in(root.cols));
+    property <length> used-h: root.rows(root.cols) * root.side + (root.rows(root.cols) - 1) * root.gap;
+
+    property <length> used-w: root.cols * root.side + (root.cols - 1) * root.gap;
+
+    // How many squares of the least size there is room for.
+    property <int> capacity: Math.max(1,
+        Math.clamp(Math.floor((root.grid-w + root.gap) / (root.least + root.gap)), 1, 6)
+        * Math.max(1, Math.floor((grid.height + root.gap) / (root.least + root.gap))));
+    changed capacity => { Logic.stage-capacity(root.capacity); }
+    init => { Logic.stage-capacity(root.capacity); }
+
+    pure function row-of(i: int) -> int { return Math.floor(i / root.cols); }
+    /// Where a tile starts: a short last row sits in the middle.
+    pure function x-of(i: int) -> length {
+        let in-row = root.row-of(i) == root.rows(root.cols) - 1
+            ? root.n - root.row-of(i) * root.cols : root.cols;
+        return (grid.width - in-row * root.side - (in-row - 1) * root.gap) / 2
+            + Math.mod(i, root.cols) * (root.side + root.gap);
+    }
+    pure function y-of(i: int) -> length {
+        return (root.grid-h - root.used-h) / 2 + root.row-of(i) * (root.side + root.gap);
+    }
+
+    VerticalLayout {
+        ViewHeader {
+            title: State.stage-name != "" ? State.stage-name : Tr.view-stage;
+            can-go-back: root.can-go-back;
+            back-name: Tr.back;
+            ends-window: root.ends-window;
+            back => { root.back(); }
+            if State.stage-recording : VerticalLayout {
+                alignment: center;
+                padding-right: Theme.gap-sm;
+                RecMark {
+                    can-stop: State.stage-can-stop;
+                    about: State.stage-rec-tip;
+                    channel-id: State.stage-channel;
+                }
+            }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            padding: Theme.touch ? Theme.gap-md : Theme.margin;
+            grid := RovingList {
+                count: root.n;
+                columns: root.cols;
+                name: State.stage-tiles[self.current].name;
+                activated(i) => {
+                    Logic.tile-activated(State.stage-tiles[i].index,
+                        self.absolute-position.x + root.x-of(i) + root.side / 2,
+                        self.absolute-position.y + root.y-of(i) + root.side / 2);
+                }
+                menu(i) => {
+                    Logic.tile-context(State.stage-tiles[i].index,
+                        self.absolute-position.x + root.x-of(i) + root.side / 2,
+                        self.absolute-position.y + root.y-of(i) + root.side / 2);
+                }
+                for t[i] in State.stage-tiles : Tile {
+                    x: root.x-of(i);
+                    y: root.y-of(i);
+                    width: root.side;
+                    height: root.side;
+                    tile: t;
+                    frame: State.stage-frames[i];
+                    ringed: grid.has-focus && grid.current == i;
+                    focus-shown: grid.active;
+                    taken: more.visible && i == root.n - 1 && Math.mod(root.n, root.cols) == 0
+                        ? more.width + Theme.gap-xs : 0px;
+                }
+                // The ring is outside the tile, which clips.
+                if grid.active && root.n > 0 : Rectangle {
+                    x: root.x-of(grid.current);
+                    y: root.y-of(grid.current);
+                    width: root.side;
+                    height: root.side;
+                    Ring { on: true; corner: Math.clamp(root.side * 0.08, 10px, 20px); }
+                }
+                more := MoreLabel {
+                    visible: State.stage-more-line != "";
+                    x: (grid.width + root.used-w) / 2 - self.width - Theme.gap-sm;
+                    y: (root.grid-h + root.used-h) / 2 - self.height - Theme.gap-sm;
+                }
+                if root.n <= 1 : Text {
+                    y: root.n == 0 ? (parent.height - self.height) / 2
+                        : root.y-of(0) + root.side + Theme.gap-md;
+                    width: parent.width;
+                    text: root.n == 0 ? Tr.view-stage-none : Tr.stage-empty;
+                    color: Theme.text-dim;
+                    font-size: Theme.body;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if Theme.touch && State.in-call : HorizontalLayout {
+            padding: Theme.gap-md;
+            padding-top: 0px;
+            StageControls { }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Which renderer draws the app (IOS-SPEC.md §14 D40).
+//! Which renderer draws the app (IOS-SPEC.md D40).
 //!
 //! The first iPhone run showed text drawn wrong now and then: in the
 //! lines that change every two seconds (the status, the latency) and in

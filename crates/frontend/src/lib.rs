@@ -12,6 +12,7 @@ pub mod avatars;
 /// says where it writes it (`logfile::set_path`).
 pub use app_core::logfile;
 pub mod host;
+pub mod look;
 pub mod media;
 /// What the app asks a phone's notification system for (`host::notify`).
 pub mod notice;
@@ -36,6 +37,8 @@ pub mod hotkeys;
 #[path = "stubs/hotkeys.rs"]
 pub mod hotkeys;
 
+#[cfg(feature = "desktop")]
+pub mod titlebar;
 #[cfg(feature = "desktop")]
 pub mod updater;
 #[cfg(not(feature = "desktop"))]

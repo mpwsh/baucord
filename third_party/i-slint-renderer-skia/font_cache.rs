@@ -78,13 +78,10 @@ impl FontCache {
 
     fn load_typeface_internal(&self, font: &parley::FontData) -> Option<skia_safe::Typeface> {
         let typeface = self.font_mgr.new_from_data(
-            unborrowed_data(&font.data),
+            skia_safe::Data::new_with_owner(font.data.clone()),
             if font.index > 0 { Some(font.index as _) } else { None },
         );
 
-        // Due to  https://issues.skia.org/issues/310510989, fonts from true type collections
-        // with an index > 0 fail to load on macOS. As a workaround, we manually extract the font from the
-        // collection and load it as a single font.
         // BAUCORD-PATCH: first by name, from CoreText, which opens the
         // system's own copy of the font: extracting it copies every
         // table, and a color emoji font's are most of its 200 MB.
@@ -95,6 +92,10 @@ impl FontCache {
         {
             return Some(typeface);
         }
+
+        // Due to  https://issues.skia.org/issues/310510989, fonts from true type collections
+        // with an index > 0 fail to load on macOS. As a workaround, we manually extract the font from the
+        // collection and load it as a single font.
         #[cfg(target_vendor = "apple")]
         if font.index > 0
             && typeface.is_none()
@@ -103,7 +104,7 @@ impl FontCache {
                 .and_then(|ttc| ttc.get(font.index).ok())
                 .map(|ttf| write_fonts::FontBuilder::new().copy_missing_tables(ttf).build())
                 .and_then(|new_ttf| {
-                    self.font_mgr.new_from_data(skia_safe::Data::new_copy(&new_ttf), None)
+                    self.font_mgr.new_from_data(skia_safe::Data::new_with_owner(new_ttf), None)
                 })
         {
             return Some(typeface);
@@ -130,33 +131,6 @@ impl FontCache {
         let typeface = self.font_mgr.match_family_style(&family, skia_safe::FontStyle::default())?;
         (typeface.post_script_name().as_deref() == Some(postscript.as_str())).then_some(typeface)
     }
-}
-
-// BAUCORD-PATCH: Skia gets the font's bytes where fontique already
-// holds them (a system font: the file, memory-mapped; a bundled one: the
-// binary), not a copy on the heap. `Data::new_copy` copied the whole
-// file, and a font's file can be big: the first emoji on macOS copied
-// Apple Color Emoji.ttc, about 200 MB, which the cache then held for
-// the life of the process. `Data::new_bytes` does not copy, so the
-// bytes must outlive every typeface made from them, clones in Skia's
-// own caches included: each blob is kept here, in a static, for the
-// life of the process. That costs nothing a typeface did not already
-// keep (the cache below never lets one go either), and mapped file
-// pages are the system's to drop and read again, not the app's memory.
-fn unborrowed_data(blob: &fontique::Blob<u8>) -> skia_safe::Data {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static KEPT: OnceLock<Mutex<HashMap<u64, fontique::Blob<u8>>>> = OnceLock::new();
-    let kept = KEPT.get_or_init(Default::default);
-    let Ok(mut kept) = kept.lock() else {
-        return skia_safe::Data::new_copy(blob.data());
-    };
-    let blob = kept.entry(blob.id()).or_insert_with(|| blob.clone());
-    // SAFETY: `blob` is in `KEPT`, which is never cleared or dropped (a
-    // static), and a `Blob`'s bytes are behind an `Arc` that does not
-    // move them: they stay valid and unchanged for the life of the
-    // process, longer than any `Data` or `Typeface` made from them.
-    unsafe { skia_safe::Data::new_bytes(blob.data()) }
 }
 
 thread_local! {

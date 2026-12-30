@@ -14,8 +14,8 @@
 
 use log::info;
 use protocol::{
-    features, permissions, Attachment, BlobId, ChatMessage, ClientId, ConvRef, DmFailReason,
-    RestrictionKind, ServerMessage, UploadRejectReason, UserId,
+    permissions, Attachment, BlobId, ChatMessage, ClientId, ConvRef, DmFailReason, RestrictionKind,
+    ServerMessage, UploadRejectReason, UserId,
 };
 
 use super::dms::PendingDm;
@@ -32,8 +32,8 @@ pub(super) struct DailyUpload {
     pub bytes: u64,
 }
 
-/// `📎 notes.pdf (1.2 MB)`: what a session without `FILES` reads.
-pub(super) fn fallback_text(attachment: &Attachment) -> String {
+/// `📎 notes.pdf (1.2 MB)`: a file in the log.
+fn log_text(attachment: &Attachment) -> String {
     format!(
         "\u{1F4CE} {} ({})",
         attachment.name,
@@ -83,7 +83,7 @@ impl ChatServer {
     /// `files.total_cap_gb` bounds. Recordings and their transcripts
     /// are not files people posted: they have `recording.*`'s own
     /// limits and retention, never go for room, and counted here they
-    /// took half the files' room at the defaults (P2-2).
+    /// took half the files' room at the defaults.
     fn blob_bytes_total(&self) -> u64 {
         self.policy
             .blobs
@@ -100,7 +100,7 @@ impl ChatServer {
         client: ClientId,
         size: u32,
     ) -> Result<(), UploadRejectReason> {
-        if !self.has_feature(client, features::FILES) || !self.persist.is_persistent() {
+        if !self.persist.is_persistent() {
             return Err(UploadRejectReason::NoPermission);
         }
         if !self.allowed(client, permissions::UPLOAD, RestrictionKind::Upload) {
@@ -109,7 +109,7 @@ impl ChatServer {
         if size == 0 || usize::try_from(size).is_ok_and(|s| s > self.file_cap()) {
             return Err(UploadRejectReason::TooLarge);
         }
-        let Some(user) = self.user_of.get(&client).copied() else {
+        let Some(user) = self.user_of(client) else {
             return Err(UploadRejectReason::NoPermission);
         };
         let allowance = u64::from(self.config.persistence.files.per_user_daily_mb) << 20;
@@ -203,18 +203,15 @@ impl ChatServer {
     pub(super) fn handle_send_file(
         &mut self,
         client: ClientId,
+        from: UserId,
         conv: ConvRef,
         blob_id: BlobId,
         client_ref: u32,
     ) {
-        let Some(from) = self.user_of.get(&client).copied() else {
-            return;
-        };
         let fail = |this: &mut Self, reason: DmFailReason| {
-            let reason = this.dm_refusal_for(client, reason);
             this.send_msg(client, &ServerMessage::MessageFailed { client_ref, reason });
         };
-        if !self.has_feature(client, features::FILES) || !self.persist.is_persistent() {
+        if !self.persist.is_persistent() {
             fail(self, DmFailReason::NoPermission);
             return;
         }
@@ -251,7 +248,7 @@ impl ChatServer {
                     return;
                 }
                 let username = self.username_of(client);
-                info!("[{username}] posted {}", fallback_text(&attachment));
+                info!("[{username}] posted {}", log_text(&attachment));
                 self.stats.messages_count += 1;
                 self.note_activity(client);
                 let (id, ts) = self.stamp();
@@ -284,15 +281,8 @@ impl ChatServer {
                 self.broadcast_file(ConvRef::General, from, &msg, &attachment, None);
             }
             ConvRef::Dm(to) => {
-                if !self.allowed(client, permissions::DM, RestrictionKind::Dm)
-                    || !self.policy.users.contains_key(&to)
-                    || !permissions::has(self.effective_permissions(&to), permissions::DM)
-                {
-                    fail(self, DmFailReason::NoPermission);
-                    return;
-                }
-                if self.blocked_either(&from, &to) {
-                    fail(self, DmFailReason::Unavailable);
+                if let Err(reason) = self.dm_gate(client, &from, &to) {
+                    fail(self, reason);
                     return;
                 }
                 if !self.chat_allowed_by_rate(client) {
@@ -341,9 +331,7 @@ impl ChatServer {
         }
     }
 
-    /// A file into the room, or to one user's sessions: `FileMessage`
-    /// for sessions with the bit, a plain `Chat` (or `Direct`) naming
-    /// it for the others.
+    /// A file into the room, or to one user's sessions.
     pub(super) fn broadcast_file(
         &mut self,
         conv: ConvRef,
@@ -352,42 +340,24 @@ impl ChatServer {
         attachment: &Attachment,
         to: Option<&UserId>,
     ) {
-        let rich = ServerMessage::FileMessage {
-            conv,
-            from,
-            msg: msg.clone(),
-            attachment: attachment.clone(),
-        };
-        let plain_msg = ChatMessage {
-            text: fallback_text(attachment),
-            ..msg.clone()
-        };
-        let plain = match conv {
-            ConvRef::General => ServerMessage::Chat(plain_msg),
-            ConvRef::Dm(_) => ServerMessage::Direct {
-                from,
-                msg: plain_msg,
-            },
-        };
         let targets = match to {
-            Some(user) => self
-                .sessions_of(user)
-                .into_iter()
-                .filter(|s| self.has_feature(*s, features::DM))
-                .collect(),
+            Some(user) => self.sessions_of(user),
             // General: everyone but whoever blocked the poster.
             None => self.audience_of(&from),
         };
         self.introduce_author(msg.client_id, &from, &targets);
-        let (rich_to, plain_to): (Vec<ClientId>, Vec<ClientId>) = targets
-            .into_iter()
-            .partition(|peer| self.has_feature(*peer, features::FILES));
-        self.send_to(&rich_to, &rich);
-        self.send_to(&plain_to, &plain);
+        self.send_to(
+            &targets,
+            &ServerMessage::FileMessage {
+                conv,
+                from,
+                msg: msg.clone(),
+                attachment: attachment.clone(),
+            },
+        );
     }
 
-    /// The attachments of a history page, for a session with the bit,
-    /// in as many messages as they need (the client merges them); none
+    /// The attachments of a history page, in as many messages as they need (the client merges them); none
     /// when the page has none.
     pub(super) fn history_attachments(
         &self,
@@ -406,14 +376,6 @@ impl ChatServer {
             .into_iter()
             .map(|items| ServerMessage::HistoryAttachments { conv, items })
             .collect()
-    }
-
-    /// A history row for a session without the bit: the file named in
-    /// the text, since it cannot draw the card.
-    pub(super) fn plain_history_text(&self, row: &MessageRow) -> Option<String> {
-        row.blob_id
-            .and_then(|b| self.attachment_of(&b))
-            .map(|a| fallback_text(&a))
     }
 }
 

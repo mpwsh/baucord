@@ -159,6 +159,10 @@ into 20 ms frames, encodes them as Opus (`Application::Audio`, the
 bitrate of `--voice-kbps`) and sends one every 20 ms, so a bot may push
 a whole song at once — up to ten seconds ahead, after which its socket
 waits (back-pressure), which is how `ffmpeg … | bot` pacing works out.
+Events still reach a bot whose socket waits. What the bot sends is read
+in order, though: a `STOP` or an action sent behind audio waits with it.
+A bot that wants its stop to be immediate stays about a second ahead of
+the clock, as `examples/music_bot.py` does.
 The speaking light goes on with the first frame and off 200 ms after
 the last. `{"op":"voice","t":"STOP"}` drops what this bot has queued
 (the bot stopped the song); another bot's audio plays on. Stereo sources are the bot's to mix down (`-ac 1`
@@ -194,8 +198,8 @@ with connect("ws://127.0.0.1:8765/") as ws:
 `examples/music_bot.py` — `!play <url>` joins the asker's channel and
 pipes `yt-dlp` through `ffmpeg` into the voice sink; `!stop` stops. It
 reads the asker's `channel_id` from `READY`'s roster and the
-`VOICE_STATE` events it keeps up to date, and pushes ffmpeg's stdout
-in 100 ms pieces — the gateway's back-pressure paces it. Its reason to
+`VOICE_STATE` events it keeps up to date, and sends ffmpeg's stdout
+in 100 ms pieces, about a second ahead of the clock. Its reason to
 exist is `yt-dlp`: YouTube and the sites it knows.
 
 ### 3.2 In Rust, as one binary: `examples/music.rs`

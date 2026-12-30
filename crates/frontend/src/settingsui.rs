@@ -2,23 +2,24 @@
 // loops (the level meters, keybind capture).
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use app_core::chat::human_size;
 use app_core::logfile;
 use app_core::meter::{Meter, Run as MeterRun};
-use client::config::{build_bind_string, BindableAction, ServerEntry, Settings};
+use client::config::{build_bind_string, BindableAction, Highlight, ServerEntry, Settings, Theme};
 use client::network::{NetworkControl, LOG_UPLOAD_MIN_INTERVAL};
 use client::protocol::MAX_LOG_UPLOAD_BYTES;
 use client::voice::VoiceControl;
 use i18n::t;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use ui::{
-    BlockedRow, KeybindRow, LicenseRow, MainWindow, ServerRow, SettingsLogic, SettingsState, State,
+    BlockedRow, KeybindRow, LicenseRow, MainWindow, ServerRow, SettingsField, SettingsLogic,
+    SettingsState, State,
 };
 
-use crate::app::{self, AppState};
+use crate::app::{self, AppState, Confirm, Question};
 
 /// The Settings page: the main window's `SettingsPanel`, shown while
 /// `State.settings-open` on every host (ANDROID-SPEC.md D22, D71).
@@ -45,13 +46,10 @@ impl<'a> SettingsSurface<'a> {
         s.set_settings_section_open(true);
     }
 
-    /// Whether anyone can see it: the page open in a window that is up
-    /// and not minimized (or in the tray).
+    /// Whether anyone can see it: the page open, in a window that is on
+    /// screen.
     fn showing(self) -> bool {
-        let window = self.0.window();
-        self.0.global::<State>().get_settings_open()
-            && window.is_visible()
-            && !window.is_minimized()
+        self.0.global::<State>().get_settings_open() && app::window_on_screen(self.0)
     }
 
     /// The selected nav tab (`TAB_*`).
@@ -73,6 +71,10 @@ impl<'a> SettingsSurface<'a> {
         s.set_settings_open(true);
     }
 
+    fn open(self) -> bool {
+        self.0.global::<State>().get_settings_open()
+    }
+
     fn hide(self) {
         self.0.global::<State>().set_settings_open(false);
         // The page held the keyboard focus: the composer takes it back
@@ -88,103 +90,221 @@ pub(crate) fn surface(app: &AppState) -> SettingsSurface<'_> {
     SettingsSurface(&app.main)
 }
 
-/// What the page found when it opened (`open_on`); its Close puts the
-/// page's part of it back (`discard_and_close`). Every control applies
-/// at once, so closing without saving has to undo, not only skip the
-/// save.
-pub(crate) struct OpenedWith {
-    settings: Settings,
-    /// The picture file's bytes (`None`: no picture). Picking or
-    /// clearing one writes the file at once.
-    avatar: Option<Vec<u8>>,
-    profile_dirty: bool,
-    /// The page edited the server list: its list at open is put back.
-    /// Untouched, the list stays as it is now, with whatever a
-    /// connection pinned or spent meanwhile (`events.rs`).
-    servers_edited: bool,
-    /// The page picked a microphone or an output. Unpicked, the devices
-    /// stay as they are now: one unplugged meanwhile (the poll fell
-    /// back to the default) is not put back by Close (review 2026-10,
-    /// P2-3).
-    devices_picked: bool,
-    /// The Stream tab changed a share setting (1.4.0). Untouched, the
-    /// share settings stay as they are now: the share dialog writes
-    /// its picks into the same fields, and a share started while the
-    /// page was open keeps them.
-    stream_edited: bool,
+/// What the page keeps beside the settings themselves.
+#[derive(Default)]
+pub(crate) struct PageState {
+    /// Servers taken off the list since the app started, the last one
+    /// last: Undo puts them back one by one.
+    removed: Vec<RemovedServer>,
+    /// What each text field was filled with, or last taken as. A field
+    /// that still says it has nothing to say: what a connection changed
+    /// meanwhile (a pin, a spent code) is not written over.
+    filled: HashMap<Field, String>,
 }
 
-impl OpenedWith {
-    fn now(app: &AppState) -> Self {
-        Self {
-            settings: app.settings.clone(),
-            avatar: std::fs::read(client::config::avatar_path()).ok(),
-            profile_dirty: app.profile_dirty,
-            servers_edited: false,
-            devices_picked: false,
-            stream_edited: false,
+struct RemovedServer {
+    index: usize,
+    entry: ServerEntry,
+    /// It was the default, and this one took its place. Undo gives it
+    /// back only while that is still so, not over a later pick.
+    stood_in: Option<String>,
+}
+
+/// The page's text fields, as Rust can keep them in a map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Field {
+    Nickname,
+    ServerName,
+    ServerIp,
+    ServerPort,
+    ServerInvite,
+    ServerIdentity,
+}
+
+impl Field {
+    const ALL: [Self; 6] = [
+        Self::Nickname,
+        Self::ServerName,
+        Self::ServerIp,
+        Self::ServerPort,
+        Self::ServerInvite,
+        Self::ServerIdentity,
+    ];
+
+    fn of(field: SettingsField) -> Self {
+        match field {
+            SettingsField::Nickname => Self::Nickname,
+            SettingsField::ServerName => Self::ServerName,
+            SettingsField::ServerIp => Self::ServerIp,
+            SettingsField::ServerPort => Self::ServerPort,
+            SettingsField::ServerInvite => Self::ServerInvite,
+            SettingsField::ServerIdentity => Self::ServerIdentity,
         }
     }
 
-    /// `now` with the page's fields as they were at open. What is not
-    /// the page's stays as it is: the main window's layout (sidebar
-    /// width, the Messages divider, hidden DMs), per-person volumes,
-    /// the share dialog's monitor pick, the ducking notice's flag.
-    fn restored_onto(&self, now: &Settings) -> Settings {
-        let mut restored = self.settings.clone();
-        restored.window.clone_from(&now.window);
-        restored.peer_settings.clone_from(&now.peer_settings);
-        if self.stream_edited {
-            // The Stream tab's fields go back; the monitor is the
-            // dialog's alone.
-            restored.share.monitor = now.share.monitor;
-        } else {
-            restored.share.clone_from(&now.share);
+    fn text(self, s: &SettingsState) -> String {
+        match self {
+            Self::Nickname => s.get_nickname(),
+            Self::ServerName => s.get_server_name(),
+            Self::ServerIp => s.get_server_ip(),
+            Self::ServerPort => s.get_server_port(),
+            Self::ServerInvite => s.get_server_invite_code(),
+            Self::ServerIdentity => s.get_server_fingerprint(),
         }
-        restored.audio.lowering_told = now.audio.lowering_told;
-        restored.ui.sidebar_width = now.ui.sidebar_width;
-        restored.ui.view_list = now.ui.view_list;
-        restored.ui.view_chat = now.ui.view_chat;
-        restored.ui.panel_width = now.ui.panel_width;
-        restored.ui.hidden_dms.clone_from(&now.ui.hidden_dms);
-        if !self.servers_edited {
-            restored.servers.clone_from(&now.servers);
-            restored.server.clone_from(&now.server);
+        .trim()
+        .to_string()
+    }
+
+    /// Whether a text it was once given is one the app can use. Only an
+    /// address is stored when it is not.
+    fn usable(self, text: &str) -> bool {
+        match self {
+            Self::ServerIp => ip_usable(text),
+            Self::ServerPort => port_usable(text),
+            _ => true,
         }
-        if !self.devices_picked {
-            restored
-                .audio
-                .input
-                .device
-                .clone_from(&now.audio.input.device);
-            restored
-                .audio
-                .output
-                .device
-                .clone_from(&now.audio.output.device);
+    }
+
+    fn set_error(self, s: &SettingsState, error: &str) {
+        let error = error.into();
+        match self {
+            Self::Nickname => s.set_nickname_error(error),
+            Self::ServerName => s.set_server_name_error(error),
+            Self::ServerIp => s.set_server_ip_error(error),
+            Self::ServerPort => s.set_server_port_error(error),
+            Self::ServerInvite => s.set_server_invite_error(error),
+            Self::ServerIdentity => s.set_server_fingerprint_error(error),
         }
-        restored
     }
 }
 
-/// A server entry was added, removed or edited on the page.
-fn note_servers_edited(app: &mut AppState) {
-    if let Some(opened) = &mut app.settings_opened {
-        opened.servers_edited = true;
+/// Take what a field says into the settings. What cannot be used is
+/// refused with how to fix it, and the setting stays as it was — except
+/// an address, which is kept as typed: half of one is still work.
+fn take(app: &mut AppState, field: Field) -> Result<(), String> {
+    let text = field.text(&surface(app).state());
+    if app.settings_page.filled.get(&field) == Some(&text) {
+        return Ok(());
+    }
+    if field == Field::Nickname {
+        take_nickname(app, &text)?;
+    } else {
+        let Some(index) = selected_server(app) else {
+            return Ok(());
+        };
+        match field {
+            Field::ServerName => {
+                let taken = name_problem(&app.settings.servers, index, &text);
+                if let Some(key) = taken {
+                    return Err(t!(key));
+                }
+                // The default follows its entry's rename.
+                if app.settings.servers[index].name == app.settings.server {
+                    app.settings.server.clone_from(&text);
+                }
+                app.settings.servers[index].name.clone_from(&text);
+            }
+            Field::ServerIp | Field::ServerPort => {
+                let s = surface(app).state();
+                app.settings.servers[index].address =
+                    join_address(&s.get_server_ip(), &s.get_server_port());
+            }
+            Field::ServerInvite => {
+                if !app.settings.servers[index].set_invite_input(&text) {
+                    return Err(t!("error-invite-code-malformed"));
+                }
+            }
+            Field::ServerIdentity => {
+                app.settings.servers[index].fingerprint =
+                    pin_in(&text).map_err(|()| t!("server-fingerprint-error"))?;
+            }
+            Field::Nickname => {}
+        }
+        push_server_rows(app);
+        app.push_connect_servers();
+    }
+    let usable = field.usable(&text);
+    app.settings_page.filled.insert(field, text);
+    app.save_soon();
+    match field {
+        Field::ServerIp if !usable => Err(t!("server-ip-error")),
+        Field::ServerPort if !usable => Err(t!("server-port-error")),
+        _ => Ok(()),
     }
 }
 
-/// The page picked a microphone or an output.
-fn note_devices_picked(app: &mut AppState) {
-    if let Some(opened) = &mut app.settings_opened {
-        opened.devices_picked = true;
+fn take_nickname(app: &mut AppState, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err(t!("nickname-error"));
+    }
+    app.settings.user.nickname = text.to_string();
+    surface(app)
+        .state()
+        .set_initial(app_core::roster::initial_of(text).into());
+    // The connect screen shows the same name.
+    app.main.global::<State>().set_nickname(text.into());
+    // Connected, the server renames us for everyone or says why not
+    // (`nickname_refused`).
+    if app.session_name().is_some_and(|current| current != text) {
+        app.request_rename(text.to_string());
+    }
+    Ok(())
+}
+
+/// Why a server cannot be called `name`: the key of what to do instead.
+/// Two of one name would not do: the default is found by it.
+fn name_problem(servers: &[ServerEntry], index: usize, name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("server-name-error-empty");
+    }
+    servers
+        .iter()
+        .enumerate()
+        .any(|(i, s)| i != index && s.name == name)
+        .then_some("server-name-error-taken")
+}
+
+/// An address as the connection reads it: a v6 one in brackets, or not.
+fn ip_usable(text: &str) -> bool {
+    text.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+}
+
+fn port_usable(text: &str) -> bool {
+    text.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// The identity in a bare fingerprint or a server's whole address line
+/// (`host:port#SHA256:…`); `None` for an empty field.
+fn pin_in(text: &str) -> Result<Option<String>, ()> {
+    let pin = text.rsplit_once('#').map_or(text, |(_, pin)| pin).trim();
+    if pin.is_empty() {
+        return Ok(None);
+    }
+    match pin.parse::<transport::Fingerprint>() {
+        Ok(_) => Ok(Some(pin.to_string())),
+        Err(_) => Err(()),
     }
 }
 
-/// The Stream tab changed a share setting (`AppState::stream_edited`).
-pub(crate) fn note_stream_edited(app: &mut AppState) {
-    if let Some(opened) = &mut app.settings_opened {
-        opened.stream_edited = true;
+/// Take every field as it stands, saying nothing about what cannot be
+/// used: the page, or the app, is going, or another server is about to
+/// fill them.
+pub(crate) fn take_fields(app: &mut AppState) {
+    if surface(app).open() {
+        for field in Field::ALL {
+            let _ = take(app, field);
+        }
+    }
+}
+
+/// The server would not have the nickname: said where it was typed, if
+/// that is still on screen.
+pub(crate) fn nickname_refused(app: &AppState, why: &str) {
+    if surface(app).open() {
+        Field::Nickname.set_error(&surface(app).state(), why);
     }
 }
 
@@ -199,20 +319,21 @@ fn route_label(name: &str) -> String {
     }
 }
 
-/// Nav index of the Servers tab (Profile 0, General 1, Audio 2,
+/// The number of the Servers tab (Profile 0, General 1, Audio 2,
 /// Sounds 3, Keyboard 4, Servers 5, Credits 6, About 7, Debug 8,
-/// Licenses 9, Stream 10, Camera 11 — numbered as added, ordered by the
-/// nav) —
-/// the connect view's pencil jumps here. Mirrors the `NavItem`s in
-/// settings.slint.
+/// Licenses 9, Stream 10, Camera 11, Appearance 12 — numbered as added,
+/// ordered by the list): the connect view's pencil jumps here. Mirrors
+/// the entries of `SettingsPanel` in settings.slint.
 pub const TAB_SERVERS: i32 = 5;
-/// Nav index of the Audio tab, whose meters the settings timer drives.
-const TAB_AUDIO: i32 = 2;
-/// Nav index of the Debug tab, whose log view the settings timer
+/// The number of the Audio tab, whose meters the settings timer drives.
+pub(crate) const TAB_AUDIO: i32 = 2;
+/// The number of the Debug tab, whose log view the settings timer
 /// refreshes while it shows.
 const TAB_DEBUG: i32 = 8;
 const TAB_LICENSES: i32 = 9;
-/// Nav index of the Camera tab (1.5), whose preview runs only while it
+/// The number of the Stream tab, which the encoder's error opens.
+pub(crate) const TAB_STREAM: i32 = 10;
+/// The number of the Camera tab (1.5), whose preview runs only while it
 /// shows.
 const TAB_CAMERA: i32 = 11;
 
@@ -268,6 +389,27 @@ pub const NAME_COLORS: [u32; 16] = [
 /// The theme's gold: on the palette only for admins, since the server
 /// refuses the band to anyone else (spec §7.1).
 pub const GOLD: u32 = 0x00E5_C158;
+
+/// The Fluent keys of [`NAME_COLORS`] and [`GOLD`], in their order.
+const NAME_COLOR_KEYS: [&str; NAME_COLORS.len() + 1] = [
+    "color-red",
+    "color-orange",
+    "color-coral",
+    "color-lime",
+    "color-green",
+    "color-emerald",
+    "color-teal",
+    "color-sky",
+    "color-blue",
+    "color-indigo",
+    "color-violet",
+    "color-orchid",
+    "color-pink",
+    "color-sage",
+    "color-silver",
+    "color-white",
+    "color-gold",
+];
 
 /// The palette this session may pick from.
 fn palette(app: &AppState) -> Vec<u32> {
@@ -358,7 +500,7 @@ fn saved_quality(settings: &Settings) -> video::Quality {
 /// The Stream tab's encoder labels, in `EncoderPreference::ALL` order.
 fn encoder_label(preference: video::EncoderPreference) -> String {
     match preference {
-        video::EncoderPreference::Auto => t!("stream-encoder-auto"),
+        video::EncoderPreference::Auto => t!("automatic"),
         video::EncoderPreference::Hardware => t!("stream-encoder-gpu"),
         video::EncoderPreference::Software => t!("stream-encoder-cpu"),
     }
@@ -410,7 +552,36 @@ fn push_server_rows(app: &AppState) {
             is_default: i == default_pos,
         })
         .collect();
-    sf.state().set_servers(ModelRc::new(VecModel::from(rows)));
+    let s = sf.state();
+    s.set_servers(ModelRc::new(VecModel::from(rows)));
+    s.set_server_removed(
+        app.settings_page
+            .removed
+            .last()
+            .map(|r| t!("server-removed", "name" => r.entry.name.as_str()))
+            .unwrap_or_default()
+            .into(),
+    );
+}
+
+/// `base`, or `base 2`, `base 3`… where a server has that name already.
+fn free_name(servers: &[ServerEntry], base: &str) -> String {
+    std::iter::once(base.to_string())
+        .chain((2u32..).map(|n| format!("{base} {n}")))
+        .find(|name| !servers.iter().any(|s| s.name == *name))
+        .expect("the numbers do not run out")
+}
+
+/// `key`, and where the key before the last one is: Undo reaches one.
+fn identity_line(key: &str) -> String {
+    match client::config::older_client_key() {
+        Some(older) => t!(
+            "identity-older-kept",
+            "done" => t!(key),
+            "file" => older.display().to_string()
+        ),
+        None => t!(key),
+    }
 }
 
 /// One line under the identity buttons: what just happened.
@@ -467,12 +638,11 @@ pub fn refresh_role_line(app: &AppState) {
 
 /// The Profile tab's server sections (1.2): who this account blocked
 /// on the connected server, and deleting the account there. Shown only
-/// on a server that takes them.
+/// while connected.
 pub fn refresh_safety(app: &AppState) {
     let sf = surface(app);
     let s = sf.state();
-    let on = app.connected && app.session.safety.on;
-    s.set_safety(on);
+    s.set_safety(app.connected);
     let mut rows: Vec<BlockedRow> = app
         .session
         .safety
@@ -486,14 +656,14 @@ pub fn refresh_safety(app: &AppState) {
     rows.sort_by_key(|r| r.name.to_lowercase());
     s.set_blocked(ModelRc::new(VecModel::from(rows)));
     s.set_account_server(
-        if on {
+        if app.connected {
             t!("account-delete-lead", "server" => app.server_name.as_str())
         } else {
             String::new()
         }
         .into(),
     );
-    if !on {
+    if !app.connected {
         s.set_account_delete_armed(false);
         s.set_account_status("".into());
     }
@@ -526,7 +696,7 @@ pub fn refresh_identity(app: &AppState) {
 }
 
 /// Fill the editor fields from the selected entry.
-fn fill_server_editor(app: &AppState) {
+fn fill_server_editor(app: &mut AppState) {
     let sf = surface(app);
     let s = sf.state();
     let entry = selected_server(app).and_then(|i| app.settings.servers.get(i));
@@ -546,11 +716,19 @@ fn fill_server_editor(app: &AppState) {
             .unwrap_or("")
             .into(),
     );
+    let mut filled = Vec::new();
+    for field in Field::ALL {
+        if field != Field::Nickname {
+            field.set_error(&s, "");
+            filled.push((field, field.text(&s)));
+        }
+    }
+    app.settings_page.filled.extend(filled);
 }
 
 /// Refresh the Servers tab (rows + editor) after an external change —
 /// the connect view's dropdown pick or an invite code used.
-pub fn refresh_servers(app: &AppState) {
+pub fn refresh_servers(app: &mut AppState) {
     push_server_rows(app);
     fill_server_editor(app);
 }
@@ -560,8 +738,8 @@ fn action_label(action: BindableAction) -> String {
     match action {
         BindableAction::ToggleMute => t!("action-toggle-mute"),
         BindableAction::ToggleDeafen => t!("action-toggle-deafen"),
-        BindableAction::ToggleScreenShare => t!("action-toggle-share"),
-        BindableAction::PushToTalk => t!("action-push-to-talk"),
+        BindableAction::ToggleScreenShare => t!("share-screen"),
+        BindableAction::PushToTalk => t!("push-to-talk"),
     }
 }
 
@@ -578,9 +756,7 @@ fn format_sensitivity(threshold: f32) -> String {
     } else {
         t!("sensitivity-very-low")
     };
-    t!("audio-sensitivity-line",
-        "name" => level,
-        "threshold" => format!("{threshold:.3}"))
+    t!("audio-sensitivity-line", "name" => level)
 }
 
 /// Open the Settings page where it was left.
@@ -592,12 +768,14 @@ pub fn open(app: &mut AppState) {
 pub fn open_on(app: &mut AppState, tab: Option<i32>) {
     // One page at a time: the admin panel's (`adminui`) gives way.
     crate::adminui::close(app);
-    // What Close goes back to: taken when the page opens, not when it
-    // is asked for again while open (the connect view's pencil).
-    if app.settings_opened.is_none() {
-        app.settings_opened = Some(OpenedWith::now(app));
-    }
     populate(app);
+    // What the last visit was told is not about this one. An Undo that
+    // still stands keeps its line.
+    let s = surface(app).state();
+    s.set_debug_status("".into());
+    if !s.get_identity_undo() {
+        s.set_identity_status("".into());
+    }
     start_meter_timer(app);
 
     let sf = surface(app);
@@ -605,8 +783,7 @@ pub fn open_on(app: &mut AppState, tab: Option<i32>) {
     if let Some(tab) = tab {
         sf.set_tab(tab);
     }
-    // Reopened on the Camera tab: its lists, as a tab change gets them
-    // (P3-16).
+    // Reopened on the Camera tab: its lists, as a tab change gets them.
     if surface(app).tab() == TAB_CAMERA {
         refresh_cameras(app);
     }
@@ -622,22 +799,13 @@ pub(crate) fn wire_page(main: &MainWindow) {
     wire(SettingsSurface(main));
 }
 
-/// Close the page if it is open: another page is taking the window.
-/// Only Save and close keeps what the page changed, so this does what
-/// its Close does.
-pub(crate) fn close_if_open(app: &mut AppState) {
-    if app.main.global::<State>().get_settings_open() {
-        discard_and_close(app);
-    }
-}
-
 /// The page's plain switches, one row each: the `SettingsState`
 /// setter, the `SettingsLogic` handler, and the field of `Settings`
 /// both stand for (then what to refresh, where a change shows at
 /// once). `populate` and `wire` each expand the table, so a switch
 /// cannot be shown from one field and saved into another, and a new
 /// one is a line here — it was a setter in one function and a closure
-/// 350 lines further down (review P3-35).
+/// 350 lines further down.
 macro_rules! switches {
     ($apply:ident) => {
         $apply! {
@@ -655,8 +823,8 @@ macro_rules! switches {
             set_notify_first_join, on_notify_first_join_changed => notifications.first_join;
             set_show_timestamps, on_show_timestamps_changed => ui.show_timestamps, push_ui_prefs;
             set_compact_rows, on_compact_rows_changed => ui.compact_rows, push_ui_prefs;
-            set_stream_pointer, on_stream_pointer_changed => share.pointer, stream_edited;
-            set_stream_gpu_priority, on_stream_gpu_priority_changed => share.gpu_priority, stream_edited;
+            set_stream_pointer, on_stream_pointer_changed => share.pointer, apply_share_live;
+            set_stream_gpu_priority, on_stream_gpu_priority_changed => share.gpu_priority, apply_share_live;
             set_camera_mirror, on_camera_mirror_changed => camera.mirror, camera_options_changed;
             set_send_telemetry, on_send_telemetry_changed => privacy.send_telemetry, apply_telemetry_pref;
         }
@@ -680,14 +848,38 @@ pub fn populate(app: &mut AppState) {
         .map_or(0, |i| i + 1);
     s.set_languages(ModelRc::new(VecModel::from(langs)));
     s.set_language_index(i32::try_from(lang_index).unwrap_or(0));
-    s.set_identity_status("".into());
-    s.set_identity_undo(false);
     s.set_account_delete_armed(false);
     s.set_account_status("".into());
     refresh_identity(app);
     refresh_safety(app);
 
-    // General: text size, sounds, where the files are.
+    // Appearance. The theme's own highlight goes by the theme's name.
+    let theme_name = |theme: Theme| match theme {
+        Theme::Graphite => t!("theme-graphite"),
+        Theme::Black => t!("theme-black"),
+    };
+    let themes: Vec<slint::SharedString> =
+        Theme::ALL.iter().map(|t| theme_name(*t).into()).collect();
+    s.set_themes(ModelRc::new(VecModel::from(themes)));
+    let at = Theme::ALL.iter().position(|t| *t == settings.ui.theme);
+    s.set_theme_index(at.and_then(|i| i32::try_from(i).ok()).unwrap_or(0));
+    let highlights: Vec<slint::SharedString> = Highlight::ALL
+        .iter()
+        .map(|h| {
+            match h {
+                Highlight::Own => theme_name(settings.ui.theme),
+                Highlight::Cobalt => t!("highlight-cobalt"),
+                Highlight::Violet => t!("color-violet"),
+                Highlight::Cyan => t!("highlight-cyan"),
+            }
+            .into()
+        })
+        .collect();
+    s.set_highlights(ModelRc::new(VecModel::from(highlights)));
+    let at = Highlight::ALL
+        .iter()
+        .position(|h| *h == settings.ui.highlight);
+    s.set_highlight_index(at.and_then(|i| i32::try_from(i).ok()).unwrap_or(0));
     let sizes: Vec<slint::SharedString> = TEXT_SIZES.iter().map(|(k, _)| t!(k).into()).collect();
     s.set_text_sizes(ModelRc::new(VecModel::from(sizes)));
     let size_index = TEXT_SIZES
@@ -702,14 +894,7 @@ pub fn populate(app: &mut AppState) {
         .position(|(_, v)| *v == settings.logging.level)
         .unwrap_or(2);
     s.set_log_level_index(i32::try_from(level_index).unwrap_or(2));
-    s.set_config_path(
-        client::config::settings_file_path()
-            .display()
-            .to_string()
-            .into(),
-    );
-    // Debug: what the last send or clear said belongs to that visit.
-    s.set_debug_status("".into());
+    s.set_config_line(config_line().into());
     refresh_log(app);
     // Startup / sounds / chat: the switches, each from its field.
     macro_rules! show {
@@ -774,11 +959,11 @@ pub fn populate(app: &mut AppState) {
     let modes: Vec<slint::SharedString> = if app::SINGLE_WINDOW_HOST {
         vec![t!("audio-vad").into()]
     } else {
-        vec![t!("audio-vad").into(), t!("audio-ptt").into()]
+        vec![t!("audio-vad").into(), t!("push-to-talk").into()]
     };
     s.set_transmission_modes(ModelRc::new(VecModel::from(modes)));
     s.set_transmission_index(i32::from(settings.audio.push_to_talk));
-    s.set_ptt_bind(settings.bind_for(BindableAction::PushToTalk).into());
+    s.set_transmission_hint(transmission_hint(settings).into());
     // macOS without the Accessibility permission: the Keyboard tab
     // says what that costs and offers the prompt.
     s.set_keybinds_need_access(!crate::hotkeys::access_granted());
@@ -810,6 +995,7 @@ pub fn populate(app: &mut AppState) {
         })
         .collect();
     s.set_name_colors(ModelRc::new(VecModel::from(colors)));
+    s.set_name_color_names(color_names());
     s.set_name_color_index(
         settings
             .profile
@@ -834,6 +1020,8 @@ pub fn populate(app: &mut AppState) {
     s.set_avatar(app.own_avatar.clone().unwrap_or_default());
     refresh_role_line(app);
 
+    let nickname = Field::Nickname.text(&s);
+    Field::Nickname.set_error(&s, "");
     // Servers tab: rows + editor, selection starting on the default.
     let default_pos = app
         .settings
@@ -843,8 +1031,12 @@ pub fn populate(app: &mut AppState) {
         .unwrap_or(0);
     s.set_server_index(i32::try_from(default_pos).unwrap_or(0));
     push_server_rows(app);
+    app.settings_page.filled.insert(Field::Nickname, nickname);
     fill_server_editor(app);
 
+    let sf = surface(app);
+    let s = sf.state();
+    let settings = &app.settings;
     s.set_input_gain(settings.audio.input.gain);
     s.set_output_gain(settings.audio.output.gain);
     s.set_gate_threshold(settings.audio.gate_threshold);
@@ -869,27 +1061,19 @@ pub fn populate(app: &mut AppState) {
     set_credits(&s);
     set_about(&s);
     // The licence list (hundreds of rows) when its tab shows, not on
-    // every open (review 2026-10, P3-10).
+    // every open.
     if sf.tab() == TAB_LICENSES {
         set_licenses(&s);
     }
 
-    // The device poll's lists, when it has run: enumerating again here
-    // was a round trip to every driver on the UI thread at each open
-    // (P3-10).
+    // The device poll's lists: enumerating again here was a round trip
+    // to every driver on the UI thread at each open. Before the
+    // poll's first look they are empty, and it fills the pickers.
     let names = |devices: &[(String, bool)]| devices.iter().map(|(n, _)| n.clone()).collect();
-    let (inputs, outputs) =
-        if app.last_input_devices.is_empty() && app.last_output_devices.is_empty() {
-            (
-                names(&audio::VoiceChat::list_input_devices().unwrap_or_default()),
-                names(&audio::VoiceChat::list_output_devices().unwrap_or_default()),
-            )
-        } else {
-            (
-                names(&app.last_input_devices),
-                names(&app.last_output_devices),
-            )
-        };
+    let (inputs, outputs) = (
+        names(&app.last_input_devices),
+        names(&app.last_output_devices),
+    );
     refresh_devices(app, inputs, outputs);
 }
 
@@ -913,7 +1097,7 @@ fn push_stream_frame_rates(s: &SettingsState, quality: video::Quality) {
 /// kept: a pick is an index into the list on screen. Resolving it
 /// against a fresh enumeration, as before, picked the neighbour of the
 /// device the user clicked once something had been plugged in with
-/// Settings open (review P3-35).
+/// Settings open.
 pub fn refresh_devices(app: &mut AppState, inputs: Vec<String>, outputs: Vec<String>) {
     let sf = surface(app);
     let s = sf.state();
@@ -927,7 +1111,7 @@ pub fn refresh_devices(app: &mut AppState, inputs: Vec<String>, outputs: Vec<Str
     // first, the built-in ones in the user's language. The setting
     // keeps the engine's names; only the shown text changes.
     let output_model: Vec<slint::SharedString> = if app::SINGLE_WINDOW_HOST {
-        std::iter::once(t!("audio-route-auto").into())
+        std::iter::once(t!("automatic").into())
             .chain(outputs.iter().map(|n| route_label(n).into()))
             .collect()
     } else {
@@ -959,11 +1143,14 @@ fn wire(sf: SettingsSurface<'_>) {
 
     logic.on_language_selected(|index| {
         app::with_current(move |app| {
+            // Filling the page again writes over its fields.
+            take_fields(app);
             let lang = usize::try_from(index - 1)
                 .ok()
                 .and_then(|i| i18n::LOCALES.get(i))
                 .map(|l| l.code.to_string());
             app.set_language(lang);
+            app.save_soon();
             // Re-fill the labels the page builds itself (fill_tr covers the
             // Tr global; populate refreshes localized rows here).
             populate(app);
@@ -971,28 +1158,33 @@ fn wire(sf: SettingsSurface<'_>) {
     });
 
     // ── Profile (spec §7.1) ──────────────────────────────────────
-    logic.on_nickname_edited(|text| {
+    logic.on_field_done(|field| {
         app::with_current(move |app| {
-            app.settings.user.nickname = text.to_string();
-            let sf = surface(app);
-            sf.state()
-                .set_initial(app_core::roster::initial_of(&text).into());
-            // The connect screen shows the same name.
-            app.main
-                .global::<ui::State>()
-                .set_nickname(text.as_str().into());
+            let field = Field::of(field);
+            let s = surface(app).state();
+            let text = field.text(&s);
+            if app.settings_page.filled.get(&field) == Some(&text) {
+                // What is stored already. An address may be stored half
+                // typed, and keeps what was said about it.
+                if field.usable(&text) {
+                    field.set_error(&s, "");
+                }
+                return;
+            }
+            let said = take(app, field).err().unwrap_or_default();
+            field.set_error(&surface(app).state(), &said);
         });
     });
-    // Look edits apply locally at once and reach the server together
-    // on Save & close (one `SetProfile`, not one per click: the
-    // server allows one change per 30 s).
+    // Look edits apply here at once, and reach the server together once
+    // they pause (`profile_changed`).
     logic.on_name_color_selected(|index| {
         app::with_current(move |app| {
             let palette = palette(app);
             app.settings.profile.name_color = usize::try_from(index)
                 .ok()
                 .and_then(|i| palette.get(i).copied());
-            app.profile_dirty = true;
+            app.profile_changed();
+            app.save_soon();
             app.update_user_list();
             app.refresh_own_rows();
         });
@@ -1004,7 +1196,8 @@ fn wire(sf: SettingsSurface<'_>) {
                 2 => client::config::NameStyle::Italic,
                 _ => client::config::NameStyle::Normal,
             };
-            app.profile_dirty = true;
+            app.profile_changed();
+            app.save_soon();
             app.update_user_list();
             app.refresh_own_rows();
         });
@@ -1035,12 +1228,16 @@ fn wire(sf: SettingsSurface<'_>) {
                     Ok(()) => {
                         app.settings.profile.avatar = true;
                         refresh_avatar(app);
-                        // A new picture is a new hash: uploaded on
-                        // Save & close, then the profile points at it.
+                        // A new picture is a new hash: uploaded, then
+                        // the profile points at it.
                         app.forget_avatar_blob();
-                        app.profile_dirty = true;
+                        app.profile_changed();
+                        app.save_soon();
                     }
-                    Err(e) => app.show_error(&t!("profile-avatar-error", "error" => e.as_str())),
+                    Err(e) => {
+                        log::warn!("profile picture: {e}");
+                        app.show_error(&t!("profile-avatar-error"));
+                    }
                 });
             });
         });
@@ -1051,11 +1248,28 @@ fn wire(sf: SettingsSurface<'_>) {
             let _ = std::fs::remove_file(client::config::avatar_path());
             refresh_avatar(app);
             app.forget_avatar_blob();
-            app.profile_dirty = true;
+            app.profile_changed();
+            app.save_soon();
         });
     });
 
-    // ── General ──────────────────────────────────────────────────
+    // ── Appearance ───────────────────────────────────────────────
+    logic.on_theme_selected(|index| {
+        app::with_current(move |app| {
+            app.settings.ui.theme = at_index(&Theme::ALL, index);
+            app.apply_look();
+            app.save_soon();
+            // The theme's own highlight has the theme's name.
+            populate(app);
+        });
+    });
+    logic.on_highlight_selected(|index| {
+        app::with_current(move |app| {
+            app.settings.ui.highlight = at_index(&Highlight::ALL, index);
+            app.apply_look();
+            app.save_soon();
+        });
+    });
     logic.on_text_size_selected(|index| {
         app::with_current(move |app| {
             let scale = usize::try_from(index)
@@ -1063,7 +1277,8 @@ fn wire(sf: SettingsSurface<'_>) {
                 .and_then(|i| TEXT_SIZES.get(i))
                 .map_or(1.0, |(_, scale)| *scale);
             app.settings.ui.text_scale = scale;
-            app.apply_text_scale();
+            app.apply_look();
+            app.save_soon();
         });
     });
     logic.on_log_level_selected(|index| {
@@ -1074,6 +1289,7 @@ fn wire(sf: SettingsSurface<'_>) {
                 .map_or("info", |(_, v)| *v);
             app.settings.logging.level = level.to_string();
             app::apply_log_level(&app.settings);
+            app.save_soon();
             log::info!("log level set to {level}");
         });
     });
@@ -1101,9 +1317,19 @@ fn wire(sf: SettingsSurface<'_>) {
     });
     logic.on_clear_log(|| {
         app::with_current(|app| {
-            let status = clear_log();
-            let sf = surface(app);
-            sf.state().set_debug_status(status.into());
+            let s = surface(app).state();
+            let status = clear_log(s.get_log_undo());
+            s.set_log_undo(s.get_log_undo() || status.is_none());
+            s.set_debug_status(status.unwrap_or_default().into());
+            refresh_log(app);
+        });
+    });
+    logic.on_restore_log(|| {
+        app::with_current(|app| {
+            let status = restore_log();
+            let s = surface(app).state();
+            s.set_log_undo(false);
+            s.set_debug_status(status.into());
             refresh_log(app);
         });
     });
@@ -1116,6 +1342,7 @@ fn wire(sf: SettingsSurface<'_>) {
                     app::with_current(move |app| {
                         app.settings.$($field).+ = on;
                         $( app.$then(); )?
+                        app.save_soon();
                     });
                 });
             )*
@@ -1130,6 +1357,7 @@ fn wire(sf: SettingsSurface<'_>) {
                 .ok()
                 .and_then(|i| i.checked_sub(1))
                 .and_then(|i| names.get(i).cloned());
+            app.save_soon();
             // Its sizes, for the quality list.
             probe_camera(app);
             // What is open now reopens on the new camera.
@@ -1146,6 +1374,7 @@ fn wire(sf: SettingsSurface<'_>) {
             if let Some(q) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
                 app.settings.camera.quality = q.key().to_string();
                 app.camera_options_changed();
+                app.save_soon();
             }
         });
     });
@@ -1167,6 +1396,7 @@ fn wire(sf: SettingsSurface<'_>) {
         app::with_current(move |app| {
             if let Some((_, kb)) = usize::try_from(index).ok().and_then(|i| IMAGE_SIZES.get(i)) {
                 app.settings.ui.image_max_kb = *kb;
+                app.save_soon();
             }
         });
     });
@@ -1184,7 +1414,8 @@ fn wire(sf: SettingsSurface<'_>) {
             let quality = stream_quality(height, saved_quality(&app.settings).fps());
             app.settings.share.quality = quality.key().to_string();
             push_stream_frame_rates(&surface(app).state(), quality);
-            app.stream_edited();
+            app.apply_share_live();
+            app.save_soon();
         });
     });
     logic.on_stream_frame_rate_selected(|index| {
@@ -1197,13 +1428,15 @@ fn wire(sf: SettingsSurface<'_>) {
                 return;
             };
             app.settings.share.quality = stream_quality(current.height(), fps).key().to_string();
-            app.stream_edited();
+            app.apply_share_live();
+            app.save_soon();
         });
     });
     logic.on_stream_visibility_selected(|index| {
         app::with_current(move |app| {
             app.settings.share.everyone = index == 1;
-            app.stream_edited();
+            app.apply_share_live();
+            app.save_soon();
         });
     });
     logic.on_stream_encoder_selected(|index| {
@@ -1214,7 +1447,8 @@ fn wire(sf: SettingsSurface<'_>) {
                 .copied()
                 .unwrap_or_default();
             app.settings.share.encoder = preference.key().to_string();
-            app.stream_edited();
+            app.apply_share_live();
+            app.save_soon();
         });
     });
     logic.on_transmission_selected(|index| {
@@ -1222,6 +1456,10 @@ fn wire(sf: SettingsSurface<'_>) {
             app.settings.audio.push_to_talk = index == 1 && !app::SINGLE_WINDOW_HOST;
             app.apply_push_to_talk();
             app.refresh_hotkeys();
+            surface(app)
+                .state()
+                .set_transmission_hint(transmission_hint(&app.settings).into());
+            app.save_soon();
         });
     });
     logic.on_open_sound_settings(|| {
@@ -1229,12 +1467,13 @@ fn wire(sf: SettingsSurface<'_>) {
             log::warn!("sound settings: {e}");
         }
     });
-    // The one place the system's prompt comes from (review P2-30).
+    // The one place the system's prompt comes from.
     logic.on_ask_keybind_access(crate::hotkeys::ask_for_access);
     logic.on_aec_selected(|index| {
         app::with_current(move |app| {
             let mode = audio::AecMode::from_index(usize::try_from(index).unwrap_or(0));
             app.settings.audio.echo_cancellation = mode;
+            app.save_soon();
             app.voice_tx()
                 .send(VoiceControl::SetEchoCancellation(mode))
                 .ok();
@@ -1242,14 +1481,11 @@ fn wire(sf: SettingsSurface<'_>) {
     });
 
     // ── Servers tab ─────────────────────────────────────────────
-    logic.on_server_selected(|_index| {
-        // The row click already wrote SettingsState.server-index.
-        app::with_current(|app| fill_server_editor(app));
-    });
+    logic.on_server_selected(|index| app::with_current(move |app| select_server(app, index)));
 
     logic.on_server_set_default(|index| {
         app::with_current(move |app| {
-            note_servers_edited(app);
+            select_server(app, index);
             if let Some(entry) = usize::try_from(index)
                 .ok()
                 .and_then(|i| app.settings.servers.get(i))
@@ -1265,15 +1501,8 @@ fn wire(sf: SettingsSurface<'_>) {
 
     logic.on_server_add(|| {
         app::with_current(|app| {
-            note_servers_edited(app);
-            // Unique display name: "New server", "New server 2", …
-            let base = t!("server-new-name");
-            let mut name = base.clone();
-            let mut n = 1u32;
-            while app.settings.servers.iter().any(|s| s.name == name) {
-                n += 1;
-                name = format!("{base} {n}");
-            }
+            take_fields(app);
+            let name = free_name(&app.settings.servers, &t!("server-new-name"));
             app.settings.servers.push(ServerEntry {
                 name,
                 address: String::new(),
@@ -1294,7 +1523,7 @@ fn wire(sf: SettingsSurface<'_>) {
 
     logic.on_server_remove(|| {
         app::with_current(|app| {
-            note_servers_edited(app);
+            take_fields(app);
             // Never below one entry — connect needs a server to point at.
             if app.settings.servers.len() <= 1 {
                 return;
@@ -1302,10 +1531,17 @@ fn wire(sf: SettingsSurface<'_>) {
             let Some(index) = selected_server(app) else {
                 return;
             };
-            let removed = app.settings.servers.remove(index);
-            if app.settings.server == removed.name {
-                app.settings.server = app.settings.servers[0].name.clone();
-            }
+            let entry = app.settings.servers.remove(index);
+            let stood_in = (app.settings.server == entry.name).then(|| {
+                let next = app.settings.servers[0].name.clone();
+                app.settings.server.clone_from(&next);
+                next
+            });
+            app.settings_page.removed.push(RemovedServer {
+                index,
+                entry,
+                stood_in,
+            });
             app.settings.normalize_servers();
             app.save_settings();
             let sf = surface(app);
@@ -1318,64 +1554,26 @@ fn wire(sf: SettingsSurface<'_>) {
         });
     });
 
-    logic.on_server_name_edited(|text| {
-        app::with_current(move |app| {
-            note_servers_edited(app);
-            let Some(index) = selected_server(app) else {
+    logic.on_server_restore(|| {
+        app::with_current(|app| {
+            take_fields(app);
+            let Some(mut back) = app.settings_page.removed.pop() else {
                 return;
             };
-            let was_default = app
-                .settings
-                .servers
-                .iter()
-                .position(|s| s.name == app.settings.server)
-                == Some(index);
-            let name = text.trim().to_string();
-            if was_default {
-                // The default pointer follows its entry's rename.
-                app.settings.server = name.clone();
+            // One added since may have taken the name.
+            back.entry.name = free_name(&app.settings.servers, &back.entry.name);
+            if back.stood_in.as_ref() == Some(&app.settings.server) {
+                app.settings.server.clone_from(&back.entry.name);
             }
-            app.settings.servers[index].name = name;
-            // Rows only — rewriting the editor's text property while
-            // the user types would fight the caret.
+            let index = back.index.min(app.settings.servers.len());
+            app.settings.servers.insert(index, back.entry);
+            app.save_settings();
+            surface(app)
+                .state()
+                .set_server_index(i32::try_from(index).unwrap_or(0));
             push_server_rows(app);
+            fill_server_editor(app);
             app.push_connect_servers();
-        });
-    });
-
-    logic.on_server_ip_edited(|_| {
-        app::with_current(update_selected_address);
-    });
-    logic.on_server_port_edited(|_| {
-        app::with_current(update_selected_address);
-    });
-
-    logic.on_server_fingerprint_edited(|text| {
-        app::with_current(move |app| {
-            note_servers_edited(app);
-            let Some(index) = selected_server(app) else {
-                return;
-            };
-            // Accept a bare fingerprint or a whole invite string
-            // (`host:port#SHA256:…`); only a well-formed pin is kept.
-            let trimmed = text.trim();
-            let pin = trimmed
-                .rsplit_once('#')
-                .map_or(trimmed, |(_, fp)| fp)
-                .trim();
-            let valid = pin.parse::<transport::Fingerprint>().is_ok();
-            app.settings.servers[index].fingerprint = valid.then(|| pin.to_string());
-        });
-    });
-    logic.on_server_invite_edited(|text| {
-        app::with_current(move |app| {
-            note_servers_edited(app);
-            let Some(index) = selected_server(app) else {
-                return;
-            };
-            // A code or a whole link; anything else leaves the stored
-            // code alone until the field reads as one.
-            app.settings.servers[index].set_invite_input(&text);
         });
     });
 
@@ -1395,7 +1593,7 @@ fn wire(sf: SettingsSurface<'_>) {
                     Ok(saved) => {
                         set_identity_status(app, &t!("file-saved", "path" => saved.shown.as_str()));
                     }
-                    Err(e) => app.show_error(&e),
+                    Err(e) => identity_failed(app, &e),
                 }
             });
             return;
@@ -1404,7 +1602,7 @@ fn wire(sf: SettingsSurface<'_>) {
             let _ = slint::invoke_from_event_loop(move || {
                 app::with_current(move |app| match client::config::export_client_key(&path) {
                     Ok(()) => set_identity_status(app, &t!("identity-exported")),
-                    Err(e) => app.show_error(&e),
+                    Err(e) => identity_failed(app, &e),
                 });
             });
         });
@@ -1415,11 +1613,11 @@ fn wire(sf: SettingsSurface<'_>) {
                 app::with_current(move |app| match client::config::import_client_key(&path) {
                     Ok(key) => {
                         app.client_key = Some(key);
-                        set_identity_status(app, &t!("identity-imported"));
+                        set_identity_status(app, &identity_line("identity-imported"));
                         surface(app).state().set_identity_undo(true);
                         refresh_identity(app);
                     }
-                    Err(e) => app.show_error(&e),
+                    Err(e) => identity_failed(app, &e),
                 });
             });
         });
@@ -1430,11 +1628,11 @@ fn wire(sf: SettingsSurface<'_>) {
         app::with_current(|app| match client::config::regenerate_client_key() {
             Ok(key) => {
                 app.client_key = Some(key);
-                set_identity_status(app, &t!("identity-regenerated"));
+                set_identity_status(app, &identity_line("identity-regenerated"));
                 surface(app).state().set_identity_undo(true);
                 refresh_identity(app);
             }
-            Err(e) => app.show_error(&e),
+            Err(e) => identity_failed(app, &e),
         });
     });
     logic.on_identity_undo(|| {
@@ -1445,7 +1643,7 @@ fn wire(sf: SettingsSurface<'_>) {
                 surface(app).state().set_identity_undo(false);
                 refresh_identity(app);
             }
-            Err(e) => app.show_error(&e),
+            Err(e) => identity_failed(app, &e),
         });
     });
     // ── This server (1.2): unblock, delete the account ────────────
@@ -1480,14 +1678,12 @@ fn wire(sf: SettingsSurface<'_>) {
     logic.on_input_device_selected(|index| {
         app::with_current(move |app| {
             let device = device_at(&app.picker_inputs, index);
-            note_devices_picked(app);
             app.set_input_device(device);
         });
     });
     logic.on_output_device_selected(|index| {
         app::with_current(move |app| {
             let device = device_at(&app.picker_outputs, index);
-            note_devices_picked(app);
             app.set_output_device(device);
         });
     });
@@ -1495,11 +1691,15 @@ fn wire(sf: SettingsSurface<'_>) {
     logic.on_input_gain_changed(|gain| {
         app::with_current(move |app| {
             app.settings.audio.input.gain = gain;
+            app.save_soon();
             app.voice_tx().send(VoiceControl::SetInputGain(gain)).ok();
         });
     });
     logic.on_tab_shown(|| {
         app::with_current(|app| {
+            // The section before this one may have gone with a field that
+            // still had the keyboard.
+            take_fields(app);
             let sf = surface(app);
             if sf.tab() == TAB_LICENSES && sf.state().get_licenses().row_count() == 0 {
                 set_licenses(&sf.state());
@@ -1515,12 +1715,14 @@ fn wire(sf: SettingsSurface<'_>) {
     logic.on_output_gain_changed(|gain| {
         app::with_current(move |app| {
             app.settings.audio.output.gain = gain;
+            app.save_soon();
             app.voice_tx().send(VoiceControl::SetOutputGain(gain)).ok();
         });
     });
     logic.on_gate_threshold_changed(|threshold| {
         app::with_current(move |app| {
             app.settings.audio.gate_threshold = threshold;
+            app.save_soon();
             app.voice_tx()
                 .send(VoiceControl::SetGateThreshold(threshold))
                 .ok();
@@ -1581,33 +1783,75 @@ fn wire(sf: SettingsSurface<'_>) {
         }
     });
 
-    logic.on_reset_defaults(|| {
+    logic.on_reset_asked(|| {
         app::with_current(|app| {
-            app.apply_reset_defaults();
-            populate(app);
+            app.ask(
+                Confirm::ResetSettings,
+                &Question {
+                    title: t!("reset-confirm-title"),
+                    body: t!("reset-confirm-body"),
+                    label: t!("reset-confirm"),
+                    keep: None,
+                    grave: true,
+                },
+            );
         });
     });
-
-    logic.on_save_and_close(|| {
-        app::with_current(close);
-    });
-    logic.on_discard_and_close(|| {
-        app::with_current(discard_and_close);
-    });
+    logic.on_close(|| app::with_current(close));
 }
 
-/// Recompute the selected entry's `address` from the editor's IP and
-/// port fields (both are read fresh — either one may have changed).
-fn update_selected_address(app: &mut AppState) {
-    note_servers_edited(app);
-    let Some(index) = selected_server(app) else {
-        return;
-    };
-    let sf = surface(app);
-    let s = sf.state();
-    let address = join_address(&s.get_server_ip(), &s.get_server_port());
-    app.settings.servers[index].address = address;
-    push_server_rows(app);
+/// "Reset everything", answered yes.
+pub(crate) fn reset(app: &mut AppState) {
+    app.apply_reset_defaults();
+    app.settings_page.removed.clear();
+    populate(app);
+}
+
+/// Show server `index` in the editor, with what the editor holds for the
+/// one before taken first.
+fn select_server(app: &mut AppState, index: i32) {
+    take_fields(app);
+    surface(app).state().set_server_index(index);
+    fill_server_editor(app);
+}
+
+/// The raw error says paths and system words: it goes to the log.
+fn identity_failed(app: &mut AppState, error: &str) {
+    log::warn!("identity: {error}");
+    app.show_error(&t!("identity-failed"));
+}
+
+/// The pick a list shows at `index`; the default for none.
+fn at_index<T: Copy + Default>(all: &[T], index: i32) -> T {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| all.get(i).copied())
+        .unwrap_or_default()
+}
+
+/// What the microphone mode picked means, with the key where one is held.
+fn transmission_hint(settings: &Settings) -> String {
+    if !settings.audio.push_to_talk {
+        return t!("audio-vad-hint");
+    }
+    match settings.bind_for(BindableAction::PushToTalk) {
+        "" => t!("audio-ptt-unbound"),
+        key => t!("audio-ptt-hint", "key" => key),
+    }
+}
+
+fn config_line() -> String {
+    t!(
+        "about-config-file",
+        "path" => client::config::settings_file_path().display().to_string()
+    )
+}
+
+/// The palette's colors by name, gold last, for a screen reader and the
+/// tooltip.
+pub(crate) fn color_names() -> ModelRc<slint::SharedString> {
+    let names: Vec<slint::SharedString> = NAME_COLOR_KEYS.iter().map(|k| t!(*k).into()).collect();
+    ModelRc::new(VecModel::from(names))
 }
 
 /// `index` 0 = system default; otherwise the (index-1)-th of the
@@ -1744,22 +1988,21 @@ fn cancel_capture(app: &mut AppState) {
     }
 }
 
-/// Refresh just the keybind rows (after a capture or clear).
+/// Refresh just the keybind rows (after a capture or clear), in place:
+/// the button that was pressed keeps its row, and gets the keyboard back.
 fn populate_binds_only(app: &mut AppState) {
-    let sf = surface(app);
-    let rows: Vec<KeybindRow> = BindableAction::ALL
-        .iter()
-        .map(|&action| KeybindRow {
-            action_label: action_label(action).into(),
-            bind: app.settings.bind_for(action).into(),
-            recording: false,
-        })
-        .collect();
-    let s = sf.state();
-    s.set_keybinds(ModelRc::new(VecModel::from(rows)));
-    // The Audio tab quotes the push-to-talk key, and so does the mic
+    let s = surface(app).state();
+    let rows = s.get_keybinds();
+    for (i, action) in BindableAction::ALL.iter().enumerate() {
+        if let Some(mut row) = rows.row_data(i) {
+            row.bind = app.settings.bind_for(*action).into();
+            row.recording = false;
+            rows.set_row_data(i, row);
+        }
+    }
+    // The Audio section names the push-to-talk key, and so does the mic
     // button's tooltip.
-    s.set_ptt_bind(app.settings.bind_for(BindableAction::PushToTalk).into());
+    s.set_transmission_hint(transmission_hint(&app.settings).into());
     app.apply_push_to_talk();
 }
 
@@ -1767,10 +2010,10 @@ fn populate_binds_only(app: &mut AppState) {
 /// its echo-cancellation line 4 times, the Debug tab's log view every
 /// 2 s, a 2 s look on the other tabs — and nothing minimized, in the
 /// tray or with the app in the background. It ran at 8 Hz on every tab
-/// for as long as Settings was open (review P2-40). `tab-shown`
+/// for as long as Settings was open. `tab-shown`
 /// re-paces it at once on a tab change ([`pace_meter_timer`]); coming
-/// back on screen restarts it (`sync_audio_tab`, from `host_shown` and
-/// `main_revealed`).
+/// back on screen restarts it (`sync_audio_tab`, from
+/// `came_into_view`).
 fn start_meter_timer(app: &mut AppState) {
     let levels = app.voice_levels();
     let aec = app.voice_aec();
@@ -1860,18 +2103,17 @@ fn start_meter_timer(app: &mut AppState) {
 /// is on screen at all.
 fn pace_meter_timer(app: &mut AppState) -> bool {
     let sf = surface(app);
-    let showing = app::host_visible() && sf.showing();
+    let showing = sf.showing();
     let audio = showing && sf.tab() == TAB_AUDIO && sf.section_showing();
     let pace = if audio { METER_TICK } else { IDLE_TICK };
     // Only where a tick reads something: the meters, the log, the
-    // macOS access note. The other tabs ticked every 2 s for nothing
-    // (P2-59).
+    // macOS access note. The other tabs ticked every 2 s for nothing.
     let read = audio
         || (sf.tab() == TAB_DEBUG && sf.section_showing())
         || sf.state().get_keybinds_need_access();
     if !showing || !read {
         // Out of sight there is nothing to read: no tick at all, until
-        // `sync_audio_tab` finds the page back (review 2026-10, P3-7).
+        // `sync_audio_tab` finds the page back.
         app.meter_timer.stop();
     } else if !app.meter_timer.running() {
         app.meter_timer.restart();
@@ -1948,7 +2190,7 @@ fn log_stamp(path: &std::path::Path) -> (u64, Option<std::time::SystemTime>) {
 }
 
 /// The timer's look at the log: read only if it changed since the last
-/// read. The tab reread 128 KB every 2 s to find the same lines (P2-59).
+/// read. The tab reread 128 KB every 2 s to find the same lines.
 fn refresh_log_if_changed(app: &AppState) {
     let Some(path) = logfile::path() else {
         return refresh_log(app);
@@ -1980,7 +2222,7 @@ pub fn refresh_log(app: &AppState) {
         s.set_log_file_line(line.into());
     }
     let tail = logfile::tail_lines(path, LOG_TAIL_LINES, LOG_TAIL_BYTES)
-        .unwrap_or_else(|e| t!("debug-read-failed", "error" => e.to_string()));
+        .unwrap_or_else(|e| read_failed(&e));
     if s.get_log_tail() != tail.as_str() {
         s.set_log_tail(tail.into());
     }
@@ -2011,7 +2253,7 @@ fn send_log(app: &AppState) -> String {
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
     );
     match logfile::upload_bytes(path, &header, MAX_LOG_UPLOAD_BYTES) {
-        Err(e) => t!("debug-read-failed", "error" => e.to_string()),
+        Err(e) => read_failed(&e),
         Ok(bytes) if bytes.len() <= header.len() + 1 => t!("debug-send-empty"),
         Ok(bytes) => {
             let size = human_size(bytes.len() as u64);
@@ -2058,7 +2300,7 @@ fn copy_log() -> String {
         path.display(),
     );
     match logfile::upload_bytes(path, &header, LOG_COPY_BYTES) {
-        Err(e) => t!("debug-read-failed", "error" => e.to_string()),
+        Err(e) => read_failed(&e),
         Ok(bytes) if bytes.len() <= header.len() + 1 => t!("debug-copy-empty"),
         Ok(bytes) => {
             let size = human_size(bytes.len() as u64);
@@ -2067,24 +2309,50 @@ fn copy_log() -> String {
                     log::info!("log copied to the clipboard from Settings → Debug ({size})");
                     t!("debug-copied", "size" => size)
                 }
-                Err(e) => t!("debug-copy-failed", "error" => e),
+                Err(e) => {
+                    log::warn!("log not copied: {e}");
+                    t!("debug-copy-failed")
+                }
             }
         }
     }
 }
 
-/// "Clear log": empty the file (and the rolled-over one). The line
-/// saying so is the new log's first.
-fn clear_log() -> String {
+fn read_failed(error: &std::io::Error) -> String {
+    log::warn!("log not read: {error}");
+    t!("debug-read-failed")
+}
+
+/// "Clear log": the file is set aside, for Undo (`logfile::set_aside`),
+/// onto what an earlier press this run set aside. `None` when it worked:
+/// the line beside Undo says so. The line below is the new log's first.
+fn clear_log(again: bool) -> Option<String> {
+    let Some(path) = logfile::path() else {
+        return Some(t!("debug-no-log-file"));
+    };
+    match logfile::set_aside(path, again) {
+        Ok(()) => {
+            log::info!("log cleared from Settings → Debug");
+            None
+        }
+        Err(e) => {
+            log::warn!("log not cleared: {e}");
+            Some(t!("debug-clear-failed"))
+        }
+    }
+}
+
+/// Undo of "Clear log".
+fn restore_log() -> String {
     let Some(path) = logfile::path() else {
         return t!("debug-no-log-file");
     };
-    match logfile::clear(path) {
-        Ok(()) => {
-            log::info!("log cleared from Settings → Debug");
-            t!("debug-cleared")
+    match logfile::bring_back(path) {
+        Ok(()) => t!("debug-restored"),
+        Err(e) => {
+            log::warn!("log not brought back: {e}");
+            t!("debug-restore-failed")
         }
-        Err(e) => t!("debug-clear-failed", "error" => e.to_string()),
     }
 }
 
@@ -2107,7 +2375,7 @@ fn aec_status(report: Option<&audio::AecReport>) -> String {
     match report.tier {
         audio::AecTier::Platform => t!("aec-status-on"),
         audio::AecTier::None => match report.reason {
-            reasons::OFF => t!("aec-status-off"),
+            reasons::OFF => t!("audio-aec-off"),
             reasons::HEADPHONES => t!("aec-status-headphones"),
             reasons::NO_CANCELLER => t!("aec-status-no-canceller"),
             reasons::CANCELLER_OFF => t!("aec-status-canceller-off"),
@@ -2117,32 +2385,23 @@ fn aec_status(report: Option<&audio::AecReport>) -> String {
     }
 }
 
-/// Save and close, the one way out that keeps what changed: cancel any
-/// recording, stop a running mic test, persist, hide.
-fn close(app: &mut AppState) {
-    app.settings_opened = None;
+/// Close the page if it is open (its Back, Escape, another page taking
+/// the window). Everything on it has applied already; what a field still
+/// holds is taken, and the file written now.
+pub(crate) fn close(app: &mut AppState) {
+    if !surface(app).open() {
+        return;
+    }
+    take_fields(app);
     leave(app);
-    // Collapse blank token fields and repair the default pointer
-    // before the edits hit disk.
+    // Collapse blank token fields and repair the default pointer.
     app.settings.normalize_servers();
     app.save_settings();
     app.push_connect_servers();
-    // A new nickname while connected goes to the server, which renames
-    // us for everyone or says why not (spec §7.1); the look goes out
-    // as one change.
-    let wanted = app.settings.user.nickname.trim().to_string();
-    if !wanted.is_empty() && app.session_name().is_some_and(|current| current != wanted) {
-        app.request_rename(wanted);
-    }
-    if app.profile_dirty {
-        app.profile_dirty = false;
-        app.send_own_profile();
-    }
-    let sf = surface(app);
-    sf.hide();
+    surface(app).hide();
 }
 
-/// What both ways out do first: cancel a recording, stop a running mic
+/// What goes with the page: cancel a recording, stop a running mic
 /// test, and close the microphone the Audio tab's meter held (and the
 /// camera its preview held).
 fn leave(app: &mut AppState) {
@@ -2157,96 +2416,6 @@ fn leave(app: &mut AppState) {
     // Nothing shows the meter any more: its microphone closes.
     app.set_audio_tab_open(false);
     note_meter_run(false);
-}
-
-/// The footer's Close, and Escape, Back and the arrow (`back()` in
-/// settings.slint): what the page changed goes back to how it was
-/// when it opened — in the running app as well, since every control
-/// applied at once — and the page closes. The file is written with
-/// that state when anything changed.
-fn discard_and_close(app: &mut AppState) {
-    leave(app);
-    let before = app.settings.clone();
-    if put_back_unsaved(app) {
-        app.apply_settings_live(&before);
-        app.save_settings();
-        log::info!("settings: closed without keeping the page's changes");
-    }
-    surface(app).hide();
-}
-
-/// Whether the open page changed anything only Save and close would
-/// keep: the question before a quit (`AppState::leave_app`).
-pub(crate) fn has_unsaved(app: &AppState) -> bool {
-    let Some(opened) = &app.settings_opened else {
-        return false;
-    };
-    let restored = opened.restored_onto(&app.settings);
-    serde_json::to_value(&restored).ok() != serde_json::to_value(&app.settings).ok()
-        || std::fs::read(client::config::avatar_path()).ok() != opened.avatar
-}
-
-/// The settings as the file should hold them: while the page is open,
-/// without what it changed — only Save and close writes that. Every
-/// save goes through here (`AppState::save_settings`), so nothing the
-/// page changed reaches the disk by another road (a pin, a resized
-/// sidebar, a quit).
-pub(crate) fn settings_to_write(app: &AppState) -> std::borrow::Cow<'_, Settings> {
-    match &app.settings_opened {
-        Some(opened) => std::borrow::Cow::Owned(opened.restored_onto(&app.settings)),
-        None => std::borrow::Cow::Borrowed(&app.settings),
-    }
-}
-
-/// Put back what the open page changed — the settings, the picture
-/// file, whether the profile was due to be sent — and forget that the
-/// page was open. `true` when anything changed. Close ends with this,
-/// and so do a quit answered "without saving" and a shutdown nobody
-/// was asked about.
-pub(crate) fn put_back_unsaved(app: &mut AppState) -> bool {
-    let Some(opened) = app.settings_opened.take() else {
-        return false;
-    };
-    let restored = opened.restored_onto(&app.settings);
-    let avatar_now = std::fs::read(client::config::avatar_path()).ok();
-    let avatar_changed = avatar_now != opened.avatar;
-    let settings_changed =
-        serde_json::to_value(&restored).ok() != serde_json::to_value(&app.settings).ok();
-    if !settings_changed && !avatar_changed {
-        return false;
-    }
-    app.settings = restored;
-    if avatar_changed {
-        let path = client::config::avatar_path();
-        let put_back = match &opened.avatar {
-            Some(bytes) => std::fs::write(&path, bytes),
-            None => std::fs::remove_file(&path),
-        };
-        if let Err(e) = put_back {
-            log::warn!("settings: could not put the picture back: {e}");
-        }
-        app.forget_avatar_blob();
-        app.reload_own_avatar();
-    }
-    app.profile_dirty = opened.profile_dirty;
-    true
-}
-
-/// A quit's question answered "Save and quit": what Save and close
-/// does.
-pub(crate) fn save_for_quit(app: &mut AppState) {
-    if app.main.global::<State>().get_settings_open() {
-        close(app);
-    }
-}
-
-/// A quit's question answered "Quit without saving": the page's
-/// changes go back and the page closes; the running app is not told
-/// (it is about to end), only the file.
-pub(crate) fn drop_for_quit(app: &mut AppState) {
-    leave(app);
-    put_back_unsaved(app);
-    surface(app).hide();
 }
 
 /// Push the Credits tab roster (same names the FLTK panel carried).
@@ -2278,9 +2447,7 @@ fn set_credits(s: &ui::SettingsState) {
                 .collect::<Vec<_>>(),
         ))
     };
-    s.set_credits_super_heading(t!("credits-super-testers").into());
     s.set_credits_super(to_model(SUPER_TESTERS));
-    s.set_credits_beta_heading(t!("credits-beta-testers").into());
     s.set_credits_testers(to_model(TESTERS));
 }
 
@@ -2290,14 +2457,11 @@ fn set_credits(s: &ui::SettingsState) {
 fn set_about(s: &ui::SettingsState) {
     let exe_path =
         std::env::current_exe().map_or_else(|_| t!("unknown"), |p| p.display().to_string());
-    let config_path = client::config::settings_file_path().display().to_string();
     let head = format!(
-        "baucord {}\nhttps://baucord.com\n\n{} {}\n{} {}",
+        "baucord {}\nhttps://baucord.com\n\n{}\n{}",
         app::CURRENT_VERSION,
-        t!("about-running-from"),
-        exe_path,
-        t!("about-config-file"),
-        config_path,
+        t!("about-running-from", "path" => exe_path),
+        config_line(),
     );
     let tech: Vec<String> = [
         "tech-rust",
@@ -2624,4 +2788,61 @@ pub(crate) fn camera_preview(app: &AppState, picture: &slint::Image) {
     }
     s.set_camera_preview(picture.clone());
     s.set_camera_has_preview(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(name: &str) -> ServerEntry {
+        ServerEntry {
+            name: name.to_string(),
+            ..ServerEntry::official()
+        }
+    }
+
+    #[test]
+    fn a_server_needs_a_name_of_its_own() {
+        let servers = [server("home"), server("work")];
+        assert_eq!(name_problem(&servers, 0, "cabin"), None);
+        // Its own name is not taken by itself.
+        assert_eq!(name_problem(&servers, 0, "home"), None);
+        assert_eq!(
+            name_problem(&servers, 0, "work"),
+            Some("server-name-error-taken")
+        );
+        assert_eq!(
+            name_problem(&servers, 0, ""),
+            Some("server-name-error-empty")
+        );
+        assert_eq!(free_name(&servers, "cabin"), "cabin");
+        assert_eq!(free_name(&servers, "home"), "home 2");
+    }
+
+    #[test]
+    fn an_address_is_checked_in_its_two_halves() {
+        assert!(ip_usable("192.168.1.20") && ip_usable("::1") && ip_usable("[::1]"));
+        assert!(!ip_usable("") && !ip_usable("10.0.0") && !ip_usable("baucord.com"));
+        assert!(port_usable("5000"));
+        assert!(!port_usable("0") && !port_usable("70000") && !port_usable(""));
+        // What the halves accept, the connection does.
+        for ip in ["192.168.1.20", "[::1]"] {
+            assert!(join_address(ip, "5000")
+                .parse::<std::net::SocketAddr>()
+                .is_ok());
+        }
+        assert_eq!(split_address("[::1]:5000"), ("[::1]".into(), "5000".into()));
+    }
+
+    #[test]
+    fn an_identity_is_read_bare_or_from_an_address_line() {
+        let pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(pin_in(pin), Ok(Some(pin.to_string())));
+        assert_eq!(
+            pin_in(&format!("10.0.0.1:5000#{pin}")),
+            Ok(Some(pin.to_string()))
+        );
+        assert_eq!(pin_in(""), Ok(None));
+        assert_eq!(pin_in("SHA256:half"), Err(()));
+    }
 }

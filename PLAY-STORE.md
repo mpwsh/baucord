@@ -14,7 +14,7 @@ before relying on it.
 
 ## 1. Where we stand, in one paragraph
 
-The app side is done (2026-10-09, 1.2.0). It targets API 36 (what Play
+The app side is done (since 1.2.0). It targets API 36 (what Play
 requires of new apps and updates since 2026-08-31), is 64-bit, passes
 the 16 KB page-size check in CI, has no self-updater on Android and
 asks for no restricted permission. CI builds the **app bundle (AAB)**
@@ -125,7 +125,7 @@ Google, the engineering takes sessions.
 
 ### Step 2 — make the app pass review (the assistant; you test)
 
-Done in 1.2.0 (PRODUCTION-PLAN §7): the AAB pipeline (MOB-5), the
+Done in 1.2.0: the AAB pipeline (MOB-5), the
 foreground service's types (MOB-11), report and block (MOB-4), delete
 my account (MOB-14), the terms on the connect card (MOB-15), the
 privacy, terms and account-deletion pages (LEG-5; live once
@@ -246,7 +246,7 @@ the microphone, probably a privacy policy URL. The first one:
 
 - [ ] Releases: the tag builds the APK and the AAB; the AAB goes to
   Play's internal track by API (android/README.md §6a) — same
-  `versionCode` counter for both (the run number), so neither channel
+  `versionCode` for both (minutes since 1970), so neither channel
   ever offers a lower build than the one installed. Promotion from
   internal to production is the Console's *Promote release*; a second
   workflow step aimed at `beta` can come once the 14-day test is
@@ -385,7 +385,8 @@ baucord server and say in the policy who runs it.
 | Personal info — user IDs | a SHA-256 of the device key (not the key) | yes |
 | Messages — other in-app messages | chat and DMs; reports (a copy of the reported message, the reason and note) | yes (history; a report until handled, then 90 days) |
 | Photos / files and docs | attachments, avatars | yes |
-| Audio — voice | voice to the room | no — relayed in memory, never stored (declare as ephemeral) |
+| Audio — voice | voice to the room | relayed in memory; **stored when someone records the channel** (since 1.5: the file, and a transcript where the server makes one, 30 days by default) |
+| Photos and videos — camera | the phone's camera to the room, while it is on (since 2.0) | no — relayed in memory, never stored (declare as ephemeral) |
 | App info and performance — diagnostics | telemetry every 10 s (app version, OS family and CPU type, link and codec figures, audio device names); logs when the user sends them | telemetry 30 days in the database (and the server log); logs until deleted (LEG-6) |
 | App activity — other actions | activity counters (time talking, sharing, watching, online; message count) | yes, until the account is deleted |
 | IP address (check Play's guidance on where, if anywhere, it goes; it is not used for location) | seen on every connection | in the server log; with a ban while it lasts |

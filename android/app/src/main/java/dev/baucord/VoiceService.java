@@ -111,7 +111,7 @@ public class VoiceService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String channelName = extra(intent, EXTRA_CHANNEL, "Voice connection");
+        String channelName = extra(intent, EXTRA_CHANNEL, "baucord");
         String title = extra(intent, EXTRA_TITLE, "baucord");
         String text = extra(intent, EXTRA_TEXT, "");
         boolean inRoom = intent != null && intent.getBooleanExtra(EXTRA_IN_ROOM, false);
@@ -215,7 +215,7 @@ public class VoiceService extends Service {
      * moments around them: joining, and the retries after a lost connection. Each of those starts
      * this service again, which takes the lock anew. Held without a limit it was a wake lock for
      * as long as someone stayed in a room — hours a day, which Play counts against the app as
-     * "excessive partial wake locks" (review P2-28).
+     * "excessive partial wake locks".
      */
     private static final long WAKE_LOCK_MS = 10 * 60 * 1000L;
 

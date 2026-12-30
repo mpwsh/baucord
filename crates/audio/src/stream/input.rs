@@ -68,19 +68,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use log::{debug, error, info, warn};
 use rtrb::Consumer;
 #[cfg(target_os = "windows")]
 use rtrb::{Producer, RingBuffer};
-use rubato::{
-    Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
-};
 
 #[cfg(target_os = "windows")]
 use crate::latch::Ring;
 use crate::latch::Wait;
+use crate::resampler::{frames_for_ms, Chunk, Resampler};
 use crate::OPUS_SAMPLE_RATE;
 
 /// Opus bitrate for system audio (bits/s).
@@ -109,7 +105,7 @@ const SILENCE_HANGOVER_FRAMES: u32 = 25;
 /// from the backend's wake latch the moment samples land, and from
 /// `stop()`, which rings it too; the cap is only a backstop. It was
 /// 100 ms, for `stop()` to be noticed: ten wakes a second all through
-/// a silent share (review 2026-10, P3-28).
+/// a silent share.
 const WORKER_WAIT_CAP: Duration = Duration::from_mins(1);
 
 /// Where encoded packets go: called on the encoder worker as each one
@@ -293,8 +289,7 @@ impl SystemAudioCapture {
     /// Stop capturing system audio and release all resources.
     /// The capture stopped by itself and will deliver nothing more: the
     /// share has no sound until it is started again. A process loopback
-    /// that gave up used to say so in the log and nowhere else (review
-    /// P2-22).
+    /// that gave up used to say so in the log and nowhere else.
     #[must_use]
     pub fn failed(&self) -> bool {
         #[cfg(target_os = "windows")]
@@ -390,50 +385,23 @@ impl SystemAudioCapture {
         }
 
         // ── Resampler (stereo, if device rate ≠ 48 kHz) ────────────────
-        // rubato operates on deinterleaved channels: Vec<Vec<f32>> where
-        // [0] = left, [1] = right. We deinterleave before resampling,
-        // then re-interleave after for Opus.
         let needs_resample = device_sample_rate != OPUS_SAMPLE_RATE;
-        let mut resampler: Option<Async<f32>> = None;
-        let mut resampler_input: Vec<Vec<f32>> = Vec::new();
-        let mut resampler_output: Vec<Vec<f32>> = Vec::new();
-        let mut resampler_accum_l: Vec<f32> = Vec::with_capacity(4096);
-        let mut resampler_accum_r: Vec<f32> = Vec::with_capacity(4096);
-
-        if needs_resample {
-            let chunk = crate::resampler::frames_for_ms(device_sample_rate, 20);
-            let ratio = f64::from(OPUS_SAMPLE_RATE) / f64::from(device_sample_rate);
-            let params = SincInterpolationParameters {
-                sinc_len: 64,
-                f_cutoff: Some(0.95),
-                interpolation: SincInterpolationType::Linear,
-                oversampling_factor: 128,
-                window: WindowFunction::BlackmanHarris2,
-            };
-            match Async::<f32>::new_sinc(
-                ratio,
-                1.0, // max_resample_ratio_relative
-                &params,
+        let mut resampler = if needs_resample {
+            let chunk = Chunk::Input(frames_for_ms(device_sample_rate, 20));
+            match Resampler::<SYSTEM_AUDIO_CHANNELS>::new(
+                device_sample_rate,
+                OPUS_SAMPLE_RATE,
                 chunk,
-                SYSTEM_AUDIO_CHANNELS, // 2 channels
-                FixedAsync::Input,
             ) {
-                Ok(r) => {
-                    let in_frames = r.input_frames_next();
-                    let out_max = r.output_frames_max();
-                    resampler_input = vec![
-                        Vec::with_capacity(in_frames + 64),
-                        Vec::with_capacity(in_frames + 64),
-                    ];
-                    resampler_output = vec![vec![0.0f32; out_max], vec![0.0f32; out_max]];
-                    resampler = Some(r);
-                }
+                Ok(r) => Some(r),
                 Err(e) => {
                     error!("Failed to create system audio stereo resampler: {e}");
                     return;
                 }
             }
-        }
+        } else {
+            None
+        };
 
         // ── Processing state ────────────────────────────────────────────
         // Ring buffer contains interleaved stereo: L R L R ...
@@ -459,11 +427,9 @@ impl SystemAudioCapture {
 
         while !should_stop.load(Ordering::Relaxed) {
             // ── Read interleaved stereo from ring buffer ────────────────
-            let target_interleaved = if let Some(ref r) = resampler {
-                r.input_frames_next() * SYSTEM_AUDIO_CHANNELS
-            } else {
-                interleaved_frame_size
-            };
+            let target_interleaved = resampler.as_ref().map_or(interleaved_frame_size, |r| {
+                r.input_short() * SYSTEM_AUDIO_CHANNELS
+            });
 
             // Read whole stereo pairs only. Capping by the ring's
             // readable count (rounded down to even) means a producer
@@ -492,60 +458,9 @@ impl SystemAudioCapture {
             // Output lands straight in `accumulator` (interleaved, 48 kHz);
             // no intermediate Vec per pass.
             let before = accumulator.len();
-            if let Some(ref mut r) = resampler {
-                // Deinterleave into per-channel accumulators
-                for pair in read_buf[..n_read].chunks_exact(2) {
-                    resampler_accum_l.push(pair[0]);
-                    resampler_accum_r.push(pair[1]);
-                }
-
-                let needed = r.input_frames_next();
-                if resampler_accum_l.len() < needed {
-                    continue; // not enough samples yet
-                }
-
-                // Feed the resampler
-                resampler_input[0].clear();
-                resampler_input[0].extend_from_slice(&resampler_accum_l[..needed]);
-                resampler_input[1].clear();
-                resampler_input[1].extend_from_slice(&resampler_accum_r[..needed]);
-                resampler_accum_l.drain(..needed);
-                resampler_accum_r.drain(..needed);
-
-                let expected = r.output_frames_next();
-                resampler_output[0].resize(expected, 0.0);
-                resampler_output[1].resize(expected, 0.0);
-
-                let in_adapter = match SequentialSliceOfVecs::new(&resampler_input, 2, needed) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        error!("System audio resampler input adapter error: {e}");
-                        continue;
-                    }
-                };
-                let mut out_adapter =
-                    match SequentialSliceOfVecs::new_mut(&mut resampler_output, 2, expected) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            error!("System audio resampler output adapter error: {e}");
-                            continue;
-                        }
-                    };
-
-                match r.process_into_buffer(&in_adapter, &mut out_adapter, None) {
-                    Ok((_in_len, out_len)) => {
-                        // Re-interleave: L0 R0 L1 R1 ...
-                        for (left, right) in resampler_output[0][..out_len]
-                            .iter()
-                            .zip(&resampler_output[1][..out_len])
-                        {
-                            accumulator.push(*left);
-                            accumulator.push(*right);
-                        }
-                    }
-                    Err(e) => {
-                        error!("System audio resampler error: {e}");
-                    }
+            if let Some(r) = resampler.as_mut() {
+                if let Err(e) = r.push(&read_buf[..n_read], &mut accumulator) {
+                    error!("System audio resampler: {e}");
                 }
             } else {
                 accumulator.extend_from_slice(&read_buf[..n_read]);

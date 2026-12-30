@@ -3,8 +3,7 @@
 //! xcap read the whole monitor on every capture tick: four new X
 //! connections, a `GetImage` and a per-pixel conversion to RGBA, 30–60
 //! times a second, after which the share loop compared it with the
-//! picture before and, on a still screen, threw it away (review
-//! 2026-10, P2-43). Here one connection stays open and the X server's
+//! picture before and, on a still screen, threw it away. Here one connection stays open and the X server's
 //! DAMAGE extension says where anything was drawn: no damage on this
 //! monitor, no read. The pixels are the server's own 32-bit `BGRX`,
 //! handed on as [`PixelFormat::Bgra`] for swscale to take as they are

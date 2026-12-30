@@ -32,8 +32,8 @@ use protocol::{
 };
 use transport::identity::{verify_ed25519, CLIENT_AUTH_EXPORTER_BYTES, CLIENT_AUTH_EXPORTER_LABEL};
 use transport::{
-    Budget, DisconnectReason, Driver, DriverHost, Event, Fingerprint, LinkStats, ServerIdentity,
-    Shared, WaitingRoom,
+    Budget, DisconnectReason, Driver, DriverHost, Event, Fingerprint, ServerIdentity, Shared,
+    WaitingRoom,
 };
 
 mod admin;
@@ -48,10 +48,10 @@ mod moderation;
 mod profiles;
 mod recording;
 mod safety;
+mod session;
 
 use crate::clock::{Clock, WallMs};
 use crate::config::{channel_infos_of, validate_channel_list, ChannelSettings, Config};
-use crate::link_stats::VoiceWindow;
 use crate::persistence::{
     AskId, AuditRow, Command, MessageRow, Notice, Persist, ProgressDelta, TelemetryEventRow,
     TelemetryRow, GENERAL_CONV,
@@ -62,7 +62,7 @@ use crate::policy::{
 };
 use crate::relay::{ShareInfo, VideoRelay, VoiceRelay};
 use crate::server::dms::PendingDm;
-use crate::server::profiles::AnnouncedUpload;
+use crate::server::session::Session;
 
 /// Announced share dimensions must fall in this range (per-chunk
 /// dimensions are additionally validated by the shared header parser).
@@ -82,7 +82,7 @@ const CHANNEL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// How often accrued progress is flushed (spec §9.1).
 const PROGRESS_INTERVAL: Duration = Duration::from_mins(1);
 
-/// The main loop's longest sleep with nothing due (review P1-2): a stop
+/// The main loop's longest sleep with nothing due: a stop
 /// request and the persistence thread's notices (a CLI change, a prune)
 /// wait at most this long. Datagrams wake the loop at once.
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(1);
@@ -169,7 +169,7 @@ struct PendingPeer {
 /// back or its deadline passes. One table, keyed by the ask: there were
 /// seven maps, searched one after another for whose answer it was — and
 /// an answer none of them knew fell through to the last, as a history
-/// page (review P2-52).
+/// page.
 enum Waiting {
     /// A history page: who asked, for what, how much.
     History {
@@ -202,7 +202,7 @@ enum Waiting {
         client: ClientId,
         blob_id: protocol::BlobId,
         /// Where the piece was read from: a `FetchBlobFrom` meanwhile
-        /// moves the download, and the piece is then stale (P2-4).
+        /// moves the download, and the piece is then stale.
         offset: u64,
     },
 }
@@ -225,10 +225,6 @@ pub struct ChatServer {
     /// The one-shot admin code printed at startup when nobody is admin
     /// yet (spec §1.1).
     bootstrap_invite: Option<String>,
-    /// The user each admitted session is logged in as.
-    user_of: HashMap<ClientId, UserId>,
-    /// The device key each admitted session came in with.
-    key_of: HashMap<ClientId, KeyHash>,
     /// Telemetry samples waiting for the next flush, one per user — a
     /// newer sample replaces an older one (last wins, never a backlog).
     pending_telemetry: HashMap<UserId, TelemetryRow>,
@@ -236,15 +232,12 @@ pub struct ChatServer {
     pending: HashMap<ClientId, PendingPeer>,
     /// Recent failed admissions per source ([`failure_source`]).
     admission_failures: HashMap<IpAddr, VecDeque<Instant>>,
-    usernames: HashMap<ClientId, String>,
-    /// The keys of `usernames` — every admitted session — kept as a
+    /// Every admitted session, from its `Hello` to its disconnect.
+    sessions: HashMap<ClientId, Session>,
+    /// The keys of `sessions` — every admitted session — kept as a
     /// list: the relays and every broadcast walk it, and it was built
-    /// again from the map on each tick (review P2-31).
+    /// again from the map on each tick.
     roster: Vec<ClientId>,
-    /// Negotiated feature bits per admitted client.
-    features_of: HashMap<ClientId, u64>,
-    /// Latest self-reported audio state: client → (muted, deafened).
-    audio_states: HashMap<ClientId, (bool, bool)>,
     /// Clients currently deafened (voice relay skips them).
     deafened: HashSet<ClientId>,
     /// Sessions the relay drops voice from (spec §4.2): a `voice`
@@ -257,19 +250,11 @@ pub struct ChatServer {
     /// and the set an author may still edit or delete. Primed from the
     /// database at startup.
     recent: VecDeque<MessageRow>,
-    /// Chat rate limit (`limits.chat`): tokens left and when they were
-    /// last topped up, per session.
-    chat_tokens: HashMap<ClientId, (f64, Instant)>,
     /// Reads from the store in flight, each with what it was for.
     waiting: HashMap<AskId, Waiting>,
     /// Progress accrued this minute (spec §9.1), flushed once a minute.
     progress: HashMap<UserId, ProgressDelta>,
-    /// Sessions that spoke since the last progress minute.
-    spoke: HashSet<ClientId>,
     last_progress_minute: Instant,
-    /// Last activity per session (chat, speaking, joining, sharing),
-    /// for auto-AFK (spec §5).
-    last_activity: HashMap<ClientId, Instant>,
     last_channel_sweep: Instant,
     /// The last telemetry line per user, for the admin tooltip.
     last_telemetry: HashMap<UserId, (WallMs, String)>,
@@ -299,22 +284,8 @@ pub struct ChatServer {
     /// Last observed mtime of `config_path`.
     config_mtime: Option<SystemTime>,
     last_config_check: Instant,
-    /// Per-client (time, bytes) of recently *accepted* chat images,
-    /// pruned to the last minute — the sliding window behind
-    /// `limits.max_transfer_kb_per_minute`.
-    image_bytes: HashMap<ClientId, Vec<(Instant, usize)>>,
-    /// The same for stored files (`Transfer::File`): a bucket of their
-    /// own, so a large file does not hold up every picture.
-    file_bytes: HashMap<ClientId, Vec<(Instant, usize)>>,
-    /// In-progress image uploads, at most one per client — a chunk
-    /// with a fresh `upload_id` abandons the old partial.
-    uploads: HashMap<ClientId, IncomingUpload>,
-    /// Blob uploads in flight (spec §7), announced first.
-    blob_uploads: HashMap<ClientId, IncomingUpload>,
-    announced_uploads: HashMap<ClientId, AnnouncedUpload>,
     /// Files someone other than their first uploader sent in full this
-    /// run: proof they hold the bytes, so they may post them too
-    /// (review P0-4). Known by hash alone is never enough.
+    /// run: proof they hold the bytes, so they may post them too. Known by hash alone is never enough.
     proven_uploads: HashSet<(UserId, protocol::BlobId)>,
     /// Each user's upload volume today (spec §7's daily allowance).
     uploads_today: HashMap<UserId, files::DailyUpload>,
@@ -329,9 +300,9 @@ pub struct ChatServer {
     /// Who waits for which file's bytes: one disk read
     /// ([`Waiting::Blob`]) serves them all.
     pending_blobs: HashMap<protocol::BlobId, Vec<ClientId>>,
-    /// Profile and rename rate limits (spec §7.1).
+    /// When each account last changed its profile, for the rate limit
+    /// (spec §7.1).
     profile_changed_at: HashMap<UserId, Instant>,
-    renamed_at: HashMap<ClientId, Instant>,
     /// (sender, receiver) sessions the relay keeps voice from: the
     /// receiver's user blocked the sender's (`protocol::safety`).
     /// Recomputed with `muted`.
@@ -340,10 +311,6 @@ pub struct ChatServer {
     report_times: HashMap<UserId, VecDeque<Instant>>,
     /// When each account last changed its blocks, for their limit.
     block_times: HashMap<UserId, VecDeque<Instant>>,
-    /// In-progress log uploads, same shape.
-    log_uploads: HashMap<ClientId, IncomingUpload>,
-    /// When each client last completed a log upload.
-    last_log_upload: HashMap<ClientId, Instant>,
     /// Server-wide window of accepted image bytes — the aggregate
     /// budget the per-client one can't provide.
     image_bytes_global: Vec<(Instant, usize)>,
@@ -351,12 +318,6 @@ pub struct ChatServer {
     file_bytes_global: Vec<(Instant, usize)>,
     /// Server-assigned chat message ids, unique for this run.
     next_message_id: u64,
-    /// Per-client transport counters at the client's last `link:`
-    /// line: the line covers everything since, not the last 2 s.
-    link_baseline: HashMap<ClientId, LinkStats>,
-    /// Per-client voice counts since that line, summed over the 2 s
-    /// report windows in between.
-    link_voice: HashMap<ClientId, VoiceWindow>,
     last_stats: Instant,
     last_health: Instant,
     last_voice_report: Instant,
@@ -377,7 +338,7 @@ pub struct ChatServer {
     recording_access: HashMap<protocol::BlobId, HashSet<UserId>>,
     /// Channels renamed since the list was last applied, old name to
     /// new: `apply_channel_list` follows people by name, and a renamed
-    /// room's were sent to the lobby, its recording ended (P2-5).
+    /// room's were sent to the lobby, its recording ended.
     channel_renames: HashMap<String, String>,
     /// Each finished recording's file.
     recording_blob_of: HashMap<u64, protocol::BlobId>,
@@ -418,7 +379,7 @@ impl ChatServer {
             .map_err(|e| format!("invalid server.yaml: {e}"))?;
         // A message longer than a history page holds came back as an
         // empty page that said "more", and "Load earlier" asked for it
-        // for ever (review 2026-10, P2-26).
+        // for ever.
         if config.limits.max_chat_bytes > crate::config::MAX_CHAT_BYTES_LIMIT {
             warn!(
                 "limits.max_chat_bytes {} is more than a history page holds; using {}",
@@ -490,26 +451,19 @@ impl ChatServer {
             persist,
             policy,
             bootstrap_invite,
-            user_of: HashMap::new(),
-            key_of: HashMap::new(),
             pending_telemetry: HashMap::new(),
             last_telemetry_flush: now,
             pending: HashMap::new(),
             admission_failures: HashMap::new(),
-            usernames: HashMap::new(),
+            sessions: HashMap::new(),
             roster: Vec::new(),
-            features_of: HashMap::new(),
-            audio_states: HashMap::new(),
             deafened: HashSet::new(),
             muted: HashSet::new(),
             last_restriction_sweep: now,
             recent: startup.recent.into_iter().collect(),
-            chat_tokens: HashMap::new(),
             waiting: HashMap::new(),
             progress: HashMap::new(),
-            spoke: HashSet::new(),
             last_progress_minute: now,
-            last_activity: HashMap::new(),
             last_channel_sweep: now,
             last_telemetry: HashMap::new(),
             channel_list: config_channels_for_list,
@@ -521,11 +475,6 @@ impl ChatServer {
             config_path: None,
             config_mtime: None,
             last_config_check: now,
-            image_bytes: HashMap::new(),
-            file_bytes: HashMap::new(),
-            uploads: HashMap::new(),
-            blob_uploads: HashMap::new(),
-            announced_uploads: HashMap::new(),
             proven_uploads: HashSet::new(),
             uploads_today: HashMap::new(),
             blob_bytes: HashMap::new(),
@@ -533,17 +482,12 @@ impl ChatServer {
             blob_clock: 0,
             pending_blobs: HashMap::new(),
             profile_changed_at: HashMap::new(),
-            renamed_at: HashMap::new(),
             blocked_pairs: HashSet::new(),
             report_times: HashMap::new(),
             block_times: HashMap::new(),
-            log_uploads: HashMap::new(),
-            last_log_upload: HashMap::new(),
             image_bytes_global: Vec::new(),
             file_bytes_global: Vec::new(),
             next_message_id: startup.next_message_id,
-            link_baseline: HashMap::new(),
-            link_voice: HashMap::new(),
             last_stats: now,
             last_health: now,
             last_voice_report: now,
@@ -625,7 +569,12 @@ impl ChatServer {
     /// The user a session is logged in as.
     #[must_use]
     pub fn user_of(&self, client: ClientId) -> Option<UserId> {
-        self.user_of.get(&client).copied()
+        self.sessions.get(&client).map(|s| s.user)
+    }
+
+    /// Every session with the user it is logged in as.
+    fn online(&self) -> impl Iterator<Item = (ClientId, &UserId)> {
+        self.sessions.iter().map(|(client, s)| (*client, &s.user))
     }
 
     /// The voice channel a session is in.
@@ -741,22 +690,20 @@ impl ChatServer {
             // reconnected.
             let actor_rank = stored.by.map(|a| self.policy.rank_of(&a));
             let hit: Vec<ClientId> = self
-                .user_of
+                .sessions
                 .iter()
-                .filter(|(client, user)| {
-                    if stored.by.as_ref() == Some(*user) {
+                .filter(|(client, session)| {
+                    if stored.by == Some(session.user) {
                         return false;
                     }
-                    if stored.user_id.as_ref() == Some(*user) {
+                    if stored.user_id == Some(session.user) {
                         return true;
                     }
-                    if actor_rank.is_some_and(|rank| self.policy.rank_of(user) >= rank) {
+                    if actor_rank.is_some_and(|rank| self.policy.rank_of(&session.user) >= rank) {
                         return false;
                     }
-                    let key = self.key_of.get(*client);
                     let ip = self.driver.remote_address(**client).map(|a| a.ip());
-                    (key.is_some() && stored.key_hash.as_ref() == key)
-                        || (ip.is_some() && stored.ip == ip)
+                    stored.key_hash == Some(session.key) || (ip.is_some() && stored.ip == ip)
                 })
                 .map(|(client, _)| *client)
                 .collect();
@@ -777,7 +724,7 @@ impl ChatServer {
             let recipients = self.sessions_of(&user);
             self.send_to(&recipients, &msg);
             // What it forbids and is running stops now: it only refused
-            // the next start (P1-13).
+            // the next start.
             if stored.kind == RestrictionKind::Share && stored.active(self.wall_now()) {
                 for client in recipients {
                     self.stop_screen_share(client);
@@ -835,9 +782,9 @@ impl ChatServer {
         self.persist_key(key_hash);
         self.audit(None, "key.unlink", Some(hex(&key_hash[..8])), None);
         let live: Vec<ClientId> = self
-            .key_of
+            .sessions
             .iter()
-            .filter(|(_, k)| *k == key_hash)
+            .filter(|(_, s)| s.key == *key_hash)
             .map(|(c, _)| *c)
             .collect();
         for client in live {
@@ -908,12 +855,11 @@ impl ChatServer {
             },
         };
         let readers: Vec<ClientId> = self
-            .user_of
-            .iter()
+            .online()
             .filter(|(_, u)| {
                 permissions::has(self.effective_permissions(u), permissions::ADMIN_CHANNEL)
             })
-            .map(|(c, _)| *c)
+            .map(|(c, _)| c)
             .collect();
         self.send_to(&readers, &line);
     }
@@ -945,7 +891,7 @@ impl ChatServer {
         self.process_events();
         // Who has anything to read: the only peers asked, for control
         // messages here and for media below. Every client used to be
-        // asked for every lane on every tick (review P2-31).
+        // asked for every lane on every tick.
         let readable = self.driver.readable();
         self.process_control_messages(&readable);
         self.expire_pending();
@@ -970,7 +916,7 @@ impl ChatServer {
 
         let senders: Vec<ClientId> = readable
             .into_iter()
-            .filter(|peer| self.usernames.contains_key(peer))
+            .filter(|peer| self.sessions.contains_key(peer))
             .collect();
         let afk = self.afk_channel();
         self.voice.process(
@@ -1025,22 +971,10 @@ impl ChatServer {
         if now.duration_since(self.last_config_check) >= CONFIG_CHECK_INTERVAL {
             self.check_config_reload();
             // Same lazy cadence: drop uploads whose sender stalled
-            // mid-pace for two minutes (crashed, gave up, vanished).
-            self.uploads
-                .retain(|_, u| now.duration_since(u.last) < UPLOAD_STALL);
-            self.log_uploads
-                .retain(|_, u| now.duration_since(u.last) < UPLOAD_STALL);
-            // Files too, the largest partials of all (up to
-            // `files.max_mb` each): before, they lived until the
-            // sender disconnected.
-            let announced = &mut self.announced_uploads;
-            self.blob_uploads.retain(|client, u| {
-                let alive = now.duration_since(u.last) < UPLOAD_STALL;
-                if !alive {
-                    announced.remove(client);
-                }
-                alive
-            });
+            // mid-pace for two minutes.
+            for session in self.sessions.values_mut() {
+                session.drop_stalled_uploads(now);
+            }
             self.last_config_check = now;
         }
 
@@ -1052,8 +986,7 @@ impl ChatServer {
         }
     }
 
-    /// When the next tick is due if no datagram comes first (review
-    /// P1-2): the transport's next deadline, a Hello's deadline, the
+    /// When the next tick is due if no datagram comes first: the transport's next deadline, a Hello's deadline, the
     /// periodic jobs of [`Self::update`], at most [`MAX_IDLE_WAIT`] away
     /// — [`ASK_POLL`] while a database read is out. The main loop waits
     /// on its socket until then, so a datagram is relayed the moment it
@@ -1114,7 +1047,7 @@ impl ChatServer {
     /// [`Self::finish_shutdown`]: the database drain can take seconds,
     /// and with the close frames queued behind it a slow drain outlasted
     /// Docker's stop timeout, the process was killed, and every client
-    /// sat out its 30 s idle timeout (review P2-5).
+    /// sat out its 30 s idle timeout.
     pub fn begin_shutdown(&mut self, now: Instant, reason: &str) {
         info!(
             "Shutting down: closing {} connections ({reason})",
@@ -1136,7 +1069,7 @@ impl ChatServer {
         // finishes recordings from. A recording that finished while the
         // recorder wound down is written now, its row with it: the
         // events were thrown away, and its WAV sat in `blobs/` with no
-        // row pointing at it (P2-8).
+        // row pointing at it.
         for event in self.recorder.shutdown(Duration::from_secs(3)) {
             self.recorder_event(event);
         }
@@ -1174,7 +1107,7 @@ impl ChatServer {
                 Event::Disconnected { peer, reason } => {
                     if self.pending.remove(&peer).is_some() {
                         debug!("connection {peer:#x} left before Hello: {reason}");
-                    } else if self.usernames.contains_key(&peer) {
+                    } else {
                         self.handle_client_disconnected(peer, &reason);
                     }
                 }
@@ -1242,17 +1175,21 @@ impl ChatServer {
             return;
         }
 
+        // Older than the floor, the 1.0 password variant included. Every
+        // shipped app shows this refusal as "update baucord".
         let invite_code = match auth {
-            Auth::Shared { .. } => {
+            Auth::Key if features::has_all(client_features, features::FLOOR) => None,
+            Auth::Invite { code } if features::has_all(client_features, features::FLOOR) => {
+                Some(code)
+            }
+            _ => {
                 info!(
-                    "connection {peer:#x} from {remote}: 1.0 client ({client_version}) sent the \
-                     password variant; refused — it will show \"update baucord\""
+                    "connection {peer:#x} from {remote}: client {client_version} is older than \
+                     1.5 (features {client_features:#x}); refused"
                 );
                 self.refuse(peer, ip, RefusedReason::BadHello, false);
                 return;
             }
-            Auth::Key => None,
-            Auth::Invite { code } => Some(code),
         };
 
         // The device key is the identity (spec §3): no proof, no admission.
@@ -1347,12 +1284,7 @@ impl ChatServer {
         // This user's own live sessions (auto-reconnect after a blackout
         // makes this routine): they never count against the name or the
         // room cap, and they yield below.
-        let own_sessions: Vec<ClientId> = self
-            .user_of
-            .iter()
-            .filter(|(_, user)| **user == user_id)
-            .map(|(client, _)| *client)
-            .collect();
+        let own_sessions = self.sessions_of(&user_id);
 
         // Names (spec §10): unique among the users online; and a guest
         // cannot take a member's name while that member is offline.
@@ -1365,8 +1297,8 @@ impl ChatServer {
                 .map_or(RANK_GUEST, |r| r.rank),
             None => self.policy.rank_of(&user_id),
         };
-        let taken_online = self.usernames.iter().any(|(client, name)| {
-            !own_sessions.contains(client) && name.eq_ignore_ascii_case(&username)
+        let taken_online = self.sessions.iter().any(|(client, session)| {
+            !own_sessions.contains(client) && session.name.eq_ignore_ascii_case(&username)
         });
         if taken_online
             || (arriving_rank == RANK_GUEST && self.policy.name_held_by_member(&username, &user_id))
@@ -1376,8 +1308,7 @@ impl ChatServer {
             return;
         }
 
-        if self.usernames.len().saturating_sub(own_sessions.len())
-            >= self.config.network.max_clients
+        if self.sessions.len().saturating_sub(own_sessions.len()) >= self.config.network.max_clients
         {
             info!("connection {peer:#x} from {remote}: server full");
             self.refuse(peer, ip, RefusedReason::ServerFull, false);
@@ -1410,7 +1341,7 @@ impl ChatServer {
             // One event, one transaction: the user, the key, the role,
             // the invite's use and the audit line each took a commit of
             // their own, and a crash between two left a user without a
-            // role or an invite used by nobody (review P3-9).
+            // role or an invite used by nobody.
             self.persist.begin_group();
             self.persist_user(&user_id);
             self.persist_key(&key_hash);
@@ -1451,9 +1382,6 @@ impl ChatServer {
         }
 
         let negotiated = features::negotiate(features::SERVER_1_1, client_features);
-        self.features_of.insert(peer, negotiated);
-        self.user_of.insert(peer, user_id);
-        self.key_of.insert(peer, key_hash);
         // Out of the waiting room: its seat is the next arrival's.
         self.driver.admit(peer);
         self.stats.admitted += 1;
@@ -1461,6 +1389,10 @@ impl ChatServer {
             "{username} ({peer:#x}) admitted from {remote} (client {client_version}, features \
              {negotiated:#x}, user id {})",
             hex(&user_id[..8])
+        );
+        self.sessions.insert(
+            peer,
+            Session::new(user_id, key_hash, username, negotiated, self.now),
         );
 
         self.send_msg(
@@ -1471,24 +1403,20 @@ impl ChatServer {
                 features: features::SERVER_1_1,
             },
         );
-        if negotiated & features::INVITES != 0 {
-            self.send_msg(
-                peer,
-                &ServerMessage::Session {
-                    user_id,
-                    permissions: self.effective_permissions(&user_id),
-                    persistent: self.persist.is_persistent(),
-                },
-            );
-        }
-        if negotiated & features::ROLE_LIST != 0 {
-            let roles = self.role_list();
-            self.send_msg(peer, &roles);
-        }
+        self.send_msg(
+            peer,
+            &ServerMessage::Session {
+                user_id,
+                permissions: self.effective_permissions(&user_id),
+                persistent: self.persist.is_persistent(),
+            },
+        );
+        let roles = self.role_list();
+        self.send_msg(peer, &roles);
         // Before any history: the client hides blocked people's
         // messages from the first replay on.
         self.send_blocks(peer);
-        self.handle_client_connected(peer, username);
+        self.handle_client_connected(peer, user_id);
     }
 
     /// Verify a client identity proof against this connection's TLS
@@ -1530,7 +1458,7 @@ impl ChatServer {
     /// the session out of the rosters now. The transport's later
     /// `Disconnected` event finds nothing left to do.
     fn remove_session(&mut self, client: ClientId, kind: RemovedKind, reason: &str, by: &str) {
-        if !self.usernames.contains_key(&client) {
+        if !self.sessions.contains_key(&client) {
             return;
         }
         info!(
@@ -1571,8 +1499,7 @@ impl ChatServer {
 
     /// Forget sources whose failures all aged out. An entry used to go
     /// only when the same address tried again, so every address that
-    /// ever failed once stayed for the life of the process (review
-    /// P2-7).
+    /// ever failed once stayed for the life of the process.
     fn prune_admission_failures(&mut self) {
         let now = self.now;
         self.admission_failures.retain(|_, times| {
@@ -1609,8 +1536,7 @@ impl ChatServer {
         // A session gets only what it said it can decode. Checked here,
         // once, for every message: the table is the protocol's own
         // (`ServerMessage::required_feature`), where each caller used
-        // to name a bit by hand and they did not all agree (review
-        // P3-6). A connection still at its `Hello` has negotiated
+        // to name a bit by hand and they did not all agree. A connection still at its `Hello` has negotiated
         // nothing and gets the 1.0 messages only — `Refused`.
         let needs = msg.required_feature();
         if needs != 0 && !self.has_feature(client_id, needs) {
@@ -1637,7 +1563,7 @@ impl ChatServer {
     /// before the last page as `AdminRows`, then the `AdminResult`
     /// that closes the answer. Any other session gets the first page
     /// alone — a shipped client drops a larger message unread, so its
-    /// panel came back empty (review P0-1).
+    /// panel came back empty.
     pub(super) fn send_admin_result(
         &mut self,
         client_id: ClientId,
@@ -1700,7 +1626,7 @@ impl ChatServer {
 
     /// One message to many sessions, encoded and framed once: the
     /// sends share the bytes. Each recipient used to get its own
-    /// encoding and its own copy (review P2-32).
+    /// encoding and its own copy.
     fn send_to(&mut self, recipients: &[ClientId], msg: &ServerMessage) {
         debug_assert!(
             !msg.is_upload_chunk(),
@@ -1762,7 +1688,7 @@ impl ChatServer {
         let polled = self.persist.poll(self.now);
         // Notices first: a reloaded policy was checked against the writes
         // queued up to this poll, and an answer handled below may queue
-        // another (review P1-22).
+        // another.
         for notice in polled.notices {
             match notice {
                 Notice::Policy { policy, .. } => {
@@ -1860,9 +1786,11 @@ impl ChatServer {
         count: u32,
         data: Vec<u8>,
     ) {
+        let Some(session) = self.sessions.get_mut(&client_id) else {
+            return;
+        };
         let Some(image) = fold_upload(
-            &mut self.uploads,
-            client_id,
+            &mut session.image_upload,
             upload_id,
             index,
             count,
@@ -1964,14 +1892,11 @@ impl ChatServer {
         }
         // Not to whoever blocked the sender; and who sent it first,
         // if the audience was never told (a picture from the lobby).
-        let audience = match self.user_of.get(&client_id).copied() {
-            Some(author) => {
-                let audience = self.audience_of(&author);
-                self.introduce_author(client_id, &author, &audience);
-                audience
-            }
-            None => self.clients(),
+        let Some(author) = self.user_of(client_id) else {
+            return;
         };
+        let audience = self.audience_of(&author);
+        self.introduce_author(client_id, &author, &audience);
         // Framed once: every receiver's stream queues the same bytes.
         let framed = transport::frame_media(encoded);
         for peer in audience {
@@ -1996,8 +1921,7 @@ impl ChatServer {
     /// Pictures and files keep a bucket each, and the server-wide one
     /// has no empty-minute exception (the file one is at least the file
     /// cap): one 20–50 MB file filled the shared minute, and every
-    /// picture and file after it was refused for 60 s (review 2026-10,
-    /// P1-11).
+    /// picture and file after it was refused for 60 s.
     pub(crate) fn allow_transfer(
         &mut self,
         client_id: ClientId,
@@ -2009,18 +1933,21 @@ impl ChatServer {
         if per_client == 0 || configured == 0 {
             return false;
         }
+        let Some(session) = self.sessions.get_mut(&client_id) else {
+            return false;
+        };
         // Pictures are relayed to the room: the operator's budget, as
         // set. Files are stored and fetched one by one: at least one of
         // the largest a minute, or one could never be sent.
-        let (global, client_windows, global_window) = match kind {
+        let (global, client_window, global_window) = match kind {
             Transfer::Image => (
                 configured,
-                &mut self.image_bytes,
+                &mut session.image_bytes,
                 &mut self.image_bytes_global,
             ),
             Transfer::File => (
                 configured.max(protocol::MAX_BLOB_BYTES),
-                &mut self.file_bytes,
+                &mut session.file_bytes,
                 &mut self.file_bytes_global,
             ),
         };
@@ -2032,15 +1959,12 @@ impl ChatServer {
         // next one waits until they leave the window. Without this a
         // file larger than the per-minute budget (4 MiB by default,
         // under the 50 MB file cap) could never be sent at all.
-        let entries = client_windows.entry(client_id).or_default();
-        entries.retain(|(t, _)| now.duration_since(*t) < window);
-        let client_used: usize = entries.iter().map(|(_, b)| b).sum();
+        client_window.retain(|(t, _)| now.duration_since(*t) < window);
+        let client_used: usize = client_window.iter().map(|(_, b)| b).sum();
         if client_used > 0 && client_used + len > per_client {
             warn!(
                 "Transfer limit for {} ({kind:?}): {} KB used of {} KB/min, dropping {} KB",
-                self.usernames
-                    .get(&client_id)
-                    .map_or("<unknown>", String::as_str),
+                session.name,
                 client_used / 1024,
                 per_client / 1024,
                 len / 1024,
@@ -2057,17 +1981,12 @@ impl ChatServer {
                 global_used / 1024,
                 global / 1024,
                 len / 1024,
-                self.usernames
-                    .get(&client_id)
-                    .map_or("<unknown>", String::as_str),
+                session.name,
             );
             return false;
         }
 
-        client_windows
-            .entry(client_id)
-            .or_default()
-            .push((now, len));
+        client_window.push((now, len));
         global_window.push((now, len));
         true
     }
@@ -2083,23 +2002,24 @@ impl ChatServer {
         count: u32,
         data: Vec<u8>,
     ) {
+        let Some(session) = self.sessions.get_mut(&client_id) else {
+            return;
+        };
         if index == 0
-            && self
+            && session
                 .last_log_upload
-                .get(&client_id)
-                .is_some_and(|t| self.now.duration_since(*t) < LOG_UPLOAD_MIN_INTERVAL)
+                .is_some_and(|t| self.now.duration_since(t) < LOG_UPLOAD_MIN_INTERVAL)
         {
             debug!(
                 "Ignoring log upload from {}: one per {} minutes",
-                self.username_of(client_id),
+                session.name,
                 LOG_UPLOAD_MIN_INTERVAL.as_secs() / 60
             );
-            self.log_uploads.remove(&client_id);
+            session.log_upload = None;
             return;
         }
         let Some(folded) = fold_upload(
-            &mut self.log_uploads,
-            client_id,
+            &mut session.log_upload,
             upload_id,
             index,
             count,
@@ -2115,13 +2035,13 @@ impl ChatServer {
             Folded::Malformed | Folded::Oversized(_) => {
                 warn!(
                     "Dropping malformed or oversized log upload from {}",
-                    self.username_of(client_id)
+                    session.name
                 );
                 return;
             }
         };
-        self.last_log_upload.insert(client_id, self.now);
-        let username = self.username_of(client_id);
+        session.last_log_upload = Some(self.now);
+        let username = session.name.clone();
         let dir = PathBuf::from(&self.config.identity.dir).join("logs");
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -2129,10 +2049,7 @@ impl ChatServer {
         let safe = safety::log_safe_name(&username);
         // The account's id in the name: its deletion finds them
         // (`delete_uploaded_logs`).
-        let user = self
-            .user_of
-            .get(&client_id)
-            .map_or_else(|| "0".repeat(16), |u| hex(&u[..8]));
+        let user = hex(&session.user[..8]);
         let path = dir.join(format!("{safe}-{user}-{client_id:x}-{stamp}.log"));
         match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &log)) {
             Ok(()) => info!(
@@ -2150,13 +2067,14 @@ impl ChatServer {
 
     // ── Connection events ───────────────────────────────────────────
 
-    fn handle_client_connected(&mut self, client_id: ClientId, username: String) {
-        info!("{username} ({client_id:#x}) connected (in the lobby)");
-        if self.usernames.insert(client_id, username).is_none() {
-            self.roster.push(client_id);
-        }
+    fn handle_client_connected(&mut self, client_id: ClientId, user_id: UserId) {
+        info!(
+            "{} ({client_id:#x}) connected (in the lobby)",
+            self.username_of(client_id)
+        );
+        self.roster.push(client_id);
         // Everyone lands in the default channel (config guarantees it
-        // is open and unlimited) — the lobby (spec §12, 1.1.5): nobody
+        // is open and unlimited) — the lobby (DECISIONS.md S15): nobody
         // is told until they join a channel, which is when `announce`
         // does everything a connect used to.
         self.channel_of.insert(client_id, self.default_channel);
@@ -2175,10 +2093,10 @@ impl ChatServer {
             .collect();
         let init = ServerMessage::Init {
             usernames: self
-                .usernames
+                .sessions
                 .iter()
                 .filter(|(c, _)| visible.contains(c))
-                .map(|(c, n)| (*c, n.clone()))
+                .map(|(c, s)| (*c, s.name.clone()))
                 .collect(),
             client_id,
             server_name: self.config.server.name.clone(),
@@ -2194,14 +2112,14 @@ impl ChatServer {
         self.send_msg(client_id, &init);
 
         // No streams are announced here: a session arrives in the
-        // lobby, which sees none (spec §12); `announce` tells it about
+        // lobby, which sees none (DECISIONS.md S15); `announce` tells it about
         // the ones it can watch when it joins a channel.
 
         let states: Vec<(ClientId, (bool, bool))> = self
-            .audio_states
+            .sessions
             .iter()
             .filter(|(id, _)| !self.in_lobby(**id))
-            .map(|(id, s)| (*id, *s))
+            .filter_map(|(id, s)| Some((*id, s.audio_state?)))
             .collect();
         for (peer_id, (muted, deafened)) in states {
             self.send_msg(
@@ -2214,21 +2132,19 @@ impl ChatServer {
             );
         }
 
-        self.last_activity.insert(client_id, self.now);
         self.send_channel_details(client_id);
         self.send_channel_clocks(client_id);
         self.send_recordings_running(client_id);
-        self.handle_fetch_recordings(client_id, None);
+        self.handle_fetch_recordings(client_id, user_id, None);
         self.replay_history(client_id);
         self.send_conversations(client_id);
 
         // Who everyone is, for clients that render roles (spec §8):
         // the whole roster to the newcomer, the newcomer to everyone.
         let details: Vec<ServerMessage> = self
-            .user_of
-            .iter()
-            .filter(|(c, _)| **c != client_id && visible.contains(c))
-            .map(|(c, u)| self.user_details(*c, u))
+            .online()
+            .filter(|(c, _)| *c != client_id && visible.contains(c))
+            .map(|(c, u)| self.user_details(c, u))
             .collect();
         for msg in details {
             self.send_msg(client_id, &msg);
@@ -2236,10 +2152,9 @@ impl ChatServer {
         // Everyone's look, ours included (the server's copy is the
         // one that follows the key), for sessions that render it.
         let profiles: Vec<ServerMessage> = self
-            .user_of
-            .iter()
+            .online()
             .filter(|(c, _)| visible.contains(c))
-            .map(|(c, u)| self.user_profile(*c, u))
+            .map(|(c, u)| self.user_profile(c, u))
             .collect();
         for msg in profiles {
             self.send_msg(client_id, &msg);
@@ -2247,10 +2162,9 @@ impl ChatServer {
         // Everyone's progress, ours included (the newcomer's own bar
         // needs its xp too), for sessions that render it.
         let progress: Vec<ServerMessage> = self
-            .user_of
-            .iter()
+            .online()
             .filter(|(c, _)| visible.contains(c))
-            .map(|(c, u)| self.user_progress(*c, u))
+            .map(|(c, u)| self.user_progress(c, u))
             .collect();
         for msg in progress {
             self.send_msg(client_id, &msg);
@@ -2275,7 +2189,7 @@ impl ChatServer {
                 channel_id,
             },
         );
-        if let Some(user_id) = self.user_of.get(&client_id).copied() {
+        if let Some(user_id) = self.user_of(client_id) {
             let msg = self.user_details(client_id, &user_id);
             let recipients = self.clients();
             self.send_to(&recipients, &msg);
@@ -2286,7 +2200,7 @@ impl ChatServer {
             let recipients = self.clients();
             self.send_to(&recipients, &msg);
         }
-        if let Some((muted, deafened)) = self.audio_states.get(&client_id).copied() {
+        if let Some((muted, deafened)) = self.sessions.get(&client_id).and_then(|s| s.audio_state) {
             self.broadcast_msg_except(
                 client_id,
                 &ServerMessage::AudioState {
@@ -2357,7 +2271,7 @@ impl ChatServer {
     }
 
     /// In the lobby: the default channel, where a session is not
-    /// there yet (spec §12, 1.1.5).
+    /// there yet (DECISIONS.md S15).
     fn in_lobby(&self, client: ClientId) -> bool {
         self.channel_of.get(&client).copied() == Some(self.default_channel)
     }
@@ -2367,7 +2281,7 @@ impl ChatServer {
     /// nobody has heard of it. Every broadcast about one session goes
     /// through here; speaking, audio state, a rename and a role change
     /// used to reach every client, which told them a lobby session was
-    /// there (review P2-1). What changed meanwhile reaches the others
+    /// there. What changed meanwhile reaches the others
     /// with [`Self::announce`], when it joins a room.
     pub(crate) fn audience_about(&self, subject: ClientId) -> Vec<ClientId> {
         if self.in_lobby(subject) {
@@ -2378,33 +2292,21 @@ impl ChatServer {
     }
 
     fn handle_client_disconnected(&mut self, client_id: ClientId, reason: &DisconnectReason) {
-        let username = self
-            .usernames
-            .remove(&client_id)
-            .unwrap_or_else(|| format!("User{client_id:x}"));
+        // Gone already, by the server's own decision (`remove_session`).
+        let Some(session) = self.sessions.remove(&client_id) else {
+            return;
+        };
+        let username = session.name;
         self.roster.retain(|c| *c != client_id);
-        self.features_of.remove(&client_id);
-        self.chat_tokens.remove(&client_id);
-        self.last_activity.remove(&client_id);
-        self.spoke.remove(&client_id);
-        self.blob_uploads.remove(&client_id);
-        self.announced_uploads.remove(&client_id);
-        self.renamed_at.remove(&client_id);
-        if let Some(user_id) = self.user_of.remove(&client_id) {
-            let key_hash = self.key_of.remove(&client_id);
-            let now = self.wall_now();
-            if let Some(u) = self.policy.users.get_mut(&user_id) {
-                u.last_seen = now;
-            }
-            if let Some(k) = key_hash.and_then(|k| self.policy.keys.get_mut(&k)) {
-                k.last_seen = now;
-            }
-            self.persist_user(&user_id);
-            if let Some(key_hash) = key_hash {
-                self.persist_key(&key_hash);
-            }
+        let now = self.wall_now();
+        if let Some(u) = self.policy.users.get_mut(&session.user) {
+            u.last_seen = now;
         }
-        self.audio_states.remove(&client_id);
+        if let Some(k) = self.policy.keys.get_mut(&session.key) {
+            k.last_seen = now;
+        }
+        self.persist_user(&session.user);
+        self.persist_key(&session.key);
         self.deafened.remove(&client_id);
         self.forget_downloads(client_id);
         let room: Vec<ClientId> = self
@@ -2419,13 +2321,6 @@ impl ChatServer {
             .remove(&client_id)
             .is_some_and(|ch| ch != self.default_channel);
         self.index_rooms();
-        self.image_bytes.remove(&client_id);
-        self.file_bytes.remove(&client_id);
-        self.uploads.remove(&client_id);
-        self.log_uploads.remove(&client_id);
-        self.last_log_upload.remove(&client_id);
-        self.link_baseline.remove(&client_id);
-        self.link_voice.remove(&client_id);
 
         match reason {
             DisconnectReason::ApplicationClosed { .. } | DisconnectReason::LocallyClosed => {
@@ -2476,7 +2371,7 @@ impl ChatServer {
 
         for &client_id in readable {
             // Admitted — just now, by the Hello above, counts.
-            if !self.usernames.contains_key(&client_id) {
+            if !self.sessions.contains_key(&client_id) {
                 continue;
             }
             for lane in [Lane::Control, Lane::Signal, Lane::Media] {
@@ -2496,6 +2391,11 @@ impl ChatServer {
 
     #[allow(clippy::too_many_lines)]
     fn handle_client_message(&mut self, client_id: ClientId, message: ClientMessage) {
+        // A session that deleted its account is gone, with the rest of
+        // what it sent this tick still to read: that is nobody's.
+        let Some(user_id) = self.user_of(client_id) else {
+            return;
+        };
         match message {
             ClientMessage::Hello { .. } => {
                 debug!("{client_id:#x} sent a second Hello; ignored");
@@ -2524,43 +2424,27 @@ impl ChatServer {
                     client_id,
                     text: text.clone(),
                 };
-                // With its author's account for sessions that can block
-                // and report; nothing to whoever blocked the author.
-                match self.user_of.get(&client_id).copied() {
-                    Some(author) => {
-                        let rich = ServerMessage::ChatFrom {
-                            from: author,
-                            msg: msg.clone(),
-                        };
-                        let plain = ServerMessage::Chat(msg);
-                        let audience = self.audience_of(&author);
-                        self.introduce_author(client_id, &author, &audience);
-                        let (rich_to, plain_to): (Vec<ClientId>, Vec<ClientId>) = audience
-                            .into_iter()
-                            .partition(|peer| self.has_feature(*peer, features::SAFETY));
-                        self.send_to(&rich_to, &rich);
-                        self.send_to(&plain_to, &plain);
-                    }
-                    None => self.broadcast_msg(&ServerMessage::Chat(msg)),
-                }
+                // With its author's account, to block and report by;
+                // nothing to whoever blocked the author.
+                let audience = self.audience_of(&user_id);
+                self.introduce_author(client_id, &user_id, &audience);
+                self.send_to(&audience, &ServerMessage::ChatFrom { from: user_id, msg });
                 // Delivery never waits for the disk: broadcast first,
                 // then enqueue the insert. Under backpressure this is a
                 // hole in history, never a lost message.
-                if let Some(user_id) = self.user_of.get(&client_id).copied() {
-                    let row = MessageRow {
-                        msg_id: id,
-                        conv_id: GENERAL_CONV,
-                        ts,
-                        user_id,
-                        body: text,
-                        name: username,
-                        edited: false,
-                        blob_id: None,
-                    };
-                    self.remember_message(&row);
-                    self.persist.send(Command::InsertMessage(row));
-                    self.progress.entry(user_id).or_default().messages += 1;
-                }
+                let row = MessageRow {
+                    msg_id: id,
+                    conv_id: GENERAL_CONV,
+                    ts,
+                    user_id,
+                    body: text,
+                    name: username,
+                    edited: false,
+                    blob_id: None,
+                };
+                self.remember_message(&row);
+                self.persist.send(Command::InsertMessage(row));
+                self.progress.entry(user_id).or_default().messages += 1;
             }
             ClientMessage::FetchHistory {
                 conv,
@@ -2568,24 +2452,30 @@ impl ChatServer {
                 limit,
             } => self.handle_fetch_history(client_id, conv, before, limit),
             ClientMessage::EditMessage { msg_id, text } => {
-                self.handle_edit_message(client_id, msg_id, text);
+                self.handle_edit_message(client_id, user_id, msg_id, text);
             }
             ClientMessage::DeleteMessage { msg_id } => {
-                self.handle_delete_message(client_id, msg_id, false);
+                self.handle_delete_message(client_id, user_id, msg_id, false);
             }
-            ClientMessage::CreateChannel(spec) => self.handle_create_channel(client_id, spec),
+            ClientMessage::CreateChannel(spec) => {
+                self.handle_create_channel(client_id, user_id, spec);
+            }
             ClientMessage::EditChannel { channel_id, spec } => {
-                self.handle_edit_channel(client_id, channel_id, spec);
+                self.handle_edit_channel(client_id, user_id, channel_id, spec);
             }
             ClientMessage::DeleteChannel { channel_id } => {
-                self.handle_delete_channel(client_id, channel_id);
+                self.handle_delete_channel(client_id, user_id, channel_id);
             }
             ClientMessage::ChannelKick {
                 channel_id,
-                user_id,
-            } => self.handle_channel_kick(client_id, channel_id, user_id),
-            ClientMessage::SetProfile(profile) => self.handle_set_profile(client_id, profile),
-            ClientMessage::SetNickname { name } => self.handle_set_nickname(client_id, &name),
+                user_id: target,
+            } => self.handle_channel_kick(client_id, user_id, channel_id, target),
+            ClientMessage::SetProfile(profile) => {
+                self.handle_set_profile(client_id, user_id, profile);
+            }
+            ClientMessage::SetNickname { name } => {
+                self.handle_set_nickname(client_id, user_id, &name);
+            }
             ClientMessage::UploadBegin {
                 upload_id,
                 name,
@@ -2604,15 +2494,15 @@ impl ChatServer {
                 to,
                 text,
                 client_ref,
-            } => self.handle_direct_message(client_id, to, text, client_ref),
+            } => self.handle_direct_message(client_id, user_id, to, text, client_ref),
             ClientMessage::MarkRead { conv, msg_id } => {
-                self.handle_mark_read(client_id, conv, msg_id);
+                self.handle_mark_read(user_id, conv, msg_id);
             }
             ClientMessage::SendFile {
                 conv,
                 blob_id,
                 client_ref,
-            } => self.handle_send_file(client_id, conv, blob_id, client_ref),
+            } => self.handle_send_file(client_id, user_id, conv, blob_id, client_ref),
             ClientMessage::ChatImageChunk {
                 upload_id,
                 index,
@@ -2643,7 +2533,9 @@ impl ChatServer {
             ClientMessage::Speaking(is_speaking) => {
                 if is_speaking {
                     self.note_activity(client_id);
-                    self.spoke.insert(client_id);
+                    if let Some(session) = self.sessions.get_mut(&client_id) {
+                        session.spoke = true;
+                    }
                 }
                 // To everyone who knows the session, the sender
                 // included: older clients treat the echo as
@@ -2656,7 +2548,9 @@ impl ChatServer {
                 self.send_to(&recipients, &msg);
             }
             ClientMessage::AudioState { muted, deafened } => {
-                self.audio_states.insert(client_id, (muted, deafened));
+                if let Some(session) = self.sessions.get_mut(&client_id) {
+                    session.audio_state = Some((muted, deafened));
+                }
                 if deafened {
                     self.deafened.insert(client_id);
                 } else {
@@ -2717,9 +2611,6 @@ impl ChatServer {
                 expires_secs,
                 max_uses,
             } => {
-                let Some(user_id) = self.user_of.get(&client_id).copied() else {
-                    return;
-                };
                 let perms = self.effective_permissions(&user_id);
                 let role = grants_role.unwrap_or(permissions::ROLE_GUEST);
                 let manage = permissions::has(perms, permissions::MANAGE_INVITES);
@@ -2787,7 +2678,7 @@ impl ChatServer {
                 let result = if let AdminCommand::ResolveReport { id } = command {
                     self.handle_resolve_report(client_id, id)
                 } else {
-                    self.handle_admin(client_id, command)
+                    self.handle_admin(client_id, user_id, command)
                 };
                 self.persist.end_group();
                 self.send_admin_result(client_id, request_id, result);
@@ -2795,7 +2686,7 @@ impl ChatServer {
 
             // ── Telemetry ───────────────────────────────────────────
             ClientMessage::Telemetry(sample) => {
-                if !self.accepts_telemetry(client_id) {
+                if !self.has_feature(client_id, features::TELEMETRY) {
                     return;
                 }
                 if self.config.logging.telemetry {
@@ -2805,26 +2696,19 @@ impl ChatServer {
                         summarize_telemetry(&sample)
                     );
                 }
-                if let Some(user_id) = self.user_of.get(&client_id).copied() {
-                    let line = summarize_telemetry(&sample);
-                    self.last_telemetry
-                        .insert(user_id, (self.clock.wall_ms(self.now), line));
-                }
-                if self.persist.is_persistent()
-                    && let Some(user_id) = self.user_of.get(&client_id).copied()
-                    && let Some(key_hash) = self.key_of.get(&client_id).copied()
-                {
-                    let row = TelemetryRow::from_sample(
-                        self.clock.wall_ms(self.now),
-                        user_id,
-                        key_hash,
-                        &sample,
-                    );
-                    self.pending_telemetry.insert(user_id, row);
+                let Some(session) = self.sessions.get(&client_id) else {
+                    return;
+                };
+                let ts = self.wall_now();
+                self.last_telemetry
+                    .insert(session.user, (ts, summarize_telemetry(&sample)));
+                if self.persist.is_persistent() {
+                    let row = TelemetryRow::from_sample(ts, session.user, session.key, &sample);
+                    self.pending_telemetry.insert(session.user, row);
                 }
             }
             ClientMessage::TelemetryEvent(event) => {
-                if !self.accepts_telemetry(client_id) {
+                if !self.has_feature(client_id, features::TELEMETRY) {
                     return;
                 }
                 info!(
@@ -2833,14 +2717,13 @@ impl ChatServer {
                     describe_event(&event)
                 );
                 if self.persist.is_persistent()
-                    && let Some(user_id) = self.user_of.get(&client_id).copied()
-                    && let Some(key_hash) = self.key_of.get(&client_id).copied()
+                    && let Some(session) = self.sessions.get(&client_id)
                 {
                     self.persist
                         .send(Command::TelemetryEvent(TelemetryEventRow {
                             ts: self.clock.wall_ms(self.now),
-                            user_id,
-                            key_hash,
+                            user_id: session.user,
+                            key_hash: session.key,
                             kind: event_kind(&event).to_string(),
                         }));
                 }
@@ -2855,30 +2738,30 @@ impl ChatServer {
             }
 
             // ── Block, report, delete (1.2, protocol::safety) ───────
-            ClientMessage::Block { user } => self.handle_block(client_id, user, true),
-            ClientMessage::Unblock { user } => self.handle_block(client_id, user, false),
+            ClientMessage::Block { user } => self.handle_block(client_id, user_id, user, true),
+            ClientMessage::Unblock { user } => self.handle_block(client_id, user_id, user, false),
             ClientMessage::Report {
                 target,
                 reason,
                 note,
-            } => self.handle_report(client_id, target, reason, &note),
-            ClientMessage::DeleteAccount => self.handle_delete_account(client_id),
+            } => self.handle_report(client_id, user_id, target, reason, &note),
+            ClientMessage::DeleteAccount => self.handle_delete_account(client_id, user_id),
 
             // ── Recording (1.5) ─────────────────────────────────────
             ClientMessage::StartRecording { channel_id } => {
-                self.handle_start_recording(client_id, channel_id);
+                self.handle_start_recording(client_id, user_id, channel_id);
             }
             ClientMessage::StopRecording { channel_id } => {
-                self.handle_stop_recording(client_id, channel_id);
+                self.handle_stop_recording(client_id, user_id, channel_id);
             }
             ClientMessage::FetchRecordings { before } => {
-                self.handle_fetch_recordings(client_id, before);
+                self.handle_fetch_recordings(client_id, user_id, before);
             }
             ClientMessage::RemoveRecording { rec_id } => {
-                self.handle_remove_recording(client_id, rec_id);
+                self.handle_remove_recording(user_id, rec_id);
             }
             ClientMessage::MarkRecordingsSeen { up_to } => {
-                self.handle_recordings_seen(client_id, up_to);
+                self.handle_recordings_seen(user_id, up_to);
             }
             ClientMessage::FetchBlobFrom { blob_id, offset } => {
                 self.handle_fetch_blob_from(client_id, blob_id, offset);
@@ -2899,12 +2782,6 @@ impl ChatServer {
                 self.handle_camera_keyframe(client_id, target_id);
             }
         }
-    }
-
-    fn accepts_telemetry(&self, client_id: ClientId) -> bool {
-        self.features_of
-            .get(&client_id)
-            .is_some_and(|f| features::has(*f, features::TELEMETRY))
     }
 
     fn handle_share_start(
@@ -3042,7 +2919,12 @@ impl ChatServer {
         self.config_mtime = mtime;
 
         let fresh = match Config::from_file(&path) {
-            Ok(fresh) => fresh,
+            Ok((fresh, ignored)) => {
+                for line in &ignored {
+                    warn!("Config reload: {line}");
+                }
+                fresh
+            }
             Err(e) => {
                 warn!(
                     "Config reload: {} is not valid YAML — keeping current config: {e}",
@@ -3055,7 +2937,7 @@ impl ChatServer {
         // boot with (the AFK room taken out of the list while
         // `user_channels.afk_channel` still names it) must not be half
         // applied to the running one: it kept working, and the container
-        // crash-looped on its next restart (review P2-4).
+        // crash-looped on its next restart.
         if let Err(e) = fresh.validate_policy() {
             warn!(
                 "Config reload: {} would not start a server — keeping current config: {e}",
@@ -3166,6 +3048,18 @@ impl ChatServer {
         self.channel_infos = channel_infos_of(&self.channel_list);
         self.default_channel = new_default;
         self.channel_of = new_channel_of;
+        // A room's timer and its recording go by its name as well, and
+        // a rename moves them with its people: `index_rooms` ends those
+        // whose name has nobody behind it.
+        for (old, new) in &renames {
+            let (old, new) = (old.trim(), new.trim());
+            if let Some(since) = self.occupied_since.remove(old) {
+                self.occupied_since.insert(new.to_string(), since);
+            }
+            for rec in self.recordings.values_mut().filter(|r| r.channel == old) {
+                rec.channel = new.to_string();
+            }
+        }
         self.index_rooms();
 
         info!(
@@ -3182,7 +3076,7 @@ impl ChatServer {
         // Memberships per recipient: lobby members other than the
         // recipient itself stay out, as in `Init`. Everyone outside the
         // lobby gets the same bytes: encoded once for all of them; a
-        // lobby session's list adds itself (P3-7).
+        // lobby session's list adds itself.
         let seen: HashMap<ClientId, u16> = self
             .channel_of
             .iter()
@@ -3308,11 +3202,6 @@ impl ChatServer {
                 target.name,
             );
             self.deny_join(client_id, channel_id, ChannelDenyReason::WrongPassword);
-            return;
-        }
-        // A recording channel takes only clients that show its label.
-        if !self.may_join_recording(client_id, channel_id) {
-            self.deny_join(client_id, channel_id, ChannelDenyReason::NotPermitted);
             return;
         }
         if let Some(limit) = target.user_limit
@@ -3491,7 +3380,7 @@ impl ChatServer {
         // Channel-scoped streams are watchable only from the sharer's
         // channel. (The stream is normally invisible from elsewhere —
         // this closes the modified-client path.) Nothing is watchable
-        // from the lobby, which is shown no shares at all (spec §12):
+        // from the lobby, which is shown no shares at all (DECISIONS.md S15):
         // an unseen viewer there still counted in the sharer's health.
         if self.in_lobby(client_id)
             || (info.scope == ShareScope::Channel
@@ -3570,7 +3459,7 @@ impl ChatServer {
         // The line's own interval: its rates and counts cover the time
         // since the last line. They used to divide by this 2 s report
         // interval against a baseline moved every report, so a 10 s
-        // line described its last 2 s (review P3-7).
+        // line described its last 2 s.
         let interval_secs = since_line
             .as_secs_f64()
             .max(VOICE_REPORT_INTERVAL.as_secs_f64());
@@ -3581,13 +3470,10 @@ impl ChatServer {
             };
             let voice = self.voice.seq.take_window(client_id).unwrap_or_default();
             let rtt_ms = stats.rtt.as_millis().min(u128::from(u32::MAX)) as u32;
-            // Nothing of its voice was due: a report of nothing, to a
-            // session that said it can do without (`QUIET_REPORTS`), is
-            // a packet every two seconds for as long as a phone sits in
-            // the lobby — and its radio never rests (review P2-49).
-            let quiet = voice.expected == 0
-                && voice.received == 0
-                && self.has_feature(client_id, features::QUIET_REPORTS);
+            // Nothing of its voice was due: a report of nothing is a
+            // packet every two seconds for as long as a phone sits in
+            // the lobby — and its radio never rests.
+            let quiet = voice.expected == 0 && voice.received == 0;
             if !quiet {
                 self.send_msg(
                     client_id,
@@ -3600,18 +3486,17 @@ impl ChatServer {
                     },
                 );
             }
+            let Some(session) = self.sessions.get_mut(&client_id) else {
+                continue;
+            };
             if logging {
-                self.link_voice.entry(client_id).or_default().add(&voice);
+                session.link_voice.add(&voice);
             }
 
             if log_due {
-                let voice = self.link_voice.remove(&client_id).unwrap_or_default();
-                let base = self
-                    .link_baseline
-                    .get(&client_id)
-                    .copied()
-                    .unwrap_or_default();
-                let username = self.username_of(client_id);
+                let voice = std::mem::take(&mut session.link_voice);
+                let base = std::mem::replace(&mut session.link_baseline, stats);
+                let username = &session.name;
                 let tx_kbit = (stats.bytes_tx.saturating_sub(base.bytes_tx)) as f64 * 8.0
                     / 1000.0
                     / interval_secs;
@@ -3658,7 +3543,6 @@ impl ChatServer {
                         String::new()
                     },
                 );
-                self.link_baseline.insert(client_id, stats);
             }
         }
     }
@@ -3675,10 +3559,9 @@ impl ChatServer {
     // ── Utilities ───────────────────────────────────────────────────
 
     fn username_of(&self, client_id: ClientId) -> String {
-        self.usernames
+        self.sessions
             .get(&client_id)
-            .cloned()
-            .unwrap_or_else(|| format!("User{client_id:x}"))
+            .map_or_else(|| format!("User{client_id:x}"), |s| s.name.clone())
     }
 
     fn print_stats(&self) {
@@ -3686,7 +3569,7 @@ impl ChatServer {
         info!(
             "Connected clients: {} (admitted {}, refused {}, transport-refused {}, \
              address checks {})",
-            self.usernames.len(),
+            self.sessions.len(),
             self.stats.admitted,
             self.stats.refused,
             self.driver.refused_count(),
@@ -3744,13 +3627,12 @@ enum Folded {
     Oversized(usize),
 }
 
-/// Fold one chunk into `uploads[client]`, creating the entry on a fresh
+/// Fold one chunk into a session's `slot`, starting over on a fresh
 /// `upload_id` (which abandons any older partial). `None` while the
 /// upload is still incomplete (or the chunk was a duplicate).
 #[allow(clippy::too_many_arguments)]
 fn fold_upload(
-    uploads: &mut HashMap<ClientId, IncomingUpload>,
-    client_id: ClientId,
+    slot: &mut Option<IncomingUpload>,
     upload_id: u32,
     index: u32,
     count: u32,
@@ -3767,13 +3649,8 @@ fn fold_upload(
         return Some(Folded::Malformed);
     }
 
-    let stale = uploads
-        .get(&client_id)
-        .is_some_and(|u| u.upload_id != upload_id);
-    if stale {
-        uploads.remove(&client_id);
-    }
-    let upload = uploads.entry(client_id).or_insert_with(|| IncomingUpload {
+    slot.take_if(|u| u.upload_id != upload_id);
+    let upload = slot.get_or_insert_with(|| IncomingUpload {
         upload_id,
         count,
         received: 0,
@@ -3789,7 +3666,7 @@ fn fold_upload(
     upload.bytes += data.len();
     if upload.bytes > max_bytes {
         let bytes = upload.bytes;
-        uploads.remove(&client_id);
+        *slot = None;
         return Some(Folded::Oversized(bytes));
     }
     upload.chunks[index as usize] = Some(data);
@@ -3805,7 +3682,7 @@ fn fold_upload(
         return None;
     }
 
-    let upload = uploads.remove(&client_id)?;
+    let upload = slot.take()?;
     let digest = upload.hasher.finish();
     let mut whole = Vec::with_capacity(upload.bytes);
     for chunk in upload.chunks {
@@ -3997,7 +3874,7 @@ mod wake_tests {
 
     /// An idle server sleeps until its next periodic job, not on a
     /// millisecond tick; a database read out shortens the sleep to the
-    /// poll that picks its answer up (review P1-2).
+    /// poll that picks its answer up.
     #[test]
     fn an_idle_server_sleeps_until_its_next_job() {
         let mut config = Config::default();
@@ -4048,7 +3925,7 @@ fn waiting_room(max_clients: usize) -> WaitingRoom {
 /// What failed admissions are counted under: an IPv4 address as it is,
 /// an IPv6 address by its /64. One subscriber holds a whole /64, so
 /// counting each address apart gave a guesser a fresh allowance per
-/// address and the table one entry per address tried (review P2-7).
+/// address and the table one entry per address tried.
 fn failure_source(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
@@ -4117,7 +3994,7 @@ mod reload_tests {
     }
 
     /// A saved file the next start would refuse is not applied to the
-    /// running server (review P2-4); a valid one is.
+    /// running server; a valid one is.
     #[test]
     fn a_reload_the_next_start_would_refuse_is_not_applied() {
         let dir = std::env::temp_dir().join(format!(
@@ -4128,7 +4005,7 @@ mod reload_tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("server.yaml");
         std::fs::write(&path, yaml(&["General", "AFK"])).expect("write");
-        let config = Config::from_file(&path).expect("config");
+        let config = Config::from_file(&path).expect("config").0;
         let mut server = ChatServer::new(config, &ServerIdentity::generate()).expect("server");
         server.watch_config_file(path.clone());
         let mut now = Instant::now();

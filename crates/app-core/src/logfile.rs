@@ -9,10 +9,11 @@
 //! [`SinkWriter`]), which rolls a log past 5 MB over to `baucord.log.1`
 //! — when it is opened and as it is written — so "the end of the log"
 //! reads across both files, the rolled-over one first. The desktop's
-//! grew without limit in its working folder (review 2026-10, P2-47).
+//! grew without limit in its working folder.
 //!
-//! Clearing truncates the file in place: every host keeps it open in
-//! append mode, so its next line lands at the new end — the start.
+//! Clearing sets the file aside under another name ([`set_aside`]), so
+//! that it can be undone. The host's sink has the file open and would
+//! follow it there: [`MOVED`] tells it to open the log's own name again.
 //!
 //! Also here, because every host needs the same: the line format
 //! ([`line`]) and the panic hook ([`install_panic_hook`]).
@@ -21,9 +22,13 @@ use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Counts the times the log was renamed under its sink.
+static MOVED: AtomicU64 = AtomicU64::new(0);
 
 /// Where the host writes the log. The first call wins.
 pub fn set_path(path: PathBuf) {
@@ -65,8 +70,7 @@ pub fn line(ts: impl Display, record: &log::Record) -> String {
 ///
 /// A log past the limit is rolled over to [`rolled_path`], replacing
 /// the one there, and a new file begun. The phones did that at launch
-/// only, so a process alive for days grew its log without limit
-/// (review P3-45).
+/// only, so a process alive for days grew its log without limit.
 pub struct FileSink {
     path: PathBuf,
     limit: u64,
@@ -78,9 +82,10 @@ struct SinkState {
     /// again at the next line.
     file: Option<File>,
     /// Bytes in the file, as far as this handle knows: its length when
-    /// opened plus what was written since. [`clear`] empties the file
-    /// behind our back, so the file itself is asked before a roll.
+    /// opened plus what was written since.
     len: u64,
+    /// [`MOVED`] when the file was opened.
+    moved: u64,
 }
 
 fn append_to(path: &Path) -> io::Result<File> {
@@ -109,6 +114,7 @@ impl FileSink {
         if fs::metadata(&path).is_ok_and(|meta| meta.len() > limit) {
             let _ = fs::rename(&path, rolled_path(&path));
         }
+        let moved = MOVED.load(Ordering::Relaxed);
         let file = append_to(&path)?;
         let len = file.metadata().map_or(0, |meta| meta.len());
         Ok(Self {
@@ -117,6 +123,7 @@ impl FileSink {
             state: Mutex::new(SinkState {
                 file: Some(file),
                 len,
+                moved,
             }),
         })
     }
@@ -135,6 +142,12 @@ impl FileSink {
     /// [`Self::write_line`].
     pub(crate) fn write_bytes(&self, bytes: &[u8]) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let moved = MOVED.load(Ordering::Relaxed);
+        if state.moved != moved {
+            state.moved = moved;
+            state.file = append_to(&self.path).ok();
+            state.len = fs::metadata(&self.path).map_or(0, |meta| meta.len());
+        }
         if state.len > self.limit {
             self.roll(&mut state);
         }
@@ -194,7 +207,7 @@ impl Write for SinkWriter {
 /// thread leaves nothing behind but a log that stops mid-sentence.
 /// Write the panic — thread, message, location, backtrace — to the log
 /// before the abort. The one hook of the desktop and both phone hosts;
-/// each had its own copy (review P3-44).
+/// each had its own copy.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current()
@@ -287,21 +300,88 @@ pub fn upload_bytes(path: &Path, header: &str, max: usize) -> io::Result<Vec<u8>
     Ok(out)
 }
 
-/// Empty the log and remove the rolled-over file. The host's open handle
-/// carries on appending, from the start.
+/// Where [`set_aside`] puts the log: `baucord.log.old`.
+#[must_use]
+pub(crate) fn aside_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    path.with_file_name(name)
+}
+
+/// Rename `from` to `to`, replacing it. `Ok(false)`: there is no `from`.
+fn move_over(from: &Path, to: &Path) -> io::Result<bool> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Start the log over: `baucord.log` becomes `baucord.log.old`, and its
+/// rolled-over half `baucord.log.old.1`, in place of the ones set aside
+/// before — or, with `add`, at the end of them, so that a second press
+/// cannot cost what the first one kept. The sink opens a new file at its
+/// next line. [`bring_back`] undoes it.
 ///
 /// # Errors
-/// The file could not be truncated, or the rolled-over one removed.
-pub fn clear(path: &Path) -> io::Result<()> {
-    match OpenOptions::new().write(true).open(path) {
-        Ok(file) => file.set_len(0)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+/// A file could not be moved or written.
+pub fn set_aside(path: &Path, add: bool) -> io::Result<()> {
+    let old = aside_path(path);
+    let add = add && old.exists();
+    let mut to = old.clone().into_os_string();
+    if add {
+        to.push(".new");
+    }
+    let to = PathBuf::from(to);
+    let moved = move_over(path, &to);
+    // Whatever came of it: the sink's file may be the one that moved.
+    MOVED.fetch_add(1, Ordering::Relaxed);
+    if !moved? {
+        return Ok(());
+    }
+    if add {
+        let rolled = rolled_path(path);
+        let mut file = OpenOptions::new().append(true).open(&old)?;
+        for part in [&rolled, &to] {
+            match File::open(part) {
+                Ok(mut from) => {
+                    io::copy(&mut from, &mut file)?;
+                    drop(from);
+                    fs::remove_file(part)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    } else if !move_over(&rolled_path(path), &rolled_path(&old))? {
+        // An older log's half would come back under this one.
+        let _ = fs::remove_file(rolled_path(&old));
+    }
+    Ok(())
+}
+
+/// Undo [`set_aside`]: the log is what it was, with what was written
+/// since at its end.
+///
+/// # Errors
+/// There is no log set aside, or a file could not be moved or written.
+pub fn bring_back(path: &Path) -> io::Result<()> {
+    let old = aside_path(path);
+    let since = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
-    }
-    match fs::remove_file(rolled_path(path)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    };
+    // First the new lines onto the end of the old file, then the old
+    // file into place: a failure on the way leaves both.
+    let mut file = OpenOptions::new().append(true).open(&old)?;
+    file.write_all(&since)?;
+    drop(file);
+    let moved = move_over(&old, path);
+    MOVED.fetch_add(1, Ordering::Relaxed);
+    moved?;
+    move_over(&rolled_path(&old), &rolled_path(path))?;
+    Ok(())
 }
 
 /// The current log's size plus the rolled-over one's, in bytes.
@@ -350,7 +430,7 @@ mod tests {
         let p = scratch("missing");
         assert_eq!(tail_lines(&p, 100, 4096).unwrap(), "");
         assert_eq!(total_len(&p), 0);
-        clear(&p).unwrap();
+        set_aside(&p, false).unwrap();
     }
 
     #[test]
@@ -464,18 +544,19 @@ mod tests {
         assert!(!rolled_path(&q).exists());
     }
 
-    /// Settings → Debug → Clear empties the file behind the sink's
-    /// back: its count is stale, and must not roll a short file over
-    /// (which would also replace the older one with it).
+    /// Settings → Debug → Clear, with the host writing: its next line
+    /// starts a new file, and the old one is whole under its new name.
     #[test]
-    fn a_log_cleared_behind_the_sink_is_not_rolled_over() {
-        let p = scratch("sink-clear");
+    fn a_log_set_aside_starts_over_and_the_sink_follows() {
+        let p = scratch("sink-aside");
         let sink = FileSink::with_limit(p.clone(), 100).unwrap();
         for i in 0..9 {
             sink.write_line(&format!("line {i:05}"));
         }
-        clear(&p).unwrap();
-        // By the sink's count these take it past the limit.
+        fs::write(rolled_path(&p), "older\n").unwrap();
+        set_aside(&p, false).unwrap();
+        assert_eq!(total_len(&p), 0);
+        // By the count from before, these would take it past the limit.
         sink.write_line("after 1");
         sink.write_line("after 2");
         sink.write_line("after 3");
@@ -484,23 +565,56 @@ mod tests {
             "after 1\nafter 2\nafter 3\n"
         );
         assert!(!rolled_path(&p).exists());
+        let old = fs::read_to_string(p.with_file_name("baucord.log.old")).unwrap();
+        assert!(old.starts_with("line 00000\n") && old.ends_with("line 00008\n"));
     }
 
     #[test]
-    fn clearing_empties_both_files_and_appending_starts_over() {
-        let p = scratch("clear");
-        fs::write(rolled_path(&p), "old\n").unwrap();
-        // The host's own handle, open for appending as the loggers are.
-        let mut host = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
-            .unwrap();
-        host.write_all(b"before\n").unwrap();
-        clear(&p).unwrap();
-        assert!(!rolled_path(&p).exists());
-        assert_eq!(total_len(&p), 0);
-        host.write_all(b"after\n").unwrap();
-        assert_eq!(fs::read_to_string(&p).unwrap(), "after\n");
+    fn a_log_set_aside_comes_back_with_what_was_written_since() {
+        let p = scratch("bring-back");
+        let sink = FileSink::with_limit(p.clone(), 1000).unwrap();
+        sink.write_line("before");
+        fs::write(rolled_path(&p), "older\n").unwrap();
+        set_aside(&p, false).unwrap();
+        sink.write_line("since");
+        bring_back(&p).unwrap();
+        sink.write_line("after");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "before\nsince\nafter\n");
+        assert_eq!(
+            tail_lines(&p, 9, 4096).unwrap(),
+            "older\nbefore\nsince\nafter"
+        );
+        assert!(!aside_path(&p).exists());
+        // Once only.
+        assert!(bring_back(&p).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "before\nsince\nafter\n");
+    }
+
+    /// Clearing twice keeps the last log cleared, and nothing of an
+    /// older one under it.
+    #[test]
+    fn setting_aside_again_replaces_the_one_before() {
+        let p = scratch("aside-twice");
+        fs::write(&p, "first\n").unwrap();
+        fs::write(rolled_path(&p), "first, older\n").unwrap();
+        set_aside(&p, false).unwrap();
+        fs::write(&p, "second\n").unwrap();
+        set_aside(&p, false).unwrap();
+        bring_back(&p).unwrap();
+        assert_eq!(tail_lines(&p, 9, 4096).unwrap(), "second");
+    }
+
+    /// Clear pressed twice: Undo still brings back all of it.
+    #[test]
+    fn setting_aside_onto_the_one_before_keeps_both() {
+        let p = scratch("aside-add");
+        let sink = FileSink::with_limit(p.clone(), 1000).unwrap();
+        sink.write_line("first");
+        set_aside(&p, true).unwrap();
+        sink.write_line("second");
+        set_aside(&p, true).unwrap();
+        sink.write_line("third");
+        bring_back(&p).unwrap();
+        assert_eq!(tail_lines(&p, 9, 4096).unwrap(), "first\nsecond\nthird");
     }
 }

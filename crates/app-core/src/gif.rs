@@ -104,7 +104,7 @@ impl GifStream {
         let ms = num.checked_div(den).unwrap_or(100);
         // 10 ms or less plays as 100 ms, as browsers do: a GIF saying
         // 10 ms was never meant to run at 100 frames a second, and
-        // here each frame is a decode (review 2026-10, P3-6).
+        // here each frame is a decode.
         let delay_ms = if ms <= 10 { 100 } else { ms };
         let buf = frame.into_buffer();
         self.width = buf.width();

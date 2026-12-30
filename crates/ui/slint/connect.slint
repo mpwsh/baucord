@@ -1,162 +1,142 @@
-// connect.slint — the connect view.
+// connect.slint — the first view: who you are and where to.
 //
-// Nickname + the saved-server dropdown (which server to join, shown by
-// name; the pencil jumps to Settings → Servers), Connect,
-// Settings/Quit and the terms line, as a centered rounded card. What
-// the card has to say — the 5 s notice, a verdict, a missing device —
-// is a toast at the top of the window (main.slint), so the form never
-// moves. A window shorter than the card scrolls. Values live in State
-// so they survive failed attempts and reconnects.
-//
-// The device key is the login; an invite code is only needed on the
-// first visit. When the server asks for one (unknown device, or a code
-// that did not admit), the host flips `State.invite-prompt` and an
-// inline box appears: type the code and Connect retries. Verdicts that stay (banned, name in use, device
-// unlinked, removed) go to `State.connect-notice`.
+// Verdicts that stay until the next attempt (banned, name in use,
+// removed) go to `State.connect-notice`, over this.
 
+import { ScrollView } from "std-widgets.slint";
 import { IconSet } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic } from "globals.slint";
-import { Btn, Card, Field, FieldLabel, IconBtn, Dropdown } from "widgets.slint";
-import { ScrollView } from "std-widgets.slint";
+import { Btn, BtnKind, ToolIcon } from "kit/buttons.slint";
+import { Field, Picker } from "kit/inputs.slint";
+import { Logo } from "kit/marks.slint";
+import { Pressable } from "kit/pressable.slint";
+import { Labelled } from "dialogs.slint";
 
 export component ConnectView inherits Rectangle {
-    background: Theme.bg-primary;
-    // The card is 400 px where it fits; a 375 pt phone is narrower, and
-    // keeps a margin each side instead (review P3-40).
-    property <length> side: Math.max(Theme.gap-md, (root.width - 400px) / 2);
-    /// The toasts that stay at the top of the window (main.slint): the
-    /// card centres in what is left below them.
+    background: Theme.ground;
+    property <length> side: Math.max(Theme.margin, (root.width - 380px) / 2);
+    /// The toasts at the top of the window: the form centres in what is
+    /// left below them.
     in property <length> top-clearance;
 
     ScrollView {
-        mouse-drag-pan-enabled: State.touch-host;
-
-        // Centered across by its padding, not by a HorizontalLayout, so
-        // the card's wrapped lines report their full height
-        // (SESSION-GUIDE §4).
+        mouse-drag-pan-enabled: Theme.touch;
+        horizontal-scrollbar-policy: always-off;
+        // Centred by its padding, not by a HorizontalLayout, so wrapped
+        // lines report their full height.
         VerticalLayout {
             alignment: center;
-            padding-top: root.top-clearance + Theme.gap-md;
-            padding-bottom: Theme.gap-md;
+            padding-top: root.top-clearance + Theme.gap-xl;
+            padding-bottom: Theme.gap-xl;
             padding-left: root.side;
             padding-right: root.side;
+            spacing: Theme.gap-lg;
 
-            Card {
-                VerticalLayout {
-                    padding: Theme.gap-xl;
+            HorizontalLayout {
+                alignment: center;
+                Logo { }
+            }
+            VerticalLayout {
+                spacing: Theme.gap-xs;
+                padding-bottom: Theme.gap-sm;
+                Text {
+                    text: "baucord";
+                    color: Theme.strong;
+                    font-size: Theme.title * 1.4;
+                    font-weight: Theme.bold;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: Tr.app-tagline;
+                    color: Theme.text-dim;
+                    font-size: Theme.body;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            Labelled {
+                label: Tr.nickname;
+                Field {
+                    name: Tr.nickname;
+                    text <=> State.nickname;
+                    accepted => { Logic.connect-clicked(); }
+                }
+            }
+            Labelled {
+                label: Tr.server;
+                HorizontalLayout {
+                    spacing: Theme.gap-sm;
+                    Picker {
+                        name: Tr.server;
+                        horizontal-stretch: 1;
+                        options: State.server-names;
+                        current <=> State.server-index;
+                        selected(i) => { Logic.connect-server-selected(i); }
+                    }
+                    ToolIcon {
+                        icon: IconSet.Pencil;
+                        name: Tr.server-manage;
+                        clicked => { Logic.edit-servers(); }
+                    }
+                }
+            }
+            // The server wants a code: Connect tries again with it.
+            if State.invite-prompt : Labelled {
+                label: Tr.invite-code;
+                Field {
+                    name: Tr.invite-code;
+                    text <=> State.invite-code;
+                    placeholder: Tr.invite-code-placeholder;
+                    hint: State.invite-prompt-text;
+                    accepted => { Logic.connect-clicked(); }
+                    init => { self.take-focus(); }
+                }
+            }
+            VerticalLayout {
+                padding-top: Theme.gap-sm;
+                spacing: Theme.gap-md;
+                Btn {
+                    text: Tr.connect;
+                    kind: BtnKind.primary;
+                    clicked => { Logic.connect-clicked(); }
+                }
+                HorizontalLayout {
                     spacing: Theme.gap-md;
-
-                    Text {
-                        text: "baucord";
-                        color: Theme.text-primary;
-                        font-size: Theme.font-title;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                    }
-                    Text {
-                        text: Tr.app-tagline;
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-sm;
-                        horizontal-alignment: center;
-                    }
-                    // Where the notice line used to be: room between
-                    // the title and the form.
-                    Rectangle { height: Theme.gap-xs; }
-
-                    FieldLabel { text: Tr.nickname; }
-                    nick := Field {
-                        text <=> State.nickname;
-                        accepted => { Logic.connect-clicked(); }
-                    }
-
-                    FieldLabel { text: Tr.settings-server; }
-                    HorizontalLayout {
-                        spacing: Theme.gap-sm;
-                        Dropdown {
-                            horizontal-stretch: 1;
-                            options: State.server-names;
-                            current <=> State.server-index;
-                            selected(i) => { Logic.connect-server-selected(i); }
-                        }
-                        IconBtn {
-                            size: 36px;
-                            icon: IconSet.Pencil;
-                            tooltip: Tr.server-manage;
-                            clicked => { Logic.edit-servers(); }
-                        }
-                    }
-
-                    // The server wants an invite code: ask for it here, then
-                    // Connect retries with it.
-                    if State.invite-prompt : VerticalLayout {
-                        spacing: Theme.gap-sm;
-                        Text {
-                            text: State.invite-prompt-text;
-                            color: Theme.warning;
-                            font-size: Theme.font-sm;
-                            wrap: word-wrap;
-                            min-height: self.preferred-height;
-                        }
-                        FieldLabel { text: Tr.invite-code; }
-                        Field {
-                            text <=> State.invite-code;
-                            placeholder: Tr.invite-code-placeholder;
-                            accepted => { Logic.connect-clicked(); }
-                        }
-                    }
-
                     Btn {
-                        text: Tr.connect;
-                        accent: true;
-                        height: 42px;
-                        clicked => { Logic.connect-clicked(); }
+                        horizontal-stretch: 1;
+                        text: Tr.settings;
+                        clicked => { Logic.open-settings(); }
                     }
-
-                    HorizontalLayout {
-                        spacing: Theme.gap-sm;
-                        Btn { text: Tr.settings; clicked => { Logic.open-settings(); } }
-                        if State.can-quit : Btn { text: Tr.quit; clicked => { Logic.quit(); } }
+                    if State.can-quit : Btn {
+                        horizontal-stretch: 1;
+                        text: Tr.quit;
+                        clicked => { Logic.quit(); }
                     }
-
-                    // Connecting is agreeing to the terms (1.2): said once, small,
-                    // with the whole line a way to read them. One line where it
-                    // fits; on a narrow phone the link drops to a second line
-                    // instead of running past the card's edge (360 dp is
-                    // narrower than the sentence; review P3-40).
-                    Rectangle {
-                        property <length> line-width: terms-notice.preferred-width + 3px + terms-link.preferred-width;
-                        property <bool> stacked: self.line-width > self.width;
-                        // A little taller than the text: a finger's worth to tap.
-                        height: (self.stacked ? terms-notice.preferred-height + terms-link.preferred-height
-                            : terms-notice.preferred-height) + 10px;
-                        terms-notice := Text {
-                            x: parent.stacked ? (parent.width - self.width) / 2 : (parent.width - parent.line-width) / 2;
-                            y: 5px;
-                            width: self.preferred-width;
-                            height: self.preferred-height;
-                            text: Tr.terms-notice;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                        }
-                        terms-link := Text {
-                            x: parent.stacked ? (parent.width - self.width) / 2 : terms-notice.x + terms-notice.width + 3px;
-                            y: parent.stacked ? terms-notice.y + terms-notice.height : 5px;
-                            width: self.preferred-width;
-                            height: self.preferred-height;
+                }
+            }
+            // Connecting is agreeing to the terms: the line is a link.
+            terms := Pressable {
+                height: Math.max(Theme.target, words.preferred-height);
+                name: Tr.terms-link;
+                ring-corner: Theme.radius-sm;
+                clicked => { Logic.link-clicked(State.terms-url); }
+                words := HorizontalLayout {
+                    alignment: center;
+                    // Slint draws no underline on plain text: a line
+                    // under the words says they are a link.
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
                             text: Tr.terms-link;
-                            color: terms-touch.has-hover ? Theme.accent-text : Theme.text-secondary;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
-                            animate color { duration: 120ms; }
+                            color: Theme.highlight-text;
+                            font-size: Theme.small;
+                            font-weight: Theme.semibold;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
                         }
-                        terms-touch := TouchArea {
-                            x: Math.min(terms-notice.x, terms-link.x);
-                            width: parent.stacked ? Math.max(terms-notice.width, terms-link.width) : parent.line-width;
-                            mouse-cursor: pointer;
-                            clicked => { Logic.link-clicked(State.terms-url); }
-                        }
+                        Rectangle { height: 1px; background: Theme.highlight-text; }
                     }
                 }
             }

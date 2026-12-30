@@ -1,10 +1,12 @@
-# Builds the iOS app on release (or manual run), then, depending on the
-# secrets present (ios/README.md §3b, §3c; IOS-SPEC.md D37, D67):
-# - the certificate and an Ad Hoc profile: an Ad Hoc .ipa, attached to the
-#   release;
+# Builds the iOS app. The release train calls it with a tag
+# (release-train.yml); *Run workflow* here builds any branch, to try. What
+# comes out depends on the secrets present (ios/README.md §3b, §3c;
+# IOS-SPEC.md D37, D67):
+# - the certificate and an Ad Hoc profile: an Ad Hoc .ipa, which the train
+#   attaches to the release;
 # - the certificate, an App Store profile and an App Store Connect API key:
-#   the build uploaded to TestFlight (on a release; on a manual run only
-#   when its "testflight" box is ticked);
+#   the build uploaded to TestFlight (from the train on a release; by hand
+#   only when its box is ticked);
 # - neither: the unsigned build, as a workflow artifact only.
 # Both profiles may be present: one archive, two exports.
 # Secrets: IOS_CERTIFICATE_P12_BASE64, IOS_CERTIFICATE_PASSWORD,
@@ -14,84 +16,69 @@
 name: ios-release
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       tag:
-        description: "Tag to label the build with (dry run: the .ipa is a workflow artifact, not a release asset)"
-        default: "manual"
+        description: "The release tag to build"
+        type: string
+        required: true
+      build:
+        description: "The build number: above every one App Store Connect has seen"
+        type: string
+        required: true
+      testflight:
+        description: "Upload the build to TestFlight"
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
       testflight:
         description: "Also upload the build to TestFlight (needs the App Store profile and API key secrets)"
         type: boolean
         default: false
 
 permissions:
-  contents: write   # gh release upload
+  contents: read
 
 jobs:
-  # A manual run with a release tag builds that tag, as the other
-  # release workflows do; it labelled whatever branch it ran on with
-  # the tag it was given (P3-53).
+  # The train has made the notices and run the checks already, in the
+  # same run.
   licenses:
+    if: ${{ inputs.tag == '' }}
     uses: ./.github/workflows/licenses.yml
-    with:
-      ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
 
-  # The checks (format, lints, tests) before the Mac runner starts:
-  # nothing is attached or sent to TestFlight from a commit that failed
-  # them (review 2026-10-27, P1-4). The upload needs the archive, so
-  # the build waits for the checks rather than running beside them; a
-  # dry run (no tag, no TestFlight) skips them.
+  # Nothing goes to TestFlight from a commit that failed the checks. A dry run uploads nothing and skips them.
   check:
-    if: ${{ github.event_name == 'release' || startsWith(github.event.inputs.tag, 'v') || github.event.inputs.testflight == 'true' }}
+    if: ${{ inputs.tag == '' && inputs.testflight }}
     uses: ./.github/workflows/pr-check.yaml
-    with:
-      ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
 
   ipa:
-    # `!cancelled()`: a dry run skips the check and still builds; a
-    # failed check stops the build.
     needs: [licenses, check]
-    if: ${{ !cancelled() && needs.licenses.result == 'success' && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
+    if: ${{ !cancelled() && !failure() }}
     runs-on: macos-26
     timeout-minutes: 120
     env:
-      TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+      TAG: ${{ inputs.tag || 'manual' }}
       XCODE_APP: /Applications/Xcode_26.6.app
       BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'dev.baucord' }}
       # Secrets can't be tested in a step's `if:`; these env copies can.
       P12_B64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
       PROFILE_B64: ${{ secrets.IOS_PROFILE_BASE64 }}
       APPSTORE_PROFILE_B64: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
-      # A release uploads whenever it can; a manual run only when asked.
-      WANT_TESTFLIGHT: ${{ github.event_name == 'release' || github.event.inputs.testflight == 'true' }}
+      WANT_TESTFLIGHT: ${{ inputs.testflight }}
       # The runner's CMake 4 rejects libopus' old cmake_minimum_required.
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - name: Check out source
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
+          ref: ${{ inputs.tag }}
 
       - name: Download license files
         uses: actions/download-artifact@v8
         with:
           name: licenses
           path: .
-
-      - name: Check tag matches crate version
-        if: startsWith(env.TAG, 'v')
-        run: |
-          set -eu
-          CRATE="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
-          if [ "${TAG#v}" != "$CRATE" ]; then
-            # No backticks inside these quotes: they would run a command
-            # (review 2026-10, P3-58).
-            echo "::error::release tag $TAG, but Cargo.toml says $CRATE — bump [workspace.package], then tag v$CRATE"
-            exit 1
-          fi
-          echo "version $CRATE"
 
       - name: Select Xcode and install XcodeGen
         run: |
@@ -107,14 +94,6 @@ jobs:
           rustup toolchain install
           rustup target add aarch64-apple-ios
           rustup show active-toolchain
-
-      # Saved by none: a dispatch's cache is scoped to its branch too,
-      # and could evict main's (review 2026-10, P2-48).
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ios-release-arm64
-          save-if: false
 
       - name: Install signing certificate and profiles
         if: ${{ env.P12_B64 != '' && (env.PROFILE_B64 != '' || env.APPSTORE_PROFILE_B64 != '') }}
@@ -212,15 +191,22 @@ jobs:
             echo "ARCHIVE_PROFILE_NAME=${ADHOC_PROFILE_NAME:-$APPSTORE_PROFILE_NAME}"
           } >> "$GITHUB_ENV"
 
+      # App Store Connect takes three numbers and no more: a pre-release
+      # goes up under the version it leads to, told apart by its build.
+      # The train says the build number; a run by hand counts it the same
+      # way (minutes since 1970, see release-train.yml).
       - name: Generate Xcode project
         working-directory: ios
+        env:
+          BUILD_NUMBER: ${{ inputs.build }}
         run: |
           set -eux
+          BUILD_NUMBER="${BUILD_NUMBER:-$(( $(date +%s) / 60 ))}"
           VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' ../Cargo.toml)"
           printf '%s\n' \
             "// Written by .github/workflows/ios-release.yml." \
-            "MARKETING_VERSION = $VERSION" \
-            "CURRENT_PROJECT_VERSION = ${{ github.run_number }}" > Config/Version.xcconfig
+            "MARKETING_VERSION = ${VERSION%%-*}" \
+            "CURRENT_PROJECT_VERSION = $BUILD_NUMBER" > Config/Version.xcconfig
           xcodegen generate --quiet
 
       - name: Archive app (Release, arm64)
@@ -253,7 +239,7 @@ jobs:
           APP="$RUNNER_TEMP/baucord.xcarchive/Products/Applications/baucord.app"
           lipo -info "$APP/baucord"
           # From a file: awk stops at the first match, and the otool it
-          # cut off would fail the step under pipefail (P3-58).
+          # cut off would fail the step under pipefail.
           otool -l "$APP/baucord" > "$RUNNER_TEMP/loadcmds.txt"
           MINOS="$(awk '/LC_BUILD_VERSION/ { f = 1 } f && /minos/ { print $2; exit }' "$RUNNER_TEMP/loadcmds.txt")"
           echo "minos: $MINOS"
@@ -431,12 +417,6 @@ jobs:
             ${{ steps.out.outputs.ipa }}
             ${{ steps.out.outputs.dsyms }}
           if-no-files-found: error
-
-      - name: Attach .ipa to release
-        if: ${{ github.event_name == 'release' && env.ADHOC_PROFILE_NAME != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "${{ steps.out.outputs.ipa }}" --clobber
 
       - name: Delete signing keychain
         if: ${{ always() && env.KEYCHAIN != '' }}

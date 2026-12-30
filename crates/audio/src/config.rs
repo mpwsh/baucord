@@ -80,7 +80,7 @@ impl Default for VoiceChatConfig {
 ///
 /// Used by the jitter buffer / mixer on the output side.
 // Saved in the client's settings file; the feature that gated these
-// derives was always on (review 2026-10, P3-63).
+// derives was always on.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PeerAudioSettings {
     /// Playback volume multiplier (0.0–2.0). Default 1.0.

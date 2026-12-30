@@ -1,0 +1,435 @@
+//! The iPhone's cameras (`AVCaptureSession`) as a [`Camera`].
+//!
+//! One session, one input, one video output. The output calls a
+//! delegate on a queue of its own, which keeps the newest picture and
+//! rings; [`Camera::frame`] waits for the ring on the camera thread and
+//! copies the picture out. iOS turns the pictures itself: the
+//! connection is told which way up the screen is, and hands them over
+//! upright. While no camera is open nothing of this runs: no thread, no
+//! timer, no session.
+//!
+//! The permission is asked for by the host, before the camera thread is
+//! told to start (`Hooks::ask_camera`): the prompt's answer comes on a
+//! callback.
+
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use log::{info, warn};
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
+use objc2_av_foundation::{
+    AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput,
+    AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureOutput,
+    AVCaptureSession, AVCaptureSessionPreset640x480, AVCaptureVideoDataOutput,
+    AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
+};
+use objc2_core_foundation::CFRetained;
+use objc2_core_media::CMSampleBuffer;
+use objc2_core_video::{
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
+
+use crate::camera::{Camera, CameraError, CameraInfo, BACK, FRONT};
+use crate::upright::{Pace, PHONE_FPS};
+use crate::{yuv, Frame, PixelFormat};
+
+/// How long the camera may say nothing before it is taken as gone.
+const SILENT: Duration = Duration::from_secs(5);
+/// What the preset gives, held upright or sideways.
+const LONG: u32 = 640;
+const SHORT: u32 = 480;
+
+/// Which way up the screen is, as `UIInterfaceOrientation` numbers it;
+/// `AVCaptureVideoOrientation` numbers the same four the same way.
+static SCREEN: AtomicIsize = AtomicIsize::new(1);
+
+/// The screen was turned (`UIInterfaceOrientation`'s raw value). An
+/// open camera follows from its next picture.
+pub fn set_interface_orientation(orientation: isize) {
+    if (1..=4).contains(&orientation) {
+        SCREEN.store(orientation, Ordering::Relaxed);
+    }
+}
+
+// ── The delegate ────────────────────────────────────────────────────────
+
+/// A retained sample on its way from the output's queue to the camera
+/// thread.
+struct Sample(CFRetained<CMSampleBuffer>);
+
+// SAFETY: Core Media's objects count their references atomically and may
+// be used from any thread; one thread holds this one at a time (it moves
+// through a mutex).
+unsafe impl Send for Sample {}
+
+/// Between the two threads: the newest picture, and the bell.
+struct Slot {
+    newest: Mutex<Option<Sample>>,
+    ring: SyncSender<()>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; no `Drop`.
+    #[unsafe(super(NSObject))]
+    #[ivars = Arc<Slot>]
+    struct Pictures;
+
+    // SAFETY: the class is an `NSObject` subclass, which is all the
+    // protocol asks.
+    unsafe impl NSObjectProtocol for Pictures {}
+
+    // SAFETY: the method has the selector and signature the protocol
+    // declares, and touches only what may be touched from any thread.
+    unsafe impl AVCaptureVideoDataOutputSampleBufferDelegate for Pictures {
+        #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
+        fn picture(
+            &self,
+            _output: &AVCaptureOutput,
+            sample: &CMSampleBuffer,
+            _connection: &AVCaptureConnection,
+        ) {
+            let slot = self.ivars();
+            if let Ok(mut newest) = slot.newest.lock() {
+                // SAFETY: a valid sample, retained past the call. At most
+                // this one is held, so the output's pool never runs dry.
+                *newest = Some(Sample(unsafe { CFRetained::retain(NonNull::from(sample)) }));
+            }
+            let _ = slot.ring.try_send(());
+        }
+    }
+);
+
+impl Pictures {
+    fn new(slot: Arc<Slot>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(slot);
+        // SAFETY: NSObject's designated initialiser.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+// ── What cameras there are ──────────────────────────────────────────────
+
+fn device(front: bool) -> Option<Retained<AVCaptureDevice>> {
+    let position = if front {
+        AVCaptureDevicePosition::Front
+    } else {
+        AVCaptureDevicePosition::Back
+    };
+    // SAFETY: constants of AVFoundation, and a class method that may be
+    // called from any thread.
+    unsafe {
+        AVCaptureDevice::defaultDeviceWithDeviceType_mediaType_position(
+            AVCaptureDeviceTypeBuiltInWideAngleCamera,
+            Some(AVMediaTypeVideo?),
+            position,
+        )
+    }
+}
+
+/// The front camera first: the one a call starts with.
+pub fn list() -> Vec<CameraInfo> {
+    [(true, FRONT), (false, BACK)]
+        .into_iter()
+        .filter(|(front, _)| device(*front).is_some())
+        .zip(0u32..)
+        .map(|((_, name), index)| CameraInfo {
+            index,
+            name: name.to_string(),
+        })
+        .collect()
+}
+
+// ── An open camera ──────────────────────────────────────────────────────
+
+pub struct AvCamera {
+    session: Retained<AVCaptureSession>,
+    output: Retained<AVCaptureVideoDataOutput>,
+    connection: Retained<AVCaptureConnection>,
+    _delegate: Retained<Pictures>,
+    _queue: DispatchRetained<DispatchQueue>,
+    slot: Arc<Slot>,
+    rang: Receiver<()>,
+    name: &'static str,
+    /// What the connection was last told ([`SCREEN`]).
+    orientation: isize,
+    opened: Instant,
+    pace: Pace,
+    spare: Option<Vec<u8>>,
+}
+
+impl Drop for AvCamera {
+    fn drop(&mut self) {
+        // SAFETY: a running session we own, on the thread that started
+        // it. The call returns once the capture has stopped.
+        unsafe {
+            self.output.setSampleBufferDelegate_queue(None, None);
+            self.session.stopRunning();
+        }
+    }
+}
+
+/// Asks for the camera: iOS shows its prompt once, and answers at once
+/// after that. `then` runs on a thread of the system's.
+pub fn ask_access(then: impl FnOnce(bool) + Send + 'static) {
+    let then = Mutex::new(Some(then));
+    let answered = RcBlock::new(move |granted: Bool| {
+        if let Some(then) = then.lock().ok().and_then(|mut then| then.take()) {
+            then(granted.as_bool());
+        }
+    });
+    // SAFETY: a constant of AVFoundation and a class method that may be
+    // called from any thread; the block is `'static` and what it holds
+    // may be sent.
+    unsafe {
+        if let Some(video) = AVMediaTypeVideo {
+            AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &answered);
+        }
+    }
+}
+
+/// Whether the person allowed the camera: the host has asked by now.
+fn allowed() -> bool {
+    // SAFETY: a constant of AVFoundation and a class method that may be
+    // called from any thread.
+    unsafe {
+        AVMediaTypeVideo.is_some_and(|video| {
+            AVCaptureDevice::authorizationStatusForMediaType(video)
+                == AVAuthorizationStatus::Authorized
+        })
+    }
+}
+
+pub fn open(index: u32) -> Result<AvCamera, CameraError> {
+    if !allowed() {
+        return Err(CameraError::NotAllowed);
+    }
+    let info = list()
+        .into_iter()
+        .nth(index as usize)
+        .ok_or(CameraError::NoCamera)?;
+    let front = info.name == FRONT;
+    let refused = |what: &str| CameraError::Backend(format!("{what} refused"));
+    let device = device(front).ok_or(CameraError::NoCamera)?;
+
+    let (ring, rang) = sync_channel(1);
+    let slot = Arc::new(Slot {
+        newest: Mutex::new(None),
+        ring,
+    });
+    let delegate = Pictures::new(Arc::clone(&slot));
+    let queue = DispatchQueue::new("dev.baucord.camera", None);
+
+    // SAFETY (this block): objects made here and used on this thread
+    // until the session runs. Every `add` and every preset is asked for
+    // first, which is what keeps AVFoundation from throwing. The delegate
+    // and its queue live as long as the output (`AvCamera`).
+    let (session, output, connection) = unsafe {
+        let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device)
+            .map_err(|e| CameraError::Backend(e.localizedDescription().to_string()))?;
+        let session = AVCaptureSession::new();
+        session.beginConfiguration();
+        if session.canSetSessionPreset(AVCaptureSessionPreset640x480) {
+            session.setSessionPreset(AVCaptureSessionPreset640x480);
+        }
+        if !session.canAddInput(&input) {
+            return Err(refused("camera input"));
+        }
+        session.addInput(&input);
+
+        let output = AVCaptureVideoDataOutput::new();
+        let key: &NSString = {
+            let key: &objc2_core_foundation::CFString = kCVPixelBufferPixelFormatTypeKey;
+            // CFString and NSString are the same object, bridged.
+            &*(&raw const *key).cast::<NSString>()
+        };
+        let bgra = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+        let bgra: &AnyObject = bgra.as_ref();
+        let settings = NSDictionary::from_slices(&[key], &[bgra]);
+        output.setVideoSettings(Some(&settings));
+        output.setAlwaysDiscardsLateVideoFrames(true);
+        output.setSampleBufferDelegate_queue(
+            Some(ProtocolObject::from_ref(&*delegate)),
+            Some(&queue),
+        );
+        if !session.canAddOutput(&output) {
+            return Err(refused("camera output"));
+        }
+        session.addOutput(&output);
+        let connection = AVMediaTypeVideo
+            .and_then(|video| output.connectionWithMediaType(video))
+            .ok_or_else(|| refused("camera connection"))?;
+        // What is sent is never a mirror; the self-view flips itself.
+        if connection.isVideoMirroringSupported() {
+            connection.setAutomaticallyAdjustsVideoMirroring(false);
+            connection.setVideoMirrored(false);
+        }
+        session.commitConfiguration();
+        (session, output, connection)
+    };
+
+    let mut camera = AvCamera {
+        session,
+        output,
+        connection,
+        _delegate: delegate,
+        _queue: queue,
+        slot,
+        rang,
+        name: if front { FRONT } else { BACK },
+        orientation: 0,
+        opened: Instant::now(),
+        pace: Pace::default(),
+        spare: None,
+    };
+    camera.follow_the_screen();
+    // SAFETY: a configured session; the call returns once it runs, or
+    // has failed to, and then no picture comes and `next` says so.
+    unsafe { camera.session.startRunning() };
+    info!("camera: {}, {LONG}x{SHORT}", camera.name);
+    Ok(camera)
+}
+
+impl AvCamera {
+    /// Tells the connection which way up the screen is, when it changed.
+    #[expect(
+        deprecated,
+        reason = "by orientation iOS knows how each camera is mounted; by angle, its successor, the app has to"
+    )]
+    fn follow_the_screen(&mut self) {
+        use objc2_av_foundation::AVCaptureVideoOrientation;
+
+        let screen = SCREEN.load(Ordering::Relaxed);
+        if screen == self.orientation {
+            return;
+        }
+        self.orientation = screen;
+        // SAFETY: asked first, as AVFoundation wants; the value is one of
+        // the four it names (`set_interface_orientation`).
+        unsafe {
+            if self.connection.isVideoOrientationSupported() {
+                self.connection
+                    .setVideoOrientation(AVCaptureVideoOrientation(screen));
+            }
+        }
+    }
+
+    /// The next picture the rate lets through, waited for.
+    fn next(&mut self) -> Result<Sample, CameraError> {
+        loop {
+            self.follow_the_screen();
+            match self.rang.recv_timeout(SILENT) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(CameraError::Backend(format!("no picture for {SILENT:?}")));
+                }
+                // The slot holds a sender: not while we do.
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(CameraError::Backend("the camera closed".into()));
+                }
+            }
+            let newest = self.slot.newest.lock().ok().and_then(|mut n| n.take());
+            if let Some(sample) = newest
+                && self.pace.take(Instant::now())
+            {
+                return Ok(sample);
+            }
+        }
+    }
+}
+
+/// The picture of `sample`, its rows packed into `out`; its size.
+fn copy_out(sample: &CMSampleBuffer, out: &mut Vec<u8>) -> Result<(u32, u32), CameraError> {
+    let bad = |what: String| CameraError::Decode(what);
+    // SAFETY: a valid sample buffer; the image is retained.
+    let image = unsafe { sample.image_buffer() }.ok_or_else(|| bad("no picture".into()))?;
+    let height = CVPixelBufferGetHeight(&image);
+    let side = |v: usize| u32::try_from(v).map_err(|_| bad(format!("a side of {v}")));
+    let (w, h) = (side(CVPixelBufferGetWidth(&image))?, side(height)?);
+    let format = CVPixelBufferGetPixelFormatType(&image);
+    if format != kCVPixelFormatType_32BGRA {
+        return Err(bad(format!("pixel format {format:#x}")));
+    }
+    // SAFETY: a valid pixel buffer, unlocked below on every path.
+    let locked = unsafe { CVPixelBufferLockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
+    if locked != 0 {
+        return Err(bad(format!("lock: CVReturn {locked}")));
+    }
+    let stride = CVPixelBufferGetBytesPerRow(&image);
+    let base = CVPixelBufferGetBaseAddress(&image);
+    let copied = if base.is_null() {
+        Err("no base address".to_string())
+    } else {
+        // SAFETY: while locked, `base` points at `height` rows of
+        // `stride` bytes.
+        let rows = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), stride * height) };
+        yuv::pack_rows(rows, stride, w, h, out)
+    };
+    // SAFETY: locked above, with the same flags.
+    let unlocked =
+        unsafe { CVPixelBufferUnlockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
+    if unlocked != 0 {
+        warn!("camera: unlock: CVReturn {unlocked}");
+    }
+    copied.map_err(bad)?;
+    Ok((w, h))
+}
+
+impl Camera for AvCamera {
+    fn frame(&mut self) -> Result<Frame, CameraError> {
+        let mut data = self.spare.take().unwrap_or_default();
+        data.clear();
+        // The camera thread is ours, not a run loop's: nobody else drains
+        // what AVFoundation autoreleases on it.
+        let (width, height) = autoreleasepool(|_| {
+            let sample = self.next()?;
+            copy_out(&sample.0, &mut data)
+        })?;
+        Ok(Frame {
+            data,
+            width,
+            height,
+            timestamp_ms: u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX),
+            format: PixelFormat::Bgra,
+        })
+    }
+
+    fn skip(&mut self) -> Result<(), CameraError> {
+        autoreleasepool(|_| self.next().map(drop))
+    }
+
+    fn recycle(&mut self, data: Vec<u8>) {
+        self.spare = Some(data);
+    }
+
+    fn size(&self) -> (u32, u32) {
+        // 3 and 4 are the sideways ones.
+        if self.orientation >= 3 {
+            (LONG, SHORT)
+        } else {
+            (SHORT, LONG)
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn heights(&mut self) -> Vec<u32> {
+        vec![SHORT]
+    }
+
+    fn mode(&self) -> String {
+        format!("{LONG}x{SHORT} {PHONE_FPS} fps BGRA")
+    }
+}

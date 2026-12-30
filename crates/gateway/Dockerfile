@@ -5,7 +5,7 @@
 # server moved for ONNX Runtime's glibc 2.38, which the gateway does
 # not use). Build from the repo root:
 #   docker build -f crates/gateway/Dockerfile -t baucord-gateway .
-ARG RUST_VERSION=1.95
+ARG RUST_VERSION=1.100.1
 FROM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-bookworm AS chef
 WORKDIR /app
 

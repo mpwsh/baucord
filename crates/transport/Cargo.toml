@@ -12,7 +12,7 @@ workspace = true
 default = []
 # The server's side: its identity (key files, the certificate, retired
 # keys) and `Driver::new_server`. The only user of `rcgen`, which a
-# client then does not compile (review P3-3).
+# client then does not compile.
 server = ["dep:rcgen"]
 # The in-memory network + fake clock harness (spec §4.7). Pulled in by
 # the transport's own tests and by the server's integration tests.
@@ -78,7 +78,7 @@ libc = "0.2"
 # qWAVE: the Windows way to mark a UDP flow as voice (DSCP + 802.1p) —
 # IP_TOS is ignored by the Windows stack. Discord's "High Packet
 # Priority" is this API. WinSock also has `WSAPoll`, the Windows
-# `udp::ReadWaiter` (review P1-1).
+# `udp::ReadWaiter`.
 windows-sys = { version = "0.52", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",

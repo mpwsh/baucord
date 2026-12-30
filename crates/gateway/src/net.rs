@@ -211,7 +211,7 @@ pub fn run_named(
         info!("reconnecting in {backoff:?}");
         // The pause ends early for a shutdown only. It ended at any
         // command, and a playing bot's pacer sends one every 20 ms: a
-        // handshake per 20 ms against a server that said "full" (P1-28).
+        // handshake per 20 ms against a server that said "full".
         let until = Instant::now() + backoff;
         loop {
             match commands.recv_deadline(until) {

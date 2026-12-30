@@ -31,7 +31,7 @@ impl AppState {
             }
             client::ChannelDenyReason::NoSuchChannel => {
                 self.session.pending_channel_join = None;
-                self.show_error(&t!("channel-deny-missing"));
+                self.show_error(&t!("channel-gone"));
             }
             client::ChannelDenyReason::NotPermitted => {
                 self.session.pending_channel_join = None;
@@ -45,7 +45,7 @@ impl AppState {
         self.session.pending_channel_join = Some(channel_id);
         let name = self.channel_name(channel_id);
         let state = self.main.global::<State>();
-        state.set_channel_prompt_name(name.into());
+        state.set_channel_prompt_title(t!("channel-password-for", "name" => name.as_str()).into());
         state.set_channel_prompt_error(if wrong {
             t!("channel-wrong-password").into()
         } else {
@@ -100,7 +100,7 @@ impl AppState {
     /// The hang-up button. In a call, with a lobby to go back to: leave
     /// the call and wait there, connected and unseen (1.5). Anywhere
     /// else — the lobby itself, a server without one — disconnect.
-    pub(super) fn hang_up(&mut self) {
+    pub(crate) fn hang_up(&mut self) {
         match self.lobby_channel() {
             Some(lobby) if self.our_channel().is_some_and(|c| c != lobby) => {
                 self.network
@@ -130,7 +130,7 @@ impl AppState {
     /// echoes our move (or reopens on `WrongPassword`).
     pub(super) fn channel_password_ok(&mut self) {
         let Some(channel_id) = self.session.pending_channel_join else {
-            self.main.global::<State>().set_channel_prompt_open(false);
+            self.close_channel_prompt();
             return;
         };
         let password = self
@@ -146,7 +146,7 @@ impl AppState {
             server.channel_passwords.insert(name, password.clone());
             self.save_settings();
         }
-        self.main.global::<State>().set_channel_prompt_open(false);
+        self.close_channel_prompt();
         self.network
             .tx
             .send(NetworkControl::Send(ClientMessage::JoinChannel {
@@ -158,9 +158,18 @@ impl AppState {
 
     pub(super) fn channel_password_cancel(&mut self) {
         self.session.pending_channel_join = None;
+        self.close_channel_prompt();
+        self.main.global::<State>().set_channel_password("".into());
+    }
+
+    /// The password prompt goes, and the keyboard back to the channel it
+    /// was asked for.
+    pub(super) fn close_channel_prompt(&mut self) {
         let state = self.main.global::<State>();
-        state.set_channel_prompt_open(false);
-        state.set_channel_password("".into());
+        if state.get_channel_prompt_open() {
+            state.set_channel_prompt_open(false);
+            self.main.invoke_focus_composer();
+        }
     }
 
     /// Shared teardown for both user-initiated and server-initiated
@@ -204,19 +213,23 @@ impl AppState {
 
     pub(super) fn teardown_connection(&mut self) {
         self.connected = false;
+        self.sync_device_timer();
         self.end_chat_settling();
         // The session got as far as an engine of its own (`Init`).
         let session_engine = self.session.our_client_id.is_some();
         // The leave chime is for leaving voice (1.5), not the lobby.
         let was_in_voice = session_engine && !self.in_lobby();
-        // No session, no keybinds: the key watcher stops (review P1-3).
+        // No session, no keybinds: the key watcher stops.
         if let Some(hotkeys) = &mut self.hotkeys {
             hotkeys.set_connected(false);
         }
         // Before the conversations go: their cards are repainted.
         self.clear_transfers();
         self.reset_chat_flow();
-        // Everything else the session held, in one step (review P2-51):
+        // The picture waiting for Send was for a conversation of this
+        // session: the next one opens on General.
+        self.close_preview();
+        // Everything else the session held, in one step:
         // who was here, what we may do, the server's channels and
         // roles, our own mute and deafen. What follows only tells the
         // window, the voice engine and the screen thread.
@@ -296,16 +309,11 @@ impl AppState {
         s.set_deafened(false);
         s.set_sharing(false);
         s.set_stream_stats("".into());
-        s.set_status_text(t!("status-disconnected").into());
-        s.set_status_color(slint::Color::from_rgb_u8(0xE0, 0x1E, 0x5A));
-        s.set_latency_line(t!("latency-line", "audio" => "--", "network" => "--").into());
-        s.set_latency_up("--".into());
-        s.set_latency_down("--".into());
-        s.set_resource_line(" ".into());
-        s.set_users_count_label(t!("users-count", "count" => 0u32).into());
         self.users_model.set_vec(Vec::new());
         self.stage_model.set_vec(Vec::new());
         self.stage_frames.set_vec(Vec::new());
+        self.stage_timer.stop();
+        self.clear_link();
         self.sync_tray();
     }
 
@@ -313,7 +321,7 @@ impl AppState {
     /// Left in place, Save did nothing for that file for the rest of
     /// the run (it read as already under way), pictures caught in
     /// flight never loaded after the reconnect, and cards kept a ring
-    /// that would never move (review P2-13).
+    /// that would never move.
     fn clear_transfers(&mut self) {
         // The cards first: each loses its ring where it is shown.
         let shown: Vec<(Option<client::UserId>, u64)> =
@@ -352,7 +360,7 @@ impl AppState {
         // Shown at launch only (unless that starts in the tray). A
         // session ending later — a lost connection, a kick — changes
         // the view where the window is and takes no focus from
-        // whatever the user is in (review P2-17).
+        // whatever the user is in.
         let stay_hidden = self.settings.startup.start_minimized && cfg!(feature = "tray");
         if first && !stay_hidden {
             self.show_main();
@@ -465,7 +473,7 @@ impl AppState {
     pub(super) fn start_share_with_saved(&mut self) {
         let monitors = video::capture::list_monitors().unwrap_or_default();
         if monitors.is_empty() {
-            self.show_error(&t!("error-no-monitors"));
+            self.show_error(&t!("error-no-screens"));
             return;
         }
         let monitor_index = self.saved_or_primary_monitor(&monitors);
@@ -499,14 +507,6 @@ impl AppState {
         video::EncoderPreference::from_key(&self.settings.share.encoder).unwrap_or_default()
     }
 
-    /// A Stream tab control changed (1.4.0): the running share follows
-    /// what it can, and the page's Close knows to put the share
-    /// settings back.
-    pub(crate) fn stream_edited(&mut self) {
-        crate::settingsui::note_stream_edited(self);
-        self.apply_share_live();
-    }
-
     /// What a running share follows at once from Settings → Stream:
     /// the pointer (from its next frame) and the GPU priority. The
     /// picture and the encoder are the next share's.
@@ -521,18 +521,19 @@ impl AppState {
     pub(super) fn open_share_dialog(&mut self) {
         let monitors = video::capture::list_monitors().unwrap_or_default();
         if monitors.is_empty() {
-            self.show_error(&t!("error-no-monitors"));
+            self.show_error(&t!("error-no-screens"));
             return;
         }
         let labels: Vec<slint::SharedString> = monitors
             .iter()
             .map(|m| {
-                let primary = if m.is_primary {
-                    format!(" {}", t!("monitor-primary"))
-                } else {
-                    String::new()
-                };
-                format!("{} — {}x{}{}", m.name, m.width, m.height, primary).into()
+                t!(
+                    "share-screen-option",
+                    "name" => m.name.as_str(),
+                    "size" => format!("{}×{}", m.width, m.height),
+                    "main" => if m.is_primary { "yes" } else { "no" }
+                )
+                .into()
             })
             .collect();
         let qualities: Vec<slint::SharedString> = video::Quality::ALL
@@ -690,12 +691,10 @@ impl AppState {
     }
 
     /// Tell the voice engine whether we are in a voice room (or testing
-    /// the microphone, or showing its meter), when that changes. On a
-    /// phone the microphone and the call path go with it: nothing
-    /// records in the lobby (ANDROID-SPEC.md D53, IOS-SPEC.md D51). The
-    /// desktop keeps its streams and drops what the microphone hears,
-    /// so nothing is encoded and sent for the relay to throw away
-    /// (review P1-6).
+    /// the microphone, or showing its meter), when that changes. The
+    /// microphone and the call path go with it: nothing records in the
+    /// lobby (ANDROID-SPEC.md D53, IOS-SPEC.md D51; on the desktop since
+    /// 2.0).
     ///
     /// And where what it hears may go: a test keeps it on this device
     /// anywhere, the meter does wherever there is no room to talk into
@@ -719,7 +718,7 @@ impl AppState {
         // one there included (1.5: alone, nothing was sent and the
         // file came back silent) — and no test keeping it here.
         // Otherwise the encoder gets nothing — it encoded 50 frames a
-        // second for nobody (review 2026-10, P2-37); the light and the
+        // second for nobody; the light and the
         // meters go on.
         let transmit = self.in_voice_room()
             && !self.is_testing_mic
@@ -756,23 +755,16 @@ impl AppState {
     }
 
     /// Send the composer draft: shortcodes rendered, control chars
-    /// scrubbed, char cap enforced. The server echoes `TextMessage` back
+    /// scrubbed, nothing too long. The server echoes `TextMessage` back
     /// to everyone (sender included), so there is no local append here.
     pub(super) fn send_current_message(&mut self) {
         let raw = self.main.global::<State>().get_draft().to_string();
-        let rendered =
-            app_core::emoji::replace_shortcodes(&app_core::chat::scrub_control_chars(raw.trim()));
-        // Too long: said, and the draft kept to shorten. It was cut at
-        // the cap and sent, the rest lost without a word (P2-17).
-        if rendered.chars().count() > app_core::chat::MAX_MESSAGE_CHARS {
-            let max = app_core::chat::MAX_MESSAGE_CHARS.to_string();
-            self.show_toast(
-                ToastKind::Warning,
-                &t!("chat-too-long", "max" => max.as_str()),
-            );
+        let text = app_core::chat::outgoing_text(&raw);
+        // Too long: said, and the draft kept to shorten.
+        if app_core::chat::DraftLength::of(&text).over() {
+            self.show_toast(ToastKind::Warning, &t!("chat-too-long"));
             return;
         }
-        let text = rendered;
         if let Some(edit) = self.session.chat.editing.take() {
             // Rewriting one of ours: an empty result is a cancel, not
             // a deletion.
@@ -809,11 +801,8 @@ impl AppState {
             self.main.invoke_chat_pin_bottom();
         } else if let Some(TextMute { until }) = self.session.text_muted {
             // The server would drop it anyway; say so here instead.
-            let until = format!(" {}", describe_until(until));
-            self.show_toast(
-                ToastKind::Warning,
-                &t!("restricted-text", "until" => until.as_str(), "reason" => ""),
-            );
+            let kind = client::RestrictionKind::GeneralText;
+            self.show_toast(ToastKind::Warning, &restricted_line(kind, until, ""));
             return;
         } else {
             self.network.tx.send(NetworkControl::SendMessage(text)).ok();
@@ -826,4 +815,140 @@ impl AppState {
     // ════════════════════════════════════════════════════════════════
     //  PER-USER AUDIO
     // ════════════════════════════════════════════════════════════════
+
+    /// The server stopped letting us do something (spec §4.2).
+    pub(super) fn on_restricted(
+        &mut self,
+        kind: client::RestrictionKind,
+        until: Option<u64>,
+        reason: &str,
+    ) {
+        // No end and no reason: it is our role that lacks it.
+        let what = if reason.is_empty() && until.is_none() {
+            t!(restricted_key(kind), "how" => "role")
+        } else {
+            restricted_line(kind, until, reason)
+        };
+        self.push_chat_system(&what);
+        self.show_toast(ToastKind::Warning, &what);
+        if matches!(
+            kind,
+            client::RestrictionKind::GeneralText
+                | client::RestrictionKind::Dm
+                | client::RestrictionKind::Upload
+        ) {
+            self.session.said_refusal = Some((SaidRefusal::Restricted, Instant::now()));
+        }
+        match kind {
+            // A server mute: stop sending (spec §4.2), and keep
+            // the button locked until it lifts.
+            client::RestrictionKind::Voice => {
+                if self.session.server_muted.is_none() {
+                    self.session.server_muted = Some(self.session.is_muted);
+                }
+                if !self.session.is_muted {
+                    self.set_muted(true);
+                }
+            }
+            client::RestrictionKind::GeneralText => {
+                self.session.text_muted = Some(TextMute { until });
+            }
+            _ => {}
+        }
+    }
+
+    /// It lets us again.
+    pub(super) fn on_restriction_lifted(&mut self, kind: client::RestrictionKind) {
+        self.push_chat_system(&t!(lifted_key(kind)));
+        match kind {
+            client::RestrictionKind::Voice => {
+                if let Some(was_muted) = self.session.server_muted.take()
+                    && !was_muted
+                {
+                    self.set_muted(false);
+                }
+            }
+            client::RestrictionKind::GeneralText => self.session.text_muted = None,
+            _ => {}
+        }
+    }
+
+    /// Someone, or we, started sharing.
+    pub(super) fn on_share_started(&mut self, client_id: u64, width: u32, height: u32) {
+        self.session
+            .active_sharers
+            .insert(client_id, (width, height));
+        self.update_user_list();
+        // The screen thread hears it from here, reliably.
+        self.screen
+            .tx
+            .send(ScreenControl::PeerStartedSharing { client_id })
+            .ok();
+        let username = self.username_of(client_id);
+        info!("{username} started sharing ({width}x{height})");
+        if !self.client_blocked(client_id) {
+            self.push_activity(&t!("chat-peer-sharing", "name" => username.as_str()));
+        }
+        // A stream going up in our channel — ours included: the
+        // sharer hears that they are live, the same as the room.
+        if self.in_our_channel(client_id) && self.settings.sounds.share_started_on() {
+            self.voice
+                .tx
+                .send(VoiceControl::PlaySound(SoundType::ShareStarted))
+                .ok();
+        }
+    }
+
+    /// A share ended, whoever ended it.
+    pub(super) fn on_share_stopped(&mut self, client_id: u64) {
+        // Ours, ended by the server (a share restriction): the
+        // capture stops too, or it went on for nobody.
+        if Some(client_id) == self.session.our_client_id
+            && self.screen.shared.is_sharing.load(Ordering::Relaxed)
+        {
+            self.screen.tx.send(ScreenControl::StopSharing).ok();
+        }
+        self.session.active_sharers.remove(&client_id);
+        self.update_user_list();
+        // Its decoder, buffer and sound go on the screen thread;
+        // the viewer closes here.
+        self.screen
+            .tx
+            .send(ScreenControl::PeerStoppedSharing { client_id })
+            .ok();
+        let username = self.username_of(client_id);
+        info!("{username} stopped sharing");
+        if !self.client_blocked(client_id) {
+            self.push_activity(&t!("chat-peer-stopped-sharing", "name" => username.as_str()));
+        }
+        self.close_viewer(client_id);
+        // And coming down, ours included, under the same switch.
+        // A beat later and only if the sharer is still with us: a
+        // sharer who quits or leaves for the lobby sends the stop
+        // and the leave together, the leave chime says it, and a
+        // sound started under it would be cut off at once (one
+        // plays at a time).
+        if self.in_our_channel(client_id) && self.settings.sounds.share_started_on() {
+            Self::play_share_stopped(client_id);
+        }
+    }
+
+    /// The stream-stopped sound for `client_id`'s share, after
+    /// `SHARE_STOP_SETTLE`, if they are still in our channel then.
+    fn play_share_stopped(client_id: u64) {
+        /// Well past the gap between a stop and the leave the server
+        /// sends with it; short enough to still read as the stream's
+        /// end.
+        const SHARE_STOP_SETTLE: Duration = Duration::from_millis(300);
+        slint::Timer::single_shot(SHARE_STOP_SETTLE, move || {
+            with_current(|app| {
+                if app.in_our_channel(client_id) && app.settings.sounds.share_started_on() {
+                    app.voice
+                        .tx
+                        .send(VoiceControl::PlaySound(SoundType::ShareStopped))
+                        .ok();
+                }
+            });
+        });
+    }
 }

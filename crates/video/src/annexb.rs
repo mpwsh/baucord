@@ -1,5 +1,5 @@
 //! H.264 Annex-B access units → what `VideoToolbox` takes (IOS-SPEC.md
-//! D9, §14 D30).
+//! D9, D30).
 //!
 //! The senders' encoders emit Annex-B: NAL units separated by start
 //! codes (`00 00 01` or `00 00 00 01`), with the SPS and PPS in-band
@@ -11,6 +11,8 @@
 //! Pure code, no platform dependencies: the unit tests run on the host.
 
 /// NAL unit types (`nal_unit_type`, the low five bits of the header).
+/// A slice of a keyframe.
+pub const NAL_IDR: u8 = 5;
 pub const NAL_SPS: u8 = 7;
 pub const NAL_PPS: u8 = 8;
 /// Access unit delimiter: framing only, meaningless in AVCC.
@@ -103,9 +105,79 @@ pub fn split(data: &[u8], mut out: Vec<u8>) -> Split<'_> {
     }
 }
 
+/// The other way, for an encoder that writes length-prefixed units
+/// (`VideoToolbox`, whose lengths are four bytes): `avcc` as an Annex-B
+/// access unit, with `parameter_sets` in front where it is a keyframe
+/// without its own. Returns it and whether it is a keyframe.
+///
+/// # Errors
+/// A length that runs past the end.
+pub fn from_avcc(avcc: &[u8], parameter_sets: &[Vec<u8>]) -> Result<(Vec<u8>, bool), String> {
+    const START: [u8; 4] = [0, 0, 0, 1];
+    let mut units = Vec::new();
+    let mut rest = avcc;
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_be_bytes(*len) as usize;
+        let Some((unit, after)) = after.split_at_checked(len) else {
+            return Err(format!("a unit of {len} bytes, {} are left", after.len()));
+        };
+        units.push(unit);
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return Err(format!("{} bytes after the last unit", rest.len()));
+    }
+    let has = |kind| units.iter().any(|unit| nal_type(unit) == kind);
+    let is_keyframe = has(NAL_IDR);
+    let sets = if is_keyframe && !has(NAL_SPS) {
+        parameter_sets
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(avcc.len() + 64);
+    for unit in sets.iter().map(Vec::as_slice).chain(units) {
+        out.extend_from_slice(&START);
+        out.extend_from_slice(unit);
+    }
+    Ok((out, is_keyframe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn avcc(units: &[&[u8]]) -> Vec<u8> {
+        units
+            .iter()
+            .flat_map(|u| [&(u.len() as u32).to_be_bytes()[..], u].concat())
+            .collect()
+    }
+
+    #[test]
+    fn a_keyframe_leaves_with_its_parameter_sets_and_reads_back() {
+        let sets = [SPS.to_vec(), PPS.to_vec()];
+        let (data, is_keyframe) = from_avcc(&avcc(&[&IDR]), &sets).unwrap();
+        assert!(is_keyframe);
+        assert_eq!(nal_units(&data), vec![&SPS[..], &PPS[..], &IDR[..]]);
+        let back = split(&data, Vec::new());
+        assert_eq!(back.avcc, avcc(&[&IDR]));
+        // One that has them is not given them twice.
+        let (data, _) = from_avcc(&avcc(&[&SPS, &PPS, &IDR]), &sets).unwrap();
+        assert_eq!(nal_units(&data).len(), 3);
+    }
+
+    #[test]
+    fn a_frame_in_between_carries_no_parameter_sets() {
+        let (data, is_keyframe) = from_avcc(&avcc(&[&SLICE]), &[SPS.to_vec()]).unwrap();
+        assert!(!is_keyframe);
+        assert_eq!(nal_units(&data), vec![&SLICE[..]]);
+    }
+
+    #[test]
+    fn a_length_past_the_end_is_an_error() {
+        assert!(from_avcc(&[0, 0, 0, 9, 1, 2], &[]).is_err());
+        assert!(from_avcc(&[0, 0], &[]).is_err());
+    }
 
     const SPS: [u8; 4] = [0x67, 0x42, 0xC0, 0x1F];
     const PPS: [u8; 3] = [0x68, 0xCE, 0x3C];

@@ -8,7 +8,7 @@
 //! worth a redraw, so a quiet microphone draws nothing.
 //!
 //! The UI glides the bar to each value it is given (`animate width` in
-//! `widgets.slint`), so the rise is not a jump on screen either.
+//! `kit/marks.slint`), so the rise is not a jump on screen either.
 //!
 //! [`Run`] keeps what a meter's time on screen came to, for the log.
 

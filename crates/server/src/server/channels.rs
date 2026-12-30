@@ -10,9 +10,7 @@
 use std::time::Duration;
 
 use log::{info, warn};
-use protocol::{
-    features, permissions, ChannelSpec, ChannelUiDenyReason, ClientId, ServerMessage, UserId,
-};
+use protocol::{permissions, ChannelSpec, ChannelUiDenyReason, ClientId, ServerMessage, UserId};
 
 use super::{hex, ChatServer};
 use crate::config::{validate_channel_list, ChannelSettings, MAX_CHANNELS};
@@ -92,8 +90,7 @@ impl ChatServer {
         }));
         self.apply_channel_list(channels)?;
         // The same messages for everyone: built and encoded once each.
-        let mut recipients = self.clients();
-        recipients.retain(|client| self.has_feature(*client, features::CHANNELS_UI));
+        let recipients = self.clients();
         for msg in self.channel_details() {
             self.send_to(&recipients, &msg);
         }
@@ -103,9 +100,6 @@ impl ChatServer {
     /// `ChannelDetails` for every channel, to one session (after
     /// `Init`).
     pub(super) fn send_channel_details(&mut self, client: ClientId) {
-        if !self.has_feature(client, features::CHANNELS_UI) {
-            return;
-        }
         for msg in self.channel_details() {
             self.send_msg(client, &msg);
         }
@@ -144,11 +138,11 @@ impl ChatServer {
         let Some(min_role) = self.user_channel_at(channel_id).and_then(|c| c.min_role) else {
             return true;
         };
-        let Some(user) = self.user_of.get(&client) else {
+        let Some(user) = self.user_of(client) else {
             return false;
         };
         let needed = self.policy.roles.get(&min_role).map_or(0, |r| r.rank);
-        self.policy.rank_of(user) >= needed
+        self.policy.rank_of(&user) >= needed
     }
 
     // ── Create / edit / delete / kick ───────────────────────────────
@@ -178,10 +172,12 @@ impl ChatServer {
         protocol::encode_server_message(&worst).is_some()
     }
 
-    pub(super) fn handle_create_channel(&mut self, client: ClientId, spec: ChannelSpec) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_create_channel(
+        &mut self,
+        client: ClientId,
+        user: UserId,
+        spec: ChannelSpec,
+    ) {
         let perms = self.effective_permissions(&user);
         if !permissions::has(perms, permissions::CREATE_CHANNELS) {
             self.deny_channel(client, ChannelUiDenyReason::NoPermission);
@@ -204,7 +200,7 @@ impl ChatServer {
         };
         // One channel more must still let a full server's newcomer have
         // its snapshot: past one message, `Init` went nowhere and nobody
-        // could join (P2-6).
+        // could join.
         let candidate = protocol::ChannelInfo {
             id: u16::MAX,
             name: spec.name.clone(),
@@ -260,12 +256,10 @@ impl ChatServer {
     pub(super) fn handle_edit_channel(
         &mut self,
         client: ClientId,
+        user: UserId,
         channel_id: u16,
         spec: ChannelSpec,
     ) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
         if usize::from(channel_id) >= self.channel_list.len() {
             self.deny_channel(client, ChannelUiDenyReason::NoSuchChannel);
             return;
@@ -315,10 +309,12 @@ impl ChatServer {
         }
     }
 
-    pub(super) fn handle_delete_channel(&mut self, client: ClientId, channel_id: u16) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_delete_channel(
+        &mut self,
+        client: ClientId,
+        user: UserId,
+        channel_id: u16,
+    ) {
         if usize::from(channel_id) >= self.channel_list.len() {
             self.deny_channel(client, ChannelUiDenyReason::NoSuchChannel);
             return;
@@ -351,12 +347,10 @@ impl ChatServer {
     pub(super) fn handle_channel_kick(
         &mut self,
         client: ClientId,
+        user: UserId,
         channel_id: u16,
         target: UserId,
     ) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
         if usize::from(channel_id) >= self.channel_list.len() {
             self.deny_channel(client, ChannelUiDenyReason::NoSuchChannel);
             return;
@@ -525,7 +519,7 @@ impl ChatServer {
             .iter()
             .filter(|(_, ch)| **ch != afk && **ch != lobby)
             // Watching a screen share is being there, silent or not;
-            // so is a camera on: its owner is in front of it (P3-4).
+            // so is a camera on: its owner is in front of it.
             .filter(|(client, _)| {
                 !self.watching_a_share(**client) && !self.cameras.is_sharing(**client)
             })
@@ -538,9 +532,9 @@ impl ChatServer {
                     return None;
                 }
                 let idle_for = self
-                    .last_activity
+                    .sessions
                     .get(client)
-                    .map_or(Duration::ZERO, |t| self.now.duration_since(*t));
+                    .map_or(Duration::ZERO, |s| self.now.duration_since(s.last_activity));
                 (idle_for >= Duration::from_secs(u64::from(after_min) * 60))
                     .then_some((*client, u16::try_from(after_min).unwrap_or(u16::MAX)))
             })

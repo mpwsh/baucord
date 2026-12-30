@@ -1,0 +1,35 @@
+[package]
+name = "ui-harness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The app's own MainWindow without a screen: renders every screen to PNG and drives the keyboard focus"
+
+# Not a member of the app's workspace: it builds Slint with the
+# software renderer only, on its own.
+#   cargo test --manifest-path tools/ui-harness/Cargo.toml
+#   cargo run --manifest-path tools/ui-harness/Cargo.toml -- <out dir> [screen...]
+[workspace]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software", "compat-1-2"] }
+# Which item has the keyboard and where every item is, which Slint's
+# public API does not say. The features are the loaders of the app's
+# icons and pictures.
+i-slint-core = { version = "=1.19.1", features = ["image-decoders", "svg"] }
+# The words on the screens, from the app's own catalogs.
+i18n = { path = "../../crates/i18n" }
+png = "0.18"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+lucide-slint = "=1.35.0"
+
+[profile.dev]
+opt-level = 1
+debug = false
+
+# The generated MainWindow is one very large module: optimising it takes
+# minutes and nothing here waits for it.
+[profile.dev.package.ui-harness]
+opt-level = 0

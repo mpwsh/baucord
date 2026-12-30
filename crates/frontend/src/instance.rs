@@ -155,15 +155,14 @@ fn serve(listener: Listener, on_show: impl Fn() + Send + 'static) {
                     Ok(conn) => conn,
                     Err(e) => {
                         // A pause: an accept that keeps failing (no
-                        // descriptors left) spun this thread (P3-30).
+                        // descriptors left) spun this thread.
                         debug!("instance socket accept failed: {e}");
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
                 };
                 // A knock is one short line, said at once: a peer that
-                // says more, or nothing, is not waited on (review
-                // 2026-10, P3-9). Any local user can reach the socket on
+                // says more, or nothing, is not waited on. Any local user can reach the socket on
                 // Linux, and the guard serves one knock at a time.
                 let _ = conn.set_recv_timeout(Some(KNOCK_WAIT));
                 line.clear();

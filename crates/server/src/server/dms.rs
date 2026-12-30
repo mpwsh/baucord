@@ -49,29 +49,13 @@ impl ChatServer {
     pub(super) fn handle_direct_message(
         &mut self,
         client: ClientId,
+        from: UserId,
         to: UserId,
         text: String,
         client_ref: u32,
     ) {
-        let Some(from) = self.user_of.get(&client).copied() else {
-            return;
-        };
-        if !self.allowed(client, permissions::DM, RestrictionKind::Dm) {
-            self.fail_dm(client, client_ref, DmFailReason::NoPermission);
-            return;
-        }
-        if !self.policy.users.contains_key(&to) {
-            self.fail_dm(client, client_ref, DmFailReason::NoSuchUser);
-            return;
-        }
-        // Either of them blocked the other (protocol::safety): said the
-        // same way both ways, so a blocked sender learns nothing more.
-        if self.blocked_either(&from, &to) {
-            self.fail_dm(client, client_ref, DmFailReason::Unavailable);
-            return;
-        }
-        if !permissions::has(self.effective_permissions(&to), permissions::DM) {
-            self.fail_dm(client, client_ref, DmFailReason::NoPermission);
+        if let Err(reason) = self.dm_gate(client, &from, &to) {
+            self.fail_dm(client, client_ref, reason);
             return;
         }
         if !self.chat_allowed_by_rate(client) {
@@ -135,6 +119,31 @@ impl ChatServer {
         );
     }
 
+    /// Whether `client`, who is `from`, may send `to` anything: a message
+    /// and a file ask the same here.
+    pub(super) fn dm_gate(
+        &mut self,
+        client: ClientId,
+        from: &UserId,
+        to: &UserId,
+    ) -> Result<(), DmFailReason> {
+        if !self.allowed(client, permissions::DM, RestrictionKind::Dm) {
+            return Err(DmFailReason::NoPermission);
+        }
+        if !self.policy.users.contains_key(to) {
+            return Err(DmFailReason::NoSuchUser);
+        }
+        // Either of them blocked the other (protocol::safety): said the
+        // same way both ways, so a blocked sender learns nothing more.
+        if self.blocked_either(from, to) {
+            return Err(DmFailReason::Unavailable);
+        }
+        if !permissions::has(self.effective_permissions(to), permissions::DM) {
+            return Err(DmFailReason::NoPermission);
+        }
+        Ok(())
+    }
+
     /// The store answered a `StoreDm` (or did not, in time).
     pub(super) fn resolve_dm_answer(&mut self, pending: &PendingDm, outcome: Outcome) {
         match outcome {
@@ -188,7 +197,7 @@ impl ChatServer {
                 // It may still be stored: a store already running when
                 // it timed out commits. The file's reference stays —
                 // given back, the prune could delete a file a saved DM
-                // points to (review 2026-10, P2-24) — and the store is
+                // points to — and the store is
                 // asked what points at it, behind that write.
                 warn!("DM store did not answer in time");
                 if let Some(attachment) = &pending.attachment {
@@ -243,8 +252,7 @@ impl ChatServer {
 
     /// A file DM was not stored — the store answered that it failed:
     /// the reference taken for it when it was sent goes back. It used to
-    /// stay, and a file with a count above zero is never deleted (review
-    /// P2-11). Not on a timeout (see `resolve_dm_answer`).
+    /// stay, and a file with a count above zero is never deleted. Not on a timeout (see `resolve_dm_answer`).
     fn release_unsent_file(&mut self, pending: &PendingDm) {
         if let Some(attachment) = &pending.attachment {
             self.blob_ref(&attachment.blob_id, -1);
@@ -285,16 +293,12 @@ impl ChatServer {
     }
 
     fn fail_dm(&mut self, client: ClientId, client_ref: u32, reason: DmFailReason) {
-        let reason = self.dm_refusal_for(client, reason);
         self.send_msg(client, &ServerMessage::MessageFailed { client_ref, reason });
     }
 
     /// `MarkRead`: the mark moves forward; nothing to keep without a
     /// store.
-    pub(super) fn handle_mark_read(&mut self, client: ClientId, conv: ConvRef, msg_id: u64) {
-        let Some(me) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_mark_read(&mut self, me: UserId, conv: ConvRef, msg_id: u64) {
         if !self.persist.is_persistent() {
             return;
         }
@@ -312,10 +316,10 @@ impl ChatServer {
     /// Ask the store for this session's DM conversations; the answer
     /// goes out as `Conversations`.
     pub(super) fn send_conversations(&mut self, client: ClientId) {
-        if !self.persist.is_persistent() || !self.has_feature(client, features::DM) {
+        if !self.persist.is_persistent() {
             return;
         }
-        let Some(me) = self.user_of.get(&client).copied() else {
+        let Some(me) = self.user_of(client) else {
             return;
         };
         let ask = self.persist.ask(
@@ -351,6 +355,6 @@ impl ChatServer {
 
     /// The store key for a DM history read by this session.
     pub(super) fn dm_conv_key(&self, client: ClientId, other: UserId) -> Option<ConvKey> {
-        self.user_of.get(&client).map(|me| Self::dm_key(*me, other))
+        self.user_of(client).map(|me| Self::dm_key(me, other))
     }
 }

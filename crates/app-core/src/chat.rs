@@ -18,10 +18,74 @@ pub const MAX_ROWS: usize = 500;
 /// what arrives while they read, still bounded.
 pub const HELD_MAX_ROWS: usize = 4 * MAX_ROWS;
 
-/// Character cap for an outgoing message (1.7.0; 400 before). Four
-/// bytes a character at most, 4000: within the wire's
-/// `MAX_CHAT_TEXT_BYTES` (4096) and a 1.7.0 server's `max_chat_bytes`.
-pub const MAX_MESSAGE_CHARS: usize = 1000;
+/// The most characters (Unicode scalar values) an outgoing message may
+/// hold: 1000 in 1.7.0, 400 before.
+pub const MAX_MESSAGE_CHARS: usize = 2000;
+
+/// The most bytes of UTF-8 it may hold. The wire takes a little more
+/// (`protocol::MAX_CHAT_TEXT_BYTES`, 4096), but a server cuts a message
+/// at its own `limits.max_chat_bytes`, 4000 unless its operator says
+/// otherwise, and tells nobody: neither the number nor the cut.
+pub const MAX_MESSAGE_BYTES: usize = 4000;
+
+/// What a limit of [`DraftLength`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthUnit {
+    Characters,
+    Bytes,
+}
+
+/// How long a message is against the limit it is nearer to: characters
+/// for text in Latin script, bytes for one made mostly of emoji or of
+/// Chinese, Japanese or Korean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftLength {
+    pub used: usize,
+    pub max: usize,
+    pub unit: LengthUnit,
+}
+
+impl DraftLength {
+    /// Measure `text` as it would be sent ([`outgoing_text`]).
+    #[must_use]
+    pub fn of(text: &str) -> Self {
+        let chars = text.chars().count();
+        let bytes = text.len();
+        // The larger part of its limit, without dividing.
+        if bytes * MAX_MESSAGE_CHARS > chars * MAX_MESSAGE_BYTES {
+            Self {
+                used: bytes,
+                max: MAX_MESSAGE_BYTES,
+                unit: LengthUnit::Bytes,
+            }
+        } else {
+            Self {
+                used: chars,
+                max: MAX_MESSAGE_CHARS,
+                unit: LengthUnit::Characters,
+            }
+        }
+    }
+
+    /// Past the limit: it is not sent.
+    #[must_use]
+    pub fn over(&self) -> bool {
+        self.used > self.max
+    }
+
+    /// Within the last tenth of the limit, or past it: worth saying.
+    #[must_use]
+    pub fn near(&self) -> bool {
+        self.used * 10 >= self.max * 9
+    }
+}
+
+/// A draft as it is sent: trimmed, without control characters, its
+/// shortcodes turned into emoji.
+#[must_use]
+pub fn outgoing_text(draft: &str) -> String {
+    crate::emoji::replace_shortcodes(&scrub_control_chars(draft.trim()))
+}
 
 /// Messages from one author closer than this are one run: the first
 /// carries the picture and the name, the rest only their body.
@@ -197,6 +261,21 @@ pub struct RangeDelta {
     pub inserted: usize,
 }
 
+impl RangeDelta {
+    /// Where the row at `index` is after the splice: the first of the
+    /// new rows when it was one of those replaced.
+    #[must_use]
+    pub fn moved(&self, index: usize) -> usize {
+        if index < self.start {
+            index
+        } else if index < self.start + self.removed {
+            self.start
+        } else {
+            index - self.removed + self.inserted
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ChatHistory {
     rows: Vec<ChatItem>,
@@ -265,8 +344,7 @@ impl ChatHistory {
     /// ("load earlier"). Returns how many went in. Not capped here,
     /// and the front is held from now on: the reader asked for these,
     /// and the next live message used to trim them straight back off
-    /// at the cap, leaving a gap in what they were reading (review
-    /// P2-23). The host lets go with [`Self::hold_front`] once the
+    /// at the cap, leaving a gap in what they were reading. The host lets go with [`Self::hold_front`] once the
     /// reader is back at the newest rows.
     pub fn prepend_rows(&mut self, rows: Vec<ChatItem>) -> usize {
         let inserted = rows.len();
@@ -285,8 +363,7 @@ impl ChatHistory {
 
     /// Whether a page of `limit` more messages may go in front: not when
     /// it could take the list past [`HELD_MAX_ROWS`], where the next
-    /// live message would trim the very rows being read (review
-    /// 2026-10, P3-51). A message is at least one row, and a page adds
+    /// live message would trim the very rows being read. A message is at least one row, and a page adds
     /// day dividers and split-out code blocks: two rows each, to be safe.
     #[must_use]
     pub fn room_for_page(&self, limit: u16) -> bool {
@@ -302,6 +379,25 @@ impl ChatHistory {
             .filter_map(ChatItem::meta)
             .find(|m| !m.pending)
             .map(|m| m.id)
+    }
+
+    /// The id of our newest message that has text to edit: confirmed,
+    /// not deleted, written here rather than a picture or a file.
+    #[must_use]
+    pub fn newest_own_text(&self) -> Option<u64> {
+        self.rows.iter().rev().find_map(|row| match row {
+            ChatItem::Message {
+                meta,
+                deleted: false,
+                ..
+            }
+            | ChatItem::Code { meta, .. }
+                if meta.own && !meta.pending =>
+            {
+                Some(meta.id)
+            }
+            _ => None,
+        })
     }
 
     /// Drop one row (a divider made redundant by a prepended page).
@@ -615,7 +711,7 @@ impl ChatHistory {
 pub fn scrub_control_chars(s: &str) -> String {
     // Newlines are legitimate since the composer went multi-line
     // (Shift+Enter), and a tab becomes four spaces so pasted code keeps
-    // its indentation (review 2026-10, P3-52); every other control char
+    // its indentation; every other control char
     // still gets dropped — including \r, so CRLF pastes normalize to \n.
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -635,6 +731,81 @@ const TAB: &str = "    ";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn length(text: &str) -> (usize, usize, LengthUnit) {
+        let l = DraftLength::of(text);
+        (l.used, l.max, l.unit)
+    }
+
+    #[test]
+    fn plain_and_accented_text_reach_the_character_limit_first() {
+        use LengthUnit::Characters;
+        assert_eq!(length(""), (0, 2000, Characters));
+        assert_eq!(length(&"a".repeat(2000)), (2000, 2000, Characters));
+        // Two bytes a letter: both limits at once, told in characters.
+        assert_eq!(length(&"ñ".repeat(2000)), (2000, 2000, Characters));
+        let spanish = "¿Cómo están? Mañana jugamos. ".repeat(68);
+        assert_eq!(length(&spanish), (1972, 2000, Characters));
+        assert!(!DraftLength::of(&spanish).over());
+        assert!(DraftLength::of(&"a".repeat(2001)).over());
+    }
+
+    #[test]
+    fn emoji_and_cjk_reach_the_byte_limit_first() {
+        use LengthUnit::Bytes;
+        // Four bytes each: a thousand is the most.
+        assert_eq!(length(&"😂".repeat(1000)), (4000, 4000, Bytes));
+        assert!(!DraftLength::of(&"😂".repeat(1000)).over());
+        assert!(DraftLength::of(&"😂".repeat(1001)).over());
+        // Three bytes each: 1333.
+        assert!(!DraftLength::of(&"漢".repeat(1333)).over());
+        assert!(DraftLength::of(&"漢".repeat(1334)).over());
+        // One picture to the eye, seven characters and 25 bytes.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(length(family), (25, 4000, Bytes));
+        assert!(!DraftLength::of(&family.repeat(160)).over());
+        assert!(DraftLength::of(&family.repeat(161)).over());
+    }
+
+    #[test]
+    fn the_counter_speaks_up_in_the_last_tenth() {
+        assert!(!DraftLength::of(&"a".repeat(1799)).near());
+        assert!(DraftLength::of(&"a".repeat(1800)).near());
+        assert!(!DraftLength::of(&"漢".repeat(1199)).near());
+        assert!(DraftLength::of(&"漢".repeat(1200)).near());
+        assert!(DraftLength::of(&"a".repeat(3000)).near());
+    }
+
+    #[test]
+    fn a_row_keeps_its_place_through_a_splice() {
+        let page = RangeDelta {
+            start: 0,
+            removed: 0,
+            inserted: 50,
+        };
+        assert_eq!(page.moved(3), 53);
+        let trimmed = RangeDelta {
+            start: 0,
+            removed: 2,
+            inserted: 0,
+        };
+        assert_eq!((trimmed.moved(5), trimmed.moved(1)), (3, 0));
+        let edited = RangeDelta {
+            start: 4,
+            removed: 1,
+            inserted: 3,
+        };
+        assert_eq!(
+            (edited.moved(3), edited.moved(4), edited.moved(5)),
+            (3, 4, 7)
+        );
+    }
+
+    #[test]
+    fn a_draft_is_measured_as_it_is_sent() {
+        assert_eq!(outgoing_text("  hey\u{7} :joy:\n"), "hey 😂");
+        assert_eq!(length(&outgoing_text(&":joy:".repeat(400))).0, 1600);
+    }
 
     #[test]
     fn a_page_is_refused_where_it_would_be_trimmed() {
@@ -701,8 +872,7 @@ mod tests {
         assert!(h.remove_author(&[9u8; 32]).is_empty());
     }
 
-    /// A page the reader loaded stays while they read it (review
-    /// P2-23): live messages do not trim it off, up to the held cap;
+    /// A page the reader loaded stays while they read it: live messages do not trim it off, up to the held cap;
     /// back at the newest rows the list returns to its usual size, and
     /// paging continues from the oldest message still shown.
     #[test]

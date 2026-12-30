@@ -5,7 +5,7 @@
 //! `FFmpeg` build.
 
 use video::codec::{FfmpegDecoder, FfmpegEncoder, KEYFRAME_INTERVAL_MS};
-use video::{Frame, PixelFormat, Quality, VideoEncoder};
+use video::{Frame, PixelFormat, Quality, VideoDecoder, VideoEncoder};
 
 /// Synthetic RGBA frame: gradient background + a moving white square, so
 /// the encoder has real motion to chew on.
@@ -40,7 +40,7 @@ fn synth_frame(w: u32, h: u32, i: u64, timestamp_ms: u64) -> Frame {
 
 fn solid_frame(w: u32, h: u32, rgb: [u8; 3], timestamp_ms: u64) -> Frame {
     let mut data = vec![255u8; (w * h * 4) as usize];
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px[0] = rgb[0];
         px[1] = rgb[1];
         px[2] = rgb[2];
@@ -230,7 +230,7 @@ fn every_width_decodes_to_a_whole_tight_picture() {
 }
 
 /// A still screen makes no `encode` calls, so `drain` is how what a
-/// hardware encoder still holds gets out (review P1-13). Whatever this
+/// hardware encoder still holds gets out. Whatever this
 /// machine's encoder is, the frames it reports in flight are exactly
 /// those submitted and not yet handed out, and a drain hands out no
 /// more than those.
@@ -262,8 +262,7 @@ fn frames_in_flight_and_drain_agree() {
     );
 }
 
-/// A still screen's refreshes stay out of the keyframe cadence (review
-/// P2-41): ten seconds of once-a-second repeats bring no keyframe, a
+/// A still screen's refreshes stay out of the keyframe cadence: ten seconds of once-a-second repeats bring no keyframe, a
 /// forced one still comes at once, and the cadence carries on where it
 /// was when the picture moves again. The same ten seconds through
 /// `encode` are a keyframe every [`KEYFRAME_INTERVAL_MS`], as before.
@@ -349,7 +348,7 @@ fn a_still_picture_gets_no_keyframes_until_someone_asks() {
     assert_eq!(plain, 6, "0, 2, 4, 6, 8 and 10 s");
 }
 
-/// What iOS's decoder receives (IOS-SPEC.md §14 D30): the real encoder's
+/// What iOS's decoder receives (IOS-SPEC.md D30): the real encoder's
 /// access units, re-framed by `annexb::split` into parameter sets plus
 /// length-prefixed NAL units. Rebuilt into Annex-B and decoded, they must
 /// give the same pictures as the originals — so the re-framing loses and
@@ -472,4 +471,229 @@ fn a_quantizer_floor_shrinks_the_first_keyframe() {
         bounded * 2 < unbounded,
         "QP ≥ 36 keyframe {bounded} bytes, unbounded {unbounded}"
     );
+}
+
+/// An SPS the sharer wrote by hand: the fields before the picture size
+/// copied from a real encoder's, the size replaced, the rest copied.
+mod sps {
+    /// `start code + NAL unit` of each unit in `au`, without the start
+    /// codes' leading zero.
+    fn units(au: &[u8]) -> Vec<&[u8]> {
+        let starts: Vec<usize> = (0..au.len().saturating_sub(3))
+            .filter(|&i| au[i..i + 3] == [0, 0, 1])
+            .collect();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(n, &start)| &au[start + 3..starts.get(n + 1).copied().unwrap_or(au.len())])
+            .collect()
+    }
+
+    /// A NAL unit's payload as bits, emulation prevention removed.
+    struct Bits {
+        bits: Vec<bool>,
+        at: usize,
+    }
+
+    impl Bits {
+        fn of(unit: &[u8]) -> Self {
+            let mut zeros = 0;
+            let mut bits = Vec::new();
+            for &byte in unit {
+                if zeros >= 2 && byte == 3 {
+                    zeros = 0;
+                    continue;
+                }
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+                bits.extend((0..8).rev().map(|i| byte >> i & 1 == 1));
+            }
+            Self { bits, at: 0 }
+        }
+
+        fn take(&mut self, n: usize) -> u32 {
+            let v = self.bits[self.at..self.at + n]
+                .iter()
+                .fold(0, |v, &b| v << 1 | u32::from(b));
+            self.at += n;
+            v
+        }
+
+        fn ue(&mut self) -> u32 {
+            let mut zeros = 0;
+            while self.take(1) == 0 {
+                zeros += 1;
+            }
+            (1 << zeros) - 1 + self.take(zeros)
+        }
+    }
+
+    fn put_ue(out: &mut Vec<bool>, v: u32) {
+        let width = 32 - (v + 1).leading_zeros();
+        out.extend((1..width).map(|_| false));
+        out.extend((0..width).rev().map(|i| (v + 1) >> i & 1 == 1));
+    }
+
+    /// `au` with its SPS claiming `width × height`, both multiples of 16.
+    pub fn claim_size(au: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in units(au) {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            if unit[0] & 0x1f != 7 {
+                out.extend_from_slice(unit);
+                continue;
+            }
+            let mut sps = Bits::of(unit);
+            sps.take(8); // NAL header
+            let profile = sps.take(8);
+            sps.take(16); // constraint flags, level
+            sps.ue(); // id
+            if [100, 110, 122, 244].contains(&profile) {
+                assert_eq!(sps.ue(), 1, "4:2:0");
+                sps.ue(); // luma bit depth
+                sps.ue(); // chroma bit depth
+                sps.take(1); // transform bypass
+                assert_eq!(sps.take(1), 0, "no scaling matrix");
+            }
+            sps.ue(); // log2_max_frame_num
+            match sps.ue() {
+                0 => {
+                    sps.ue();
+                }
+                2 => {}
+                other => panic!("picture order count type {other}"),
+            }
+            sps.ue(); // reference frames
+            sps.take(1); // gaps allowed
+            let mut bits = sps.bits[..sps.at].to_vec();
+            sps.ue();
+            sps.ue();
+            put_ue(&mut bits, width / 16 - 1);
+            put_ue(&mut bits, height / 16 - 1);
+            bits.extend_from_slice(&sps.bits[sps.at..]);
+            bits.resize(bits.len().next_multiple_of(8), false);
+            let mut zeros = 0;
+            for byte in bits.chunks(8) {
+                let byte = byte.iter().fold(0u8, |v, &b| v << 1 | u8::from(b));
+                if zeros >= 2 && byte <= 3 {
+                    out.push(3);
+                    zeros = 0;
+                }
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+                out.push(byte);
+            }
+        }
+        out
+    }
+}
+
+/// The picture's size comes from the stream, not from the header the wire
+/// checks: a small frame whose SPS claims a huge picture is an error from
+/// `decode`, whichever of the two bounds it meets (`max_pixels`, the
+/// side), and the decoder goes on with the next good keyframe.
+#[test]
+fn a_picture_larger_than_the_limit_is_refused() {
+    let mut encoder = match FfmpegEncoder::new(Quality::HD30) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("SKIP: no usable H.264 encoder in this environment: {e}");
+            return;
+        }
+    };
+    // Mid-grey, no picture cropping (both sides multiples of 16).
+    let mut aus = encoder
+        .encode(&solid_frame(640, 352, [90, 90, 90], 0))
+        .expect("encode");
+    aus.extend(encoder.drain().expect("drain"));
+    let good = aus.into_iter().next().expect("the session's keyframe");
+    assert!(good.is_keyframe);
+    let claiming = |w: u32, h: u32| video::EncodedFrame {
+        data: sps::claim_size(&good.data, w, h),
+        timestamp_ms: good.timestamp_ms,
+        is_keyframe: true,
+        width: good.width,
+        height: good.height,
+    };
+
+    let mut decoder = FfmpegDecoder::new().expect("decoder init");
+    // The patched SPS is one the decoder reads: a size within the limit
+    // comes out as claimed (the macroblocks the frame lacks concealed).
+    let d = decoder
+        .decode(&claiming(1280, 720))
+        .expect("a claim within the limit")
+        .expect("a picture");
+    assert_eq!((d.width, d.height), (1280, 720));
+
+    // Over `max_pixels` FFmpeg refuses the packet, before it allocates a
+    // picture; an option set after the open would leave these to the side
+    // check, with the picture already made. Under it, the side check.
+    for (w, h, by_ffmpeg) in [
+        (8192, 8192, true),
+        (4112, 4096, true),
+        (16_384, 256, false),
+        (256, 16_384, false),
+    ] {
+        let frame = claiming(w, h);
+        assert!(frame.data.len() < good.data.len() + 16, "a small frame");
+        decoder.flush();
+        match decoder.decode(&frame).map(|_| ()) {
+            Err(video::CodecError::Decode(_)) if by_ffmpeg => {}
+            Err(video::CodecError::TooLarge { .. }) if !by_ffmpeg => {}
+            other => panic!("{w}x{h}: {other:?}"),
+        }
+        decoder.flush();
+        let d = decoder
+            .decode(&good)
+            .expect("a good keyframe after a refused one")
+            .expect("a picture");
+        assert_eq!((d.width, d.height), (640, 352));
+    }
+}
+
+/// The largest picture the wire lets a sharer announce still decodes. No
+/// `Quality` encodes that wide, so the stream comes from x264 directly.
+#[test]
+fn a_4096_wide_stream_still_decodes() {
+    use ffmpeg_next as ffmpeg;
+
+    for (w, h) in [(4096u32, 2160u32), (4096, 4096)] {
+        ffmpeg::init().expect("ffmpeg init");
+        let Some(x264) = ffmpeg::encoder::find_by_name("libx264") else {
+            eprintln!("SKIP: no libx264 in this environment");
+            return;
+        };
+        let mut ctx = ffmpeg::codec::context::Context::new_with_codec(x264)
+            .encoder()
+            .video()
+            .expect("encoder context");
+        ctx.set_width(w);
+        ctx.set_height(h);
+        ctx.set_format(ffmpeg::format::Pixel::YUV420P);
+        ctx.set_time_base(ffmpeg::Rational(1, 1000));
+        let mut opts = ffmpeg::Dictionary::new();
+        opts.set("preset", "ultrafast");
+        opts.set("tune", "zerolatency");
+        let mut encoder = ctx.open_with(opts).expect("open x264");
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, w, h);
+        for plane in 0..3 {
+            frame.data_mut(plane).fill(126);
+        }
+        frame.set_pts(Some(0));
+        encoder.send_frame(&frame).expect("encode");
+        let mut packet = ffmpeg::Packet::empty();
+        encoder.receive_packet(&mut packet).expect("a keyframe");
+
+        let mut decoder = FfmpegDecoder::new().expect("decoder init");
+        let d = decoder
+            .decode(&video::EncodedFrame {
+                data: packet.data().expect("data").to_vec(),
+                timestamp_ms: 0,
+                is_keyframe: true,
+                width: w,
+                height: h,
+            })
+            .expect("decode")
+            .expect("a picture");
+        assert_eq!((d.width, d.height), (w, h));
+        assert_eq!(d.data.len(), (w * h * 4) as usize);
+    }
 }

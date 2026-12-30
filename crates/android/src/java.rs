@@ -279,9 +279,67 @@ fn open_conversation<'local>(
     Ok(())
 }
 
+/// `BaucordActivity.nativePermissionAnswered(String name, boolean
+/// granted)`: the person answered one permission's prompt.
+#[cfg(feature = "app")]
+const PERMISSION_ANSWERED: jni::NativeMethod = jni::native_method! {
+    static fn native_permission_answered(name: JString, granted: jboolean),
+    fn = permission_answered,
+    error_policy = LogErrorAndDefault,
+};
+
+#[cfg(feature = "app")]
+// The JNI signature hands the string over by value.
+#[allow(clippy::needless_pass_by_value)]
+fn permission_answered<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    name: JString<'local>,
+    granted: bool,
+) -> JniResult<()> {
+    if let Some(name) = optional_string(env, &name)? {
+        crate::host::permission_answered(&name, granted);
+    }
+    Ok(())
+}
+
+/// `BaucordActivity.nativeScreenTurned()`.
+#[cfg(feature = "app")]
+const SCREEN_TURNED: jni::NativeMethod = jni::native_method! {
+    static fn native_screen_turned(),
+    fn = screen_turned,
+    error_policy = LogErrorAndDefault,
+};
+
+#[cfg(feature = "app")]
+#[expect(clippy::unnecessary_wraps, reason = "what the macro calls")]
+fn screen_turned<'local>(_env: &mut Env<'local>, _class: JClass<'local>) -> JniResult<()> {
+    crate::host::follow_the_screen();
+    Ok(())
+}
+
+/// How far the screen is turned from the phone's natural way up, in
+/// degrees: `BaucordActivity.screenTurn()`.
+///
+/// # Errors
+/// Any JNI failure, as text.
+#[cfg(feature = "app")]
+pub fn screen_turn() -> Result<i32, String> {
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni::jni_str!("screenTurn"),
+            jni::jni_sig!("()I"),
+            &[],
+        )?
+        .i()
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// `BaucordActivity.launchConversation()`: the conversation of the
 /// message notification that started the app, if one did — taken, so
-/// it opens once (P3-37).
+/// it opens once.
 ///
 /// # Errors
 /// Any JNI failure, as text.
@@ -302,8 +360,7 @@ pub fn launch_conversation() -> Result<Option<String>, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Bind `nativeFilePicked` and `nativeOpenConversation` on the running
-/// Activity's class.
+/// Bind the `native` methods above on the running Activity's class.
 ///
 /// # Errors
 /// The Activity is not a `BaucordActivity` (an old manifest), or any
@@ -312,9 +369,19 @@ pub fn launch_conversation() -> Result<Option<String>, String> {
 pub fn register_natives() -> Result<(), String> {
     with_activity(|env, activity| {
         let class = env.get_object_class(activity)?;
-        // SAFETY: both are built by `native_method!`, which checks the
+        // SAFETY: each is built by `native_method!`, which checks the
         // Rust function against the declared static signature.
-        unsafe { env.register_native_methods(&class, &[FILE_PICKED, OPEN_CONVERSATION]) }
+        unsafe {
+            env.register_native_methods(
+                &class,
+                &[
+                    FILE_PICKED,
+                    OPEN_CONVERSATION,
+                    PERMISSION_ANSWERED,
+                    SCREEN_TURNED,
+                ],
+            )
+        }
     })
     .map_err(|e| e.to_string())
 }
@@ -376,7 +443,7 @@ pub fn notices_allowed(kind: frontend::notice::NoticeKind) -> Result<bool, Strin
 /// notification sound, while no voice stream is open (D53). Its WAV
 /// crosses into Java once a run (Java keeps the file); after that an
 /// empty array says "the one you have" — it was copied over on every
-/// chime (review 2026-10, P3-12).
+/// chime.
 ///
 /// # Errors
 /// Any JNI failure, as text.
@@ -475,7 +542,7 @@ pub fn pick_file(mime: &str, max_bytes: u64) -> Result<(), String> {
 /// and the name the user will find it under (`Download/report (1).pdf`).
 ///
 /// The bytes do not cross into Java: they used to, whole, as a
-/// `byte[]` (review P2-27). A received file is saved off the UI thread
+/// `byte[]`. A received file is saved off the UI thread
 /// (`frontend`'s save runs on a thread of its own); a picture saved
 /// from the viewer and an exported key are small and written from it.
 ///
@@ -489,7 +556,7 @@ pub fn save_download(name: &str, mime: &str, bytes: &[u8]) -> Result<(String, St
 
 /// [`save_download`] for a file on disk, copied into Downloads a piece
 /// at a time: a recording read whole first was 346 MB of memory per
-/// recorded hour (P1-27).
+/// recorded hour.
 ///
 /// # Errors
 /// As [`save_download`], and the source's read errors.
@@ -605,8 +672,7 @@ pub fn open_uri(uri: &str, mime: &str) -> Result<bool, String> {
 }
 
 /// An Activity method of one string that answers a boolean: the
-/// shape most of the calls here have, written once (review 2026-10,
-/// P3-16).
+/// shape most of the calls here have, written once.
 #[cfg(feature = "app")]
 fn call_with_string<N, S>(name: N, sig: S, arg: &str) -> Result<bool, String>
 where

@@ -43,7 +43,7 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 1.2.1 this constant said 64 KiB while both decoders checked the
 /// image bound first, so 17 KiB was the real limit every shipped peer
 /// enforces: a larger message (a history page, an admin list) was
-/// dropped without a trace (review P0-1). Lists are fitted to
+/// dropped without a trace. Lists are fitted to
 /// [`LIST_ITEMS_BUDGET`] by their senders ([`keep_prefix_that_fits`],
 /// [`keep_suffix_that_fits`], [`split_to_fit`]).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = MAX_IMAGE_MESSAGE_BYTES;
@@ -56,7 +56,7 @@ pub const LIST_ENVELOPE_BYTES: usize = 1024;
 pub const LIST_ITEMS_BUDGET: usize = MAX_CONTROL_MESSAGE_BYTES - LIST_ENVELOPE_BYTES;
 
 /// The most a chat text may be, in bytes, whatever a server's
-/// `limits.max_chat_bytes` says: four fit a list message (P2-17).
+/// `limits.max_chat_bytes` says: four fit a list message.
 pub const MAX_CHAT_TEXT_BYTES: usize = LIST_ITEMS_BUDGET / 4;
 
 /// Maximum payload of a chat image (PNG, JPEG, or animated GIF),
@@ -488,7 +488,7 @@ pub struct ViewingSample {
 }
 
 /// One periodic telemetry sample: every 10 s while connected, once a
-/// minute while nothing moves (review 2026-10, P3-40).
+/// minute while nothing moves.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetrySample {
     /// The build and platform.
@@ -2459,7 +2459,7 @@ mod tests {
                 public_key: [7; 32],
                 signature: vec![9; 64],
             }),
-            features: crate::features::CLIENT_1_0,
+            features: crate::features::TELEMETRY,
             client_version: "1.0.0".to_string(),
         };
         assert_eq!(hello.lane(), Lane::Control);
@@ -2477,7 +2477,7 @@ mod tests {
         assert_eq!(username, "chicho");
         assert_eq!(password.as_deref(), Some("conos"));
         assert_eq!(client_key.map(|k| k.public_key), Some([7; 32]));
-        assert_eq!(features, crate::features::CLIENT_1_0);
+        assert_eq!(features, crate::features::TELEMETRY);
 
         let welcome = ServerMessage::Welcome {
             client_id: 42,
@@ -2556,7 +2556,7 @@ mod tests {
     }
 
     fn features_for_test() -> u64 {
-        crate::features::CLIENT_1_0 | crate::features::INVITES
+        crate::features::FLOOR
     }
 
     #[test]

@@ -224,10 +224,10 @@ impl EncoderWorker {
             // voice room there is no link to evaluate: the wait is long
             // (a frame still wakes it at once), where it was four
             // wakeups a second in a phone's lobby for as long as the
-            // app ran (review P3-23).
+            // app ran.
             // In a room with no frames coming (muted, alone), until the
             // next adaptation: it was a 250 ms tick, four wakes a second
-            // that found nothing to do (review 2026-10, P3-24).
+            // that found nothing to do.
             let tick = if self.stats.in_room.load(Ordering::Relaxed) {
                 ADAPT_INTERVAL
                     .saturating_sub(self.last_adapt.elapsed())
@@ -340,8 +340,7 @@ impl EncoderWorker {
                 }
                 // Nothing capped the bundle: at the 40 ms rung with two
                 // copies a VBR peak went over the wire's 512 bytes, and
-                // the relay dropped the whole packet, primary and all
-                // (review 2026-10, P2-7). The oldest copies go first.
+                // the relay dropped the whole packet, primary and all. The oldest copies go first.
                 let mut first = 0;
                 while first < count
                     && red::encoded_len(primary, &blocks[first..count]) > MAX_VOICE_PAYLOAD

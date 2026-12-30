@@ -46,8 +46,7 @@ pub struct Notice {
     /// plays an alert chime under its ring/silent switch
     /// ([`ChimeRoute::System`]). Android never gets one.
     pub on_screen: bool,
-    /// Which chime it sounds: a mention used to ring with the DM's
-    /// (review 2026-10, P3-12).
+    /// Which chime it sounds: a mention used to ring with the DM's.
     pub tone: Tone,
 }
 

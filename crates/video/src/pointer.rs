@@ -3,7 +3,7 @@
 //! Desktop Duplication hands the desktop over without the pointer (it
 //! is a hardware overlay) and describes it beside the picture: where
 //! it is, and a bitmap in one of three kinds. A share showed no pointer
-//! at all (review P2-25), which is most of what a viewer follows when
+//! at all, which is most of what a viewer follows when
 //! someone points at something. `dxgi.rs` reads the description; this
 //! is the drawing, with no Windows in it, so the three kinds and the
 //! clipping are tested where the tests run.
@@ -117,7 +117,7 @@ impl Shape {
             let sy = skip_y + row;
             let line =
                 &mut frame[(top + row) * stride + left * 4..(top + row) * stride + right * 4];
-            for (col, px) in line.chunks_exact_mut(4).enumerate() {
+            for (col, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let sx = skip_x + col;
                 match self.kind {
                     Kind::Color => {
@@ -157,8 +157,7 @@ impl Shape {
     /// [`Self::draw`], keeping what the pointer covers first: a pointer
     /// that moves on over an unchanged desktop is drawn again into the
     /// same frame, with the desktop put back where it was ([`Under`])
-    /// — instead of reading the whole desktop out once more (review
-    /// 2026-10, P3-35).
+    /// — instead of reading the whole desktop out once more.
     pub fn draw_keeping(
         &self,
         frame: &mut [u8],
@@ -587,7 +586,7 @@ mod tests {
         ] {
             let mut f = frame(4, 4, [0, 0, 0, 255]);
             assert_eq!(shape.draw(&mut f, 4, 4, x, y), Some(rect), "at {x},{y}");
-            let white = f.chunks_exact(4).filter(|p| p[0] == 255).count();
+            let white = f.as_chunks::<4>().0.iter().filter(|p| p[0] == 255).count();
             assert_eq!(white as u32, rect.width * rect.height, "at {x},{y}");
         }
         // Wholly off it, on every side: nothing drawn, nothing touched.

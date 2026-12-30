@@ -182,7 +182,7 @@ pub fn clipboard_png() -> Option<Vec<u8>> {
 /// flavour the system keeps it: the bitmap the Print Screen key and
 /// paint programs leave on Windows, TIFF on macOS, any image target on
 /// Linux
-/// — what the PNG readers above do not see (review P2-18). The paste
+/// — what the PNG readers above do not see. The paste
 /// chain asks only when the clipboard has no text, so a spreadsheet's
 /// cells stay the text they also are.
 #[must_use]

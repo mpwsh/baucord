@@ -8,11 +8,41 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// How many rows a typed listing (`/users`, `/bans`, `/invites`,
-/// `/reports`) prints into the chat. The server sends a long listing
-/// whole since 1.2.1 (review P0-1); the panel shows all of it, and a
-/// chat that keeps 500 rows should not lose them to one command.
-const COMMAND_LIST_ROWS: usize = 150;
+/// Why `/grant` or `/revoke` sends nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleRefusal {
+    /// The person's roles are not known here (offline, in the lobby, or
+    /// their details have not come yet), so what a change would leave
+    /// them with is not known either.
+    RolesUnknown,
+    /// They would be left with no role: no permission at all, and no
+    /// channel to join until an admin picks a role for them again.
+    NoRoleLeft,
+}
+
+/// The whole set `SetRoles` replaces theirs with, for a `/grant` (or a
+/// `/revoke`) of `role` to someone who holds `held`; `None` is "not
+/// known". A grant adds to what they hold, which the pickers in Admin and
+/// Moderate do not: those set one role in place of all.
+fn role_change(
+    grant: bool,
+    held: Option<&[client::RoleId]>,
+    role: client::RoleId,
+) -> Result<Vec<client::RoleId>, RoleRefusal> {
+    let held = held.ok_or(RoleRefusal::RolesUnknown)?;
+    if grant {
+        let mut roles = held.to_vec();
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+        return Ok(roles);
+    }
+    let left: Vec<client::RoleId> = held.iter().copied().filter(|r| *r != role).collect();
+    if left.is_empty() {
+        return Err(RoleRefusal::NoRoleLeft);
+    }
+    Ok(left)
+}
 
 impl AppState {
     pub(super) fn handle_connect(&mut self, nickname: &str) {
@@ -42,11 +72,11 @@ impl AppState {
             return;
         };
         let Some(server) = self.settings.default_server().cloned() else {
-            self.show_error(&t!("error-invalid-address"));
+            self.show_settings_error(&t!("error-invalid-address"), crate::settingsui::TAB_SERVERS);
             return;
         };
         let Ok(addr) = server.address.trim().parse::<SocketAddr>() else {
-            self.show_error(&t!("error-invalid-address"));
+            self.show_settings_error(&t!("error-invalid-address"), crate::settingsui::TAB_SERVERS);
             return;
         };
         // Which entry this session is: the default may change while
@@ -95,7 +125,6 @@ impl AppState {
         // Output goes back where the command was typed.
         self.session.command_conv = self.session.chat.active_dm;
         match command {
-            "invite" => self.handle_invite_command(args),
             "help" | "commands" => {
                 let commands = self.commands_available();
                 let line = t!("chat-commands-help", "commands" => commands.as_str());
@@ -105,22 +134,7 @@ impl AppState {
             "quit" | "exit" if super::HOST_CAN_QUIT => self.leave_app(super::Leaving::Quit),
             "quit" | "exit" => self.push_command_output(&t!("quit-ios")),
             "record" => self.handle_record_command(args),
-            "users" => self.send_admin(AdminCommand::ListUsers, PendingAdmin::Show),
-            "restrictions" | "bans" => {
-                self.send_admin(AdminCommand::ListRestrictions, PendingAdmin::Show);
-            }
-            "invites" => self.send_admin(AdminCommand::ListInvites, PendingAdmin::Show),
-            // 1.2: the open reports, where the panel is not (phones).
-            "reports" => self.send_admin(
-                AdminCommand::ListReports {
-                    resolved: args.trim() == "all",
-                },
-                PendingAdmin::Show,
-            ),
-            "resolve" => match args.trim().trim_start_matches('#').parse::<u64>() {
-                Ok(id) => self.send_admin(AdminCommand::ResolveReport { id }, PendingAdmin::Show),
-                Err(_) => self.push_command_output(&t!("chat-command-usage-resolve")),
-            },
+            "invite" => self.handle_invite_command(args),
             "telemetry" => {
                 let target = self.target_for(args.trim());
                 self.send_admin(AdminCommand::LastTelemetry { target }, PendingAdmin::Show);
@@ -158,15 +172,13 @@ impl AppState {
                 self.open_dm(user_id, &shown);
                 self.send_dm(user_id, text);
             }
-            "channel" => self.handle_channel_command(args),
+            // Who owns each channel, which no screen says.
+            "channel" => self.list_channels(),
+            // By name, so also someone the menus cannot reach: a person
+            // who is offline or in the lobby, and whoever holds more than
+            // one role.
             "kick" | "ban" | "unban" | "disconnect" | "mute" | "unmute" | "grant" | "revoke"
             | "move" => self.handle_user_command(command, args),
-            "revoke-invite" => match client::invite::normalize_code(args) {
-                Some(code) => {
-                    self.send_admin(AdminCommand::RevokeInvite { code }, PendingAdmin::Show);
-                }
-                None => self.push_command_output(&t!("chat-command-usage-revoke-invite")),
-            },
             "unlink" => match parse_hex_id(args.trim()) {
                 Some(key_hash) => {
                     self.send_admin(AdminCommand::UnlinkKey { key_hash }, PendingAdmin::Show);
@@ -245,22 +257,32 @@ impl AppState {
                     self.push_command_output(&t!("chat-command-usage", "command" => command));
                     return;
                 };
-                // Their current roles, known while they are online.
-                let mut roles: Vec<client::RoleId> = match &target {
+                // Known only while they are in the roster, and there only
+                // once their details came.
+                let held = match &target {
                     AdminTarget::User(user_id) => self
                         .session_of(user_id)
                         .and_then(|c| self.session.details.get(&c))
-                        .map(|(_, r)| r.clone())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
+                        .map(|(_, roles)| roles.as_slice()),
+                    _ => None,
                 };
-                if command == "grant" {
-                    if !roles.contains(&role) {
-                        roles.push(role);
+                let change = role_change(command == "grant", held, role);
+                let roles = match change {
+                    Ok(roles) => roles,
+                    Err(refusal) => {
+                        let typed = self.session.typed_command.clone().unwrap_or_default();
+                        let line = t!(
+                            match refusal {
+                                RoleRefusal::RolesUnknown => "activity-role-unknown",
+                                RoleRefusal::NoRoleLeft => "activity-role-none-left",
+                            },
+                            "command" => typed.as_str(),
+                            "name" => name
+                        );
+                        self.push_command_output(&line);
+                        return;
                     }
-                } else {
-                    roles.retain(|r| *r != role);
-                }
+                };
                 AdminCommand::SetRoles { target, roles }
             }
             "move" => {
@@ -288,20 +310,20 @@ impl AppState {
     pub(super) fn commands_available(&self) -> String {
         use client::permissions as p;
         let has = |bit: u64| p::has(self.session.permissions, bit);
-        let mut out: Vec<&str> = vec!["/help", "/history [n]", "/channel list", "/mem", "/leave"];
+        let mut out: Vec<&str> = vec![
+            "/help",
+            "/history [n]",
+            "/dm <user> <message>",
+            "/channel list",
+            "/mem",
+            "/leave",
+        ];
         if super::HOST_CAN_QUIT {
             out.push("/quit");
         }
+        // The dialog has the usual expiries and uses; this takes any.
         if has(p::CREATE_INVITES) {
             out.push("/invite [role] [24h] [uses]");
-        }
-        if has(p::CREATE_CHANNELS) {
-            out.push("/channel create <name> [password]");
-        }
-        if has(p::MANAGE_OWN_CHANNELS) || has(p::MANAGE_CHANNELS) {
-            out.push("/channel keep <name>");
-            out.push("/channel delete <name>");
-            out.push("/channel kick <user>");
         }
         if has(p::MANAGE_CHANNELS) {
             out.push("/move <user> <channel>");
@@ -312,11 +334,6 @@ impl AppState {
         if has(p::MUTE) || has(p::RESTRICT) {
             out.push("/mute [voice|text] <user> [30m] [reason]");
             out.push("/unmute [voice|text] <user>");
-            out.push("/bans");
-        }
-        if has(p::RESTRICT) && self.session.safety.on {
-            out.push("/reports [all]");
-            out.push("/resolve <id>");
         }
         if has(p::DISCONNECT) {
             out.push("/disconnect <user> [reason]");
@@ -332,12 +349,7 @@ impl AppState {
             out.push("/grant <user> <role>");
             out.push("/revoke <user> <role>");
         }
-        if has(p::MANAGE_INVITES) {
-            out.push("/invites");
-            out.push("/revoke-invite <code>");
-        }
         if has(p::MANAGE_USERS) {
-            out.push("/users");
             out.push("/telemetry <user>");
             out.push("/link <user> <keyhash>");
             out.push("/unlink <keyhash>");
@@ -345,118 +357,55 @@ impl AppState {
         out.join(" · ")
     }
 
-    /// `/channel create <name> [password]` · `/channel keep <name>` ·
-    /// `/channel delete <name>` · `/channel kick <user>` (spec §5).
-    /// The dialog comes with the UI step; this is enough to try it.
-    pub(super) fn handle_channel_command(&mut self, args: &str) {
-        let mut words = args.split_whitespace();
-        let Some(verb) = words.next() else {
-            self.push_command_output(&t!("chat-command-usage-channel"));
-            return;
-        };
-        match verb {
-            "list" => {
-                let lines: Vec<String> = self
-                    .session
-                    .channels
-                    .iter()
-                    .map(|c| {
-                        let facts = self.session.channel_details.get(&c.id);
-                        let owner = facts
-                            .and_then(|f| f.owner)
-                            .and_then(|o| {
-                                self.session_of(&o)
-                                    .and_then(|client_id| self.session.users.get(&client_id))
-                                    .map(|u| u.username.clone())
-                            })
-                            .unwrap_or_else(|| t!("channel-owner-server"));
-                        let flags: Vec<String> = [
-                            facts
-                                .is_some_and(|f| f.is_afk)
-                                .then_some("channel-flag-afk"),
-                            facts
-                                .is_some_and(|f| !f.permanent)
-                                .then_some("channel-flag-temporary"),
-                            c.locked.then_some("channel-flag-password"),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .map(|key| t!(key))
-                        .collect();
-                        format!(
-                            "#{} {} — {} — {}{}",
-                            facts.map_or(0, |f| f.stable_id),
-                            c.name,
-                            owner,
-                            if flags.is_empty() {
-                                t!("channel-flag-permanent")
-                            } else {
-                                flags.join(", ")
-                            },
-                            c.user_limit.map_or(String::new(), |l| format!(
-                                " — {}",
-                                t!("channel-list-limit", "limit" => l)
-                            ))
-                        )
+    /// `/channel list`: every channel with its owner, what is particular
+    /// about it, and its limit.
+    fn list_channels(&mut self) {
+        let lines: Vec<String> = self
+            .session
+            .channels
+            .iter()
+            .map(|c| {
+                let facts = self.session.channel_details.get(&c.id);
+                let owner = facts
+                    .and_then(|f| f.owner)
+                    .and_then(|o| {
+                        self.session_of(&o)
+                            .and_then(|client_id| self.session.users.get(&client_id))
+                            .map(|u| u.username.clone())
                     })
-                    .collect();
-                for line in lines {
-                    self.push_command_output(&line);
-                }
-            }
-            "create" => {
-                let Some(name) = words.next() else {
-                    self.push_command_output(&t!("chat-command-usage-channel"));
-                    return;
-                };
-                let password = words.next().map(str::to_string);
-                self.create_channel(client::ChannelSpec {
-                    name: name.to_string(),
-                    password,
-                    user_limit: None,
-                    min_role: None,
-                    permanent: false,
-                    afk_after_min: None,
-                });
-            }
-            "keep" | "delete" => {
-                let wanted = words.collect::<Vec<_>>().join(" ");
-                let Some(channel_id) = self.channel_id_named(&wanted) else {
-                    self.push_command_output(&t!("chat-command-usage-channel"));
-                    return;
-                };
-                if verb == "delete" {
-                    self.network
-                        .tx
-                        .send(NetworkControl::Send(ClientMessage::DeleteChannel {
-                            channel_id,
-                        }))
-                        .ok();
-                } else if let Some(mut spec) = self.current_spec(channel_id) {
-                    spec.permanent = true;
-                    self.edit_channel(channel_id, spec);
-                }
-            }
-            "kick" => {
-                let Some(name) = words.next() else {
-                    self.push_command_output(&t!("chat-command-usage-channel"));
-                    return;
-                };
-                let (Some(channel_id), AdminTarget::User(user_id)) =
-                    (self.our_channel(), self.target_for(name))
-                else {
-                    self.push_command_output(&t!("chat-command-no-such-user", "name" => name));
-                    return;
-                };
-                self.network
-                    .tx
-                    .send(NetworkControl::Send(ClientMessage::ChannelKick {
-                        channel_id,
-                        user_id,
-                    }))
-                    .ok();
-            }
-            _ => self.push_command_output(&t!("chat-command-usage-channel")),
+                    .unwrap_or_else(|| t!("by-the-server"));
+                let flags: Vec<String> = [
+                    facts
+                        .is_some_and(|f| f.is_afk)
+                        .then_some("channel-flag-afk"),
+                    facts
+                        .is_some_and(|f| !f.permanent)
+                        .then_some("channel-flag-temporary"),
+                    c.locked.then_some("channel-flag-password"),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|key| t!(key))
+                .collect();
+                format!(
+                    "#{} {} — {} — {}{}",
+                    facts.map_or(0, |f| f.stable_id),
+                    c.name,
+                    owner,
+                    if flags.is_empty() {
+                        t!("channel-flag-permanent")
+                    } else {
+                        flags.join(", ")
+                    },
+                    c.user_limit.map_or(String::new(), |l| format!(
+                        " — {}",
+                        t!("channel-list-limit", "limit" => l)
+                    ))
+                )
+            })
+            .collect();
+        for line in lines {
+            self.push_command_output(&line);
         }
     }
 
@@ -545,7 +494,7 @@ impl AppState {
         });
         let s = self.main.global::<State>();
         s.set_channel_dialog_editing(false);
-        s.set_channel_dialog_title(t!("channel-dialog-title-new").into());
+        s.set_channel_dialog_title(t!("channel-new").into());
         s.set_channel_dialog_name("".into());
         s.set_channel_dialog_password("".into());
         s.set_channel_dialog_password_note("".into());
@@ -603,14 +552,18 @@ impl AppState {
     }
 
     /// "Delete channel…": confirm with the name, then send.
-    pub(super) fn channel_delete(&mut self, channel_id: u16) {
+    pub(crate) fn channel_delete(&mut self, channel_id: u16) {
         let name = self.channel_name(channel_id);
-        self.session.chat.pending_confirm = Some(Confirm::DeleteChannel { channel_id });
-        let s = self.main.global::<State>();
-        s.set_confirm_title(t!("confirm-delete-channel-title", "name" => name.as_str()).into());
-        s.set_confirm_body(t!("confirm-delete-channel-body").into());
-        s.set_confirm_label(t!("confirm-delete-channel").into());
-        s.set_confirm_open(true);
+        self.ask(
+            Confirm::DeleteChannel { channel_id },
+            &Question {
+                title: t!("confirm-delete-channel-title", "name" => name.as_str()),
+                body: t!("confirm-delete-channel-body"),
+                label: t!("confirm-delete-channel"),
+                keep: None,
+                grave: true,
+            },
+        );
     }
 
     /// Save on the dialog: validate what the server would refuse as
@@ -660,15 +613,7 @@ impl AppState {
     pub(super) fn channel_dialog_cancel(&mut self) {
         self.session.chat.channel_dialog = None;
         self.main.global::<State>().set_channel_dialog_open(false);
-    }
-
-    /// The wire id of a channel by name, case-insensitive.
-    pub(super) fn channel_id_named(&self, name: &str) -> Option<u16> {
-        self.session
-            .channels
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(name.trim()))
-            .and_then(|i| u16::try_from(i).ok())
+        self.main.invoke_focus_composer();
     }
 
     /// Whom a name refers to: the id when they are in the roster right
@@ -712,17 +657,6 @@ impl AppState {
                 command,
             }))
             .ok();
-    }
-
-    /// The line under a typed listing that was cut to
-    /// [`COMMAND_LIST_ROWS`]: how many more there are, and where.
-    fn push_list_rest(&mut self, total: usize) {
-        if let Some(rest) = total
-            .checked_sub(COMMAND_LIST_ROWS)
-            .filter(|rest| *rest > 0)
-        {
-            self.push_command_output(&t!("chat-admin-list-more", "count" => rest));
-        }
     }
 
     pub(super) fn handle_admin_result(
@@ -799,64 +733,6 @@ impl AppState {
                     self.push_activity(&t!("activity-command-done", "command" => typed.as_str()));
                 }
             }
-            client::AdminOutcome::Users(users) => {
-                let total = users.len();
-                self.push_command_output(&t!("chat-admin-users-header", "count" => total));
-                for u in users.into_iter().take(COMMAND_LIST_ROWS) {
-                    let roles: Vec<String> =
-                        u.roles.iter().map(|r| self.role_name_of(*r)).collect();
-                    // Online is said in words: no "●", which Android's
-                    // system font cannot draw.
-                    let line = format!(
-                        "{} — {} — {} — {}",
-                        u.name,
-                        if roles.is_empty() {
-                            t!("admin-list-no-roles")
-                        } else {
-                            roles.join(", ")
-                        },
-                        short_id(&u.user_id),
-                        if u.client_id.is_some() {
-                            t!("admin-now")
-                        } else {
-                            describe_ago(u.last_seen)
-                        }
-                    );
-                    self.push_command_output(&line);
-                }
-                self.push_list_rest(total);
-            }
-            client::AdminOutcome::Restrictions(list) => {
-                let total = list.len();
-                self.push_command_output(&t!(
-                    "chat-admin-restrictions-header",
-                    "count" => total
-                ));
-                for r in list.into_iter().take(COMMAND_LIST_ROWS) {
-                    let who = r
-                        .user_name
-                        .clone()
-                        .or_else(|| {
-                            r.key_hash.map(|k| {
-                                let id = short_id(&k);
-                                t!("admin-list-key", "id" => id.as_str())
-                            })
-                        })
-                        .or_else(|| r.address.clone())
-                        .unwrap_or_default();
-                    let line = format!(
-                        "#{} {} {} — {} — {} — {}",
-                        r.id,
-                        r.kind.name(),
-                        who,
-                        describe_expiry(r.until),
-                        r.reason,
-                        r.by
-                    );
-                    self.push_command_output(&line);
-                }
-                self.push_list_rest(total);
-            }
             client::AdminOutcome::Telemetry(sample) => match sample {
                 Some(t) => {
                     let line = format!("{} — {}", describe_ago(t.ts), t.line);
@@ -864,67 +740,13 @@ impl AppState {
                 }
                 None => self.push_command_output(&t!("chat-admin-no-telemetry")),
             },
-            client::AdminOutcome::Invites(list) => {
-                let total = list.len();
-                self.push_command_output(&t!("chat-admin-invites-header", "count" => total));
-                for i in list.into_iter().take(COMMAND_LIST_ROWS) {
-                    let uses = match i.max_uses {
-                        Some(max) => format!("{}/{max}", i.uses),
-                        None => i.uses.to_string(),
-                    };
-                    let state = if i.revoked {
-                        format!(" ({})", t!("admin-revoked"))
-                    } else {
-                        String::new()
-                    };
-                    let line = format!(
-                        "{} — {} — {} — {}{state}",
-                        client::invite::display_code(&i.code),
-                        self.role_name_of(i.grants_role),
-                        describe_expiry(i.expires_at),
-                        t!("admin-list-uses", "uses" => uses.as_str())
-                    );
-                    self.push_command_output(&line);
-                }
-                self.push_list_rest(total);
-            }
-            client::AdminOutcome::Reports(list) => {
-                let total = list.len();
-                self.push_command_output(&t!("chat-admin-reports-header", "count" => total));
-                for r in list.into_iter().take(COMMAND_LIST_ROWS) {
-                    let mut line = format!(
-                        "#{} {} — {} — {}",
-                        r.id,
-                        format_wall_stamp(r.ts),
-                        r.target_name,
-                        reason_label(r.reason)
-                    );
-                    if !r.excerpt.is_empty() {
-                        let short: String = r.excerpt.chars().take(120).collect();
-                        line.push_str(" — “");
-                        line.push_str(&short);
-                        line.push('”');
-                    }
-                    if !r.note.is_empty() {
-                        line.push_str(" — ");
-                        line.push_str(&r.note);
-                    }
-                    if let Some(by) = &r.reporter {
-                        line.push_str(" (");
-                        line.push_str(by);
-                        line.push(')');
-                    }
-                    if r.resolved {
-                        line.push_str(" — ");
-                        line.push_str(&t!("chat-admin-report-handled"));
-                    }
-                    self.push_command_output(&line);
-                }
-                self.push_list_rest(total);
-            }
             // Answers to what only the admin panel asks, and it takes
             // its own (`adminui::take_outcome`): nothing typed leads here.
-            client::AdminOutcome::RoleCreated(_)
+            client::AdminOutcome::Users(_)
+            | client::AdminOutcome::Restrictions(_)
+            | client::AdminOutcome::Invites(_)
+            | client::AdminOutcome::Reports(_)
+            | client::AdminOutcome::RoleCreated(_)
             | client::AdminOutcome::Stats(_)
             | client::AdminOutcome::Blobs(_)
             | client::AdminOutcome::Audit(_) => {}
@@ -933,12 +755,11 @@ impl AppState {
 
     // ── Invite dialog (spec §3.1) ───────────────────────────────────
     // The picks are indices into option lists the dialog shows; the
-    // wire carries what the slash command would send for the same
-    // words, so the server applies the same rules (a member's expiry
+    // server applies the same rules (a member's expiry
     // is capped at the default, roles at or above admin refused).
 
-    /// "Invite users": open the dialog with the defaults (`/invite`'s:
-    /// guest, a day, unlimited).
+    /// "Invite people": open the dialog with the defaults (guest, a
+    /// day, unlimited).
     pub(crate) fn open_invite_dialog(&mut self) {
         let s = self.main.global::<State>();
         let strings = |keys: &[&str]| -> ModelRc<slint::SharedString> {
@@ -949,8 +770,8 @@ impl AppState {
         s.set_invite_expiry_options(strings(&[
             "invite-expiry-1h",
             "invite-expiry-1d",
-            "invite-expiry-7d",
-            "invite-expiry-30d",
+            "duration-7d",
+            "duration-30d",
         ]));
         s.set_invite_uses_options(strings(&[
             "invite-uses-1",
@@ -999,17 +820,9 @@ impl AppState {
             .ok();
     }
 
-    /// The code, again, onto the clipboard (it went there when minted).
-    pub(super) fn invite_dialog_copy(&mut self) {
-        let code = self.main.global::<State>().get_invite_dialog_code();
-        if code.is_empty() {
-            return;
-        }
-        crate::clipboard::set_clipboard_text(&code);
-        self.show_toast(ToastKind::Success, &t!("invite-copied"));
-    }
-
-    pub(super) fn handle_invite_command(&mut self, args: &str) {
+    /// `/invite [role] [24h] [uses]`: any expiry and any number of uses,
+    /// where the dialog offers four of each.
+    fn handle_invite_command(&mut self, args: &str) {
         let mut grants_role = None;
         let mut expires_secs = None;
         let mut max_uses = None;
@@ -1037,5 +850,134 @@ impl AppState {
                 max_uses,
             }))
             .ok();
+    }
+
+    /// The code, again, onto the clipboard (it went there when minted).
+    pub(super) fn invite_dialog_copy(&mut self) {
+        let code = self.main.global::<State>().get_invite_dialog_code();
+        if code.is_empty() {
+            return;
+        }
+        crate::clipboard::set_clipboard_text(&code);
+        self.show_toast(ToastKind::Success, &t!("invite-copied"));
+    }
+
+    /// The server made our invite: its code goes on the clipboard, and
+    /// into the dialog it was asked from.
+    pub(super) fn on_invite_created(
+        &mut self,
+        code: &str,
+        grants_role: client::RoleId,
+        expires_at: Option<u64>,
+        max_uses: Option<u32>,
+    ) {
+        // A newcomer needs the server address, the port and this
+        // code, as plain text; the code goes on the clipboard.
+        let shown = client::invite::display_code(code);
+        crate::clipboard::set_clipboard_text(&shown);
+        let role = self.role_name_of(grants_role);
+        let expiry = describe_expiry(expires_at);
+        let uses = match max_uses {
+            Some(n) => t!("invite-uses", "count" => n),
+            None => t!("invite-uses-unlimited"),
+        };
+        let s = self.main.global::<State>();
+        if s.get_invite_dialog_open() {
+            // Minted from the dialog: it shows there, to copy.
+            s.set_invite_dialog_code(shown.into());
+            s.set_invite_dialog_summary(format!("{role} · {expiry} · {uses}").into());
+            s.set_invite_dialog_error("".into());
+        } else {
+            self.push_command_output(&t!(
+                "chat-invite-created",
+                "code" => shown.as_str(),
+                "role" => role.as_str(),
+                "expiry" => expiry.as_str(),
+                "uses" => uses.as_str()
+            ));
+        }
+    }
+
+    /// Said in the dialog that asked, if it is still open.
+    pub(super) fn on_invite_denied(&mut self, reason: client::InviteDenyReason) {
+        let line = t!(match reason {
+            client::InviteDenyReason::NoPermission => "chat-invite-no-permission",
+            client::InviteDenyReason::RoleNotAllowed => "chat-invite-role-not-allowed",
+        });
+        let s = self.main.global::<State>();
+        if s.get_invite_dialog_open() {
+            s.set_invite_dialog_error(line.into());
+        } else {
+            self.push_command_output(&line);
+        }
+    }
+
+    /// Said in the channel dialog when it is what waited for the answer.
+    pub(super) fn on_channel_denied(&mut self, reason: client::ChannelUiDenyReason) {
+        let what = t!(channel_denied_key(reason));
+        if let Some(dialog) = self.session.chat.channel_dialog.as_mut()
+            && dialog.pending
+        {
+            dialog.pending = false;
+            self.main
+                .global::<State>()
+                .set_channel_dialog_error(what.into());
+        } else {
+            self.show_error(&what);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use client::permissions::{ROLE_GUEST, ROLE_MEMBER, ROLE_ORGANIZER};
+
+    use super::*;
+
+    #[test]
+    fn a_role_command_on_someone_whose_roles_are_unknown_sends_nothing() {
+        for grant in [true, false] {
+            assert_eq!(
+                role_change(grant, None, ROLE_ORGANIZER),
+                Err(RoleRefusal::RolesUnknown)
+            );
+        }
+    }
+
+    #[test]
+    fn a_revoke_never_leaves_someone_with_no_role() {
+        assert_eq!(
+            role_change(false, Some(&[ROLE_MEMBER]), ROLE_MEMBER),
+            Err(RoleRefusal::NoRoleLeft)
+        );
+        assert_eq!(
+            role_change(false, Some(&[]), ROLE_MEMBER),
+            Err(RoleRefusal::NoRoleLeft)
+        );
+    }
+
+    #[test]
+    fn a_revoke_leaves_the_other_roles() {
+        let held = [ROLE_MEMBER, ROLE_ORGANIZER];
+        assert_eq!(
+            role_change(false, Some(&held), ROLE_ORGANIZER),
+            Ok(vec![ROLE_MEMBER])
+        );
+        assert_eq!(
+            role_change(false, Some(&held), ROLE_GUEST),
+            Ok(held.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_grant_adds_to_what_they_hold() {
+        assert_eq!(
+            role_change(true, Some(&[ROLE_MEMBER]), ROLE_ORGANIZER),
+            Ok(vec![ROLE_MEMBER, ROLE_ORGANIZER])
+        );
+        assert_eq!(
+            role_change(true, Some(&[ROLE_MEMBER]), ROLE_MEMBER),
+            Ok(vec![ROLE_MEMBER])
+        );
     }
 }

@@ -62,6 +62,7 @@ impl AppState {
         } else {
             ModelRc::from(self.chat_model.clone())
         });
+        s.set_chat_ring(-1);
         self.main.invoke_chat_pin_bottom();
     }
 

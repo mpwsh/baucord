@@ -63,7 +63,7 @@ pub(crate) fn encode_bounded_png(
 /// The loop both encoders share: bound the longest edge, encode, and
 /// halve the bound until the bytes fit or the 320 px floor is reached.
 /// A picture already inside the bound is encoded where it is — it used
-/// to be copied first, on every pass (review P3-41, P3-42).
+/// to be copied first, on every pass.
 fn encode_bounded(
     buf: &image::RgbImage,
     max_bytes: usize,
@@ -142,12 +142,11 @@ pub fn load_image_bytes(bytes: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, Ima
     // untouched — receivers sniff the magic and decode either. Their
     // size is read from the header: every caller decodes the result for
     // the send preview next, which is where a broken file is found, so
-    // decoding here as well was a second full decode only to measure
-    // (review P3-41).
+    // decoding here as well was a second full decode only to measure.
     // Not one that carries metadata, though: a camera's JPEG went out
     // with its EXIF — the GPS position included — to every member and
     // into history, and its orientation unapplied, so a portrait photo
-    // arrived sideways (review 2026-10, P2-18). Re-encoded, it is drawn
+    // arrived sideways. Re-encoded, it is drawn
     // the right way up and keeps nothing but the pixels.
     if (is_png || is_jpeg)
         && bytes.len() <= max_bytes
@@ -268,7 +267,7 @@ pub fn decode_bounded(bytes: &[u8]) -> Result<image::DynamicImage, ImageError> {
     reader.limits(decode_limits());
     let mut decoder = reader.into_decoder().map_err(codec)?;
     // The camera's orientation (EXIF), applied: the pixels are stored
-    // as the sensor read them (P2-18).
+    // as the sensor read them.
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -361,7 +360,7 @@ const MAX_RECEIVED_PROGRESSIVE_PIXELS: u64 = 1 << 23;
 
 /// The limits for decoding bytes someone else sent: 16384² and 512 MB
 /// (the local pipeline's) let a picture of a few KB freeze every client
-/// that shows it, or get a phone killed (review 2026-10, P0-2).
+/// that shows it, or get a phone killed.
 fn received_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_RECEIVED_DIM);
@@ -386,7 +385,7 @@ pub(crate) fn received_gif_limits() -> image::Limits {
 
 /// [`decode_bounded`] for bytes someone else sent: chat pictures,
 /// avatars, the gallery. Only PNG, JPEG and GIF reach a decoder, and
-/// the one their magic names (review P1-20). A crafted WebP, BMP or
+/// the one their magic names. A crafted WebP, BMP or
 /// TIFF would otherwise reach those decoders on every receiver, and
 /// history replays it to newcomers; with `panic = "abort"`, one
 /// decoder panic would end every client that shows the picture. What
@@ -691,8 +690,7 @@ mod tests {
     }
 
     /// A photo with EXIF is not passed through: it goes out turned the
-    /// way the camera says, and without its metadata (review 2026-10,
-    /// P2-18). One without is passed through as before.
+    /// way the camera says, and without its metadata. One without is passed through as before.
     #[test]
     fn a_photo_is_turned_upright_and_loses_its_exif() {
         let tagged = jpeg_with_exif(40, 20, 6);

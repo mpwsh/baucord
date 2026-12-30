@@ -78,7 +78,7 @@ targets:
         CFBundleDevelopmentRegion: en
         # The languages the app speaks: without them iOS shows its own
         # pickers, share sheets and prompts in English to a Spanish or
-        # Portuguese phone (review 2026-10, P3-14).
+        # Portuguese phone.
         CFBundleLocalizations:
           - en
           - es
@@ -115,6 +115,7 @@ targets:
         UIBackgroundModes:
           - audio
         NSMicrophoneUsageDescription: baucord uses the microphone while you are in a voice channel.
+        NSCameraUsageDescription: baucord shows your camera to the people in your voice channel while you have it on.
         NSLocalNetworkUsageDescription: baucord connects to servers on your local network when you add one by its local address.
         # Export compliance, answered here so App Store Connect stops
         # asking per build (IOS-SPEC D68, MOB-6): the app's encryption is
@@ -129,12 +130,12 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
 
     preBuildScripts:
-      - name: App icon from assets/icons/icon.png
+      - name: App icon from assets/icons/icon-master.png
         # Through bash, so a checkout without the executable bit (files
         # committed from Windows) still builds.
         script: 'bash "${SRCROOT}/scripts/render_icon.sh"'
         inputFiles:
-          - $(SRCROOT)/../assets/icons/icon.png
+          - $(SRCROOT)/../assets/icons/icon-master.png
           # The scripts too: a change to how the icon is drawn redraws it.
           - $(SRCROOT)/scripts/render_icon.sh
           - $(SRCROOT)/scripts/flatten_icon.swift

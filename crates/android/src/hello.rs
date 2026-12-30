@@ -1,4 +1,4 @@
-//! M0's smoke test (spec §12): one page in the theme's colours and a
+//! M0's smoke test (ANDROID-SPEC.md D10): one page in the theme's colours and a
 //! button that counts taps. If this shows up on the emulator, the NDK,
 //! the Skia prebuilt, the Java helper build, Gradle and `adb install`
 //! all work — before the whole engine is in the picture.

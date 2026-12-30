@@ -1,5 +1,5 @@
 //! Block, report and delete-my-account (`protocol::safety`, 1.2;
-//! feature bit `SAFETY`; PERSISTENCE-SPEC §12 S1).
+//! feature bit `SAFETY`; DECISIONS.md S1).
 //!
 //! - **Blocks** live in `policy.blocks` (loaded with the policy, so a
 //!   CLI reload keeps them) and on disk. The relay drops the blocked
@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use protocol::{
-    features, permissions, AdminError, AdminOutcome, BlockedUser, ClientId, ConvRef, DeleteRefusal,
-    DmFailReason, ReportReason, ReportRefusal, ReportTarget, ServerMessage, UserId,
-    MAX_REPORT_EXCERPT_BYTES, MAX_REPORT_NOTE_BYTES,
+    permissions, AdminError, AdminOutcome, BlockedUser, ClientId, ConvRef, DeleteRefusal,
+    ReportReason, ReportRefusal, ReportTarget, ServerMessage, UserId, MAX_REPORT_EXCERPT_BYTES,
+    MAX_REPORT_NOTE_BYTES,
 };
 
 use super::{hex, ChatServer, Waiting};
@@ -65,10 +65,7 @@ impl ChatServer {
     // ── Blocks ──────────────────────────────────────────────────────
 
     /// `Block` / `Unblock` from a session.
-    pub(super) fn handle_block(&mut self, client: ClientId, user: UserId, block: bool) {
-        let Some(me) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_block(&mut self, client: ClientId, me: UserId, user: UserId, block: bool) {
         if user != me && self.block_change_allowed(&me) {
             let changed = if block {
                 self.policy.users.contains_key(&user) && {
@@ -147,7 +144,7 @@ impl ChatServer {
 
     /// The block list to one session (on join).
     pub(super) fn send_blocks(&mut self, client: ClientId) {
-        let Some(me) = self.user_of.get(&client).copied() else {
+        let Some(me) = self.user_of(client) else {
             return;
         };
         let msg = ServerMessage::Blocks {
@@ -182,7 +179,7 @@ impl ChatServer {
         };
         self.clients()
             .into_iter()
-            .filter(|c| self.user_of.get(c).is_none_or(|u| !blocked_by(u)))
+            .filter(|c| self.user_of(*c).is_none_or(|u| !blocked_by(&u)))
             .collect()
     }
 
@@ -199,30 +196,20 @@ impl ChatServer {
         // receiver was O(sessions²) on every connect (65,536 steps at
         // 256 sessions) once anyone had a block.
         let mut sessions_of: HashMap<&UserId, Vec<ClientId>> = HashMap::new();
-        for (client, user) in &self.user_of {
-            sessions_of.entry(user).or_default().push(*client);
+        for (client, user) in self.online() {
+            sessions_of.entry(user).or_default().push(client);
         }
-        for (receiver, receiver_user) in &self.user_of {
+        for (receiver, receiver_user) in self.online() {
             let Some(blocked) = self.policy.blocks.get(receiver_user) else {
                 continue;
             };
             for blocked_user in blocked {
                 for sender in sessions_of.get(blocked_user).into_iter().flatten() {
-                    pairs.insert((*sender, *receiver));
+                    pairs.insert((*sender, receiver));
                 }
             }
         }
         pairs
-    }
-
-    /// A DM refusal as this session can decode it: `Unavailable` is
-    /// 1.2; an older client hears `NoPermission`.
-    pub(super) fn dm_refusal_for(&self, client: ClientId, reason: DmFailReason) -> DmFailReason {
-        if reason == DmFailReason::Unavailable && !self.has_feature(client, features::SAFETY) {
-            DmFailReason::NoPermission
-        } else {
-            reason
-        }
     }
 
     // ── Reports ─────────────────────────────────────────────────────
@@ -231,13 +218,11 @@ impl ChatServer {
     pub(super) fn handle_report(
         &mut self,
         client: ClientId,
+        me: UserId,
         target: ReportTarget,
         reason: ReportReason,
         note: &str,
     ) {
-        let Some(me) = self.user_of.get(&client).copied() else {
-            return;
-        };
         if !self.report_allowed_by_rate(&me) {
             self.answer_report(client, Err(ReportRefusal::TooMany));
             return;
@@ -448,14 +433,13 @@ impl ChatServer {
             },
         };
         let readers: Vec<ClientId> = self
-            .user_of
-            .iter()
+            .online()
             .filter(|(_, u)| {
                 let perms = self.effective_permissions(u);
                 permissions::has(perms, permissions::ADMIN_CHANNEL)
                     && permissions::has(perms, permissions::RESTRICT)
             })
-            .map(|(c, _)| *c)
+            .map(|(c, _)| c)
             .collect();
         self.send_to(&readers, &line);
         self.persist.send(Command::InsertReport(Box::new(report)));
@@ -568,7 +552,7 @@ impl ChatServer {
         if !self.has_permission(client, permissions::RESTRICT) {
             return Err(AdminError::NoPermission);
         }
-        let actor = self.user_of.get(&client).copied();
+        let actor = self.user_of(client);
         let ts = self.wall_now();
         self.persist
             .send(Command::ResolveReport { id, by: actor, ts });
@@ -580,10 +564,7 @@ impl ChatServer {
 
     /// `DeleteAccount` from a session: the account and everything it
     /// posted, now.
-    pub(super) fn handle_delete_account(&mut self, client: ClientId) {
-        let Some(me) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_delete_account(&mut self, client: ClientId, me: UserId) {
         let is_admin = permissions::has(self.policy.permissions_of(&me), permissions::ADMIN);
         let other_admins = self.policy.users.keys().any(|u| {
             *u != me && permissions::has(self.policy.permissions_of(u), permissions::ADMIN)
@@ -611,8 +592,7 @@ impl ChatServer {
     /// The client logs a user uploaded (`<identity.dir>/logs`) go with
     /// their account — on a thread of their own, not on the tick:
     /// listing a directory of every log ever uploaded and deleting
-    /// from it waits on the disk, and voice waits behind the tick
-    /// (review P3-13). Not the persistence thread: without a database
+    /// from it waits on the disk, and voice waits behind the tick. Not the persistence thread: without a database
     /// there is none, and the logs are there all the same.
     pub(super) fn delete_uploaded_logs(&self, user: &UserId, name: &str) {
         let dir = PathBuf::from(&self.config.identity.dir).join("logs");

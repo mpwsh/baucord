@@ -67,8 +67,7 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
 pub struct FrameContext {
     // ── Pipeline config (set by worker before chain runs) ───────────
     // Noise suppression, AGC and the compressor were switches here that
-    // nothing ever turned off, with a bypass branch each (review
-    // 2026-10, P2-50): they always run.
+    // nothing ever turned off, with a bypass branch each: they always run.
     /// Input gain multiplier (read from user setting).
     pub input_gain: f32,
 
@@ -152,7 +151,7 @@ pub trait AudioProcessor: Send {
 /// The stages are fields. It used to be a `Vec<Box<dyn
 /// AudioProcessor>>` filled by `add` calls, a shape that could change
 /// at run time and never did; what does change — a stage switched off
-/// — is a field of [`FrameContext`] the stage reads (review P2-54).
+/// — is a field of [`FrameContext`] the stage reads.
 pub struct InputChain {
     denoise: denoise::Denoiser,
     denoised_level: level_meter::LevelMeter,

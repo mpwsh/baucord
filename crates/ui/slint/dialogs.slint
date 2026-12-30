@@ -1,0 +1,502 @@
+// dialogs.slint — every question and form over the window.
+//
+// The host opens each through `State.*-open` and hears the answer
+// through `Logic`. A form is a card on the desktop and a sheet on a
+// phone (`FormDialog`); a question stacks its action over the way out
+// (`QueryDialog`).
+
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, ModAction } from "globals.slint";
+import { Btn, BtnKind } from "kit/buttons.slint";
+import { CheckRow, Field, Picker } from "kit/inputs.slint";
+import { FormDialog, MenuItem, PageRect, QueryDialog } from "kit/overlays.slint";
+import { Glyph } from "kit/marks.slint";
+import { Pressable } from "kit/pressable.slint";
+import { MenuIcons } from "menu.slint";
+
+/// A field's name over it.
+export component Labelled inherits VerticalLayout {
+    in property <string> label;
+    spacing: Theme.gap-xs;
+    alignment: start;
+    Text {
+        text: root.label;
+        color: Theme.text-dim;
+        font-size: Theme.small;
+    }
+    @children
+}
+
+component Note inherits Text {
+    color: Theme.text-faint;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+/// What the server or a check refused, inside a form.
+component Problem inherits HorizontalLayout {
+    in property <string> text;
+    spacing: Theme.gap-xs;
+    Glyph {
+        icon: IconSet.CircleAlert;
+        size: Theme.icon-sm;
+        stroke: Theme.danger;
+    }
+    Text {
+        text: root.text;
+        color: Theme.danger;
+        font-size: Theme.small;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+export component Dialogs inherits Rectangle {
+    in property <PageRect> page;
+    property <int> share-monitor: State.default-monitor;
+    property <int> share-quality: State.default-quality;
+    /// 0 my channel, 1 everyone.
+    property <int> share-scope: State.default-scope;
+
+    /// Prefilled from the last share: what the hotkey would start.
+    public function open-share() {
+        root.share-monitor = State.default-monitor;
+        root.share-quality = State.default-quality;
+        root.share-scope = State.default-scope;
+        State.share-open = true;
+    }
+
+    // ── A picture about to be sent ─────────────────────────────────
+    if State.preview-open : FormDialog {
+        page: root.page;
+        card-width: 520px;
+        title: Tr.image-preview-title;
+        verb: Tr.send;
+        cancel-text: Tr.cancel;
+        opened => { self.focus-verb(); }
+        form-first => { self.focus-cancel(); }
+        cancelled => { Logic.preview-cancel(); }
+        accepted => { Logic.preview-send(); }
+        Rectangle {
+            height: 300px;
+            border-radius: Theme.radius-md;
+            background: Theme.bar;
+            clip: true;
+            Image {
+                width: parent.width - 2 * Theme.gap-sm;
+                height: parent.height - 2 * Theme.gap-sm;
+                source: State.preview-image;
+                image-fit: contain;
+            }
+        }
+        Note {
+            text: State.preview-caption;
+            horizontal-alignment: center;
+        }
+    }
+
+    // ── Share screen ───────────────────────────────────────────────
+    if State.share-open : FormDialog {
+        page: root.page;
+        title: Tr.share-screen;
+        verb: Tr.start-sharing;
+        cancel-text: Tr.cancel;
+        opened => { screen.take-focus(); }
+        form-first => { screen.take-focus(); }
+        cancelled => {
+            State.share-open = false;
+            Logic.dialog-closed();
+        }
+        accepted => {
+            State.share-open = false;
+            Logic.start-share(root.share-monitor, root.share-quality, root.share-scope == 1);
+            Logic.dialog-closed();
+        }
+        Labelled {
+            label: Tr.share-screen-source;
+            screen := Picker {
+                name: Tr.share-screen-source;
+                options: State.monitors;
+                current <=> root.share-monitor;
+            }
+        }
+        Labelled {
+            label: Tr.quality;
+            Picker {
+                name: Tr.quality;
+                options: State.qualities;
+                current <=> root.share-quality;
+            }
+        }
+        Labelled {
+            label: Tr.share-visibility;
+            Picker {
+                name: Tr.share-visibility;
+                options: [Tr.share-channel-only, Tr.share-everyone];
+                current <=> root.share-scope;
+            }
+        }
+    }
+
+    // ── A locked channel ───────────────────────────────────────────
+    if State.channel-prompt-open : FormDialog {
+        page: root.page;
+        card-width: 360px;
+        title: State.channel-prompt-title;
+        verb: Tr.channel-join;
+        cancel-text: Tr.cancel;
+        opened => { password.take-focus(); }
+        form-first => { password.take-focus(); }
+        cancelled => { Logic.channel-password-cancel(); }
+        accepted => { Logic.channel-password-ok(); }
+        password := Field {
+            name: State.channel-prompt-title;
+            secret: true;
+            text <=> State.channel-password;
+            error: State.channel-prompt-error;
+            accepted => { Logic.channel-password-ok(); }
+        }
+    }
+
+    // ── Invite people ──────────────────────────────────────────────
+    // Whom the code admits, for how long and how many times; then the
+    // code itself, already on the clipboard.
+    if State.invite-dialog-open : invite := FormDialog {
+        property <int> first-tick: 0;
+        property <bool> minted: State.invite-dialog-code != "";
+        page: root.page;
+        title: Tr.invite-people;
+        verb: self.minted ? Tr.invite-copy : Tr.invite-create;
+        cancel-text: self.minted ? Tr.close : Tr.cancel;
+        opened => { self.focus-verb(); }
+        form-first => { self.first-tick += 1; }
+        cancelled => { Logic.invite-dialog-cancel(); }
+        accepted => {
+            if (self.minted) { Logic.invite-dialog-copy(); } else { Logic.invite-dialog-create(); }
+        }
+        if !self.minted : VerticalLayout {
+            spacing: Theme.gap-lg;
+            Labelled {
+                label: Tr.invite-role;
+                Picker {
+                    property <int> tick: invite.first-tick;
+                    changed tick => { self.take-focus(); }
+                    name: Tr.invite-role;
+                    options: State.invite-role-options;
+                    current <=> State.invite-dialog-role;
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.gap-md;
+                Labelled {
+                    label: Tr.invite-expiry;
+                    horizontal-stretch: 1;
+                    Picker {
+                        name: Tr.invite-expiry;
+                        options: State.invite-expiry-options;
+                        current <=> State.invite-dialog-expiry;
+                    }
+                }
+                Labelled {
+                    label: Tr.invite-uses-label;
+                    horizontal-stretch: 1;
+                    Picker {
+                        name: Tr.invite-uses-label;
+                        options: State.invite-uses-options;
+                        current <=> State.invite-dialog-uses;
+                    }
+                }
+            }
+            if State.invite-dialog-expiry > 1 && !State.perm-manage-invites : Note {
+                text: Tr.invite-expiry-note;
+            }
+        }
+        if self.minted : VerticalLayout {
+            spacing: Theme.gap-sm;
+            box := Pressable {
+                property <int> tick: invite.first-tick;
+                changed tick => { self.take-focus(); }
+                name: Tr.invite-copy;
+                tip: Tr.invite-copy;
+                height: 56px;
+                border-radius: Theme.radius-md;
+                ring-corner: self.border-radius;
+                background: box.down ? Theme.pressed : Theme.ground;
+                border-width: 1px;
+                border-color: Theme.edge;
+                clicked => { Logic.invite-dialog-copy(); }
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: box.hovered ? Theme.hover : transparent;
+                }
+                HorizontalLayout {
+                    padding-left: Theme.gap-lg;
+                    padding-right: Theme.gap-lg;
+                    spacing: Theme.gap-sm;
+                    Text {
+                        text: State.invite-dialog-code;
+                        color: Theme.strong;
+                        font-family: "monospace";
+                        font-size: Theme.large;
+                        font-weight: Theme.bold;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Glyph { icon: IconSet.Copy; }
+                }
+            }
+            Text {
+                text: State.invite-dialog-summary;
+                color: Theme.text-dim;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            Note { text: Tr.invite-share-hint; }
+        }
+        if State.invite-dialog-error != "" : Problem { text: State.invite-dialog-error; }
+    }
+
+    // ── New channel, or a channel's settings ───────────────────────
+    // The host checks the numbers and sends it; the form stays until
+    // the server's list has it, or shows why not.
+    if State.channel-dialog-open : FormDialog {
+        page: root.page;
+        title: State.channel-dialog-title;
+        verb: State.channel-dialog-editing ? Tr.save : Tr.channel-create;
+        cancel-text: Tr.cancel;
+        valid: State.channel-dialog-name != "";
+        opened => { channel-name.take-focus(); }
+        form-first => { channel-name.take-focus(); }
+        cancelled => { Logic.channel-dialog-cancel(); }
+        accepted => { Logic.channel-dialog-save(); }
+        Labelled {
+            label: Tr.name;
+            channel-name := Field {
+                name: Tr.name;
+                text <=> State.channel-dialog-name;
+                placeholder: Tr.channel-name-placeholder;
+                accepted => { Logic.channel-dialog-save(); }
+            }
+        }
+        Labelled {
+            label: Tr.channel-password-title;
+            Field {
+                name: Tr.channel-password-title;
+                text <=> State.channel-dialog-password;
+                placeholder: Tr.optional;
+                hint: State.channel-dialog-password-note;
+                secret: true;
+                accepted => { Logic.channel-dialog-save(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap-md;
+            Labelled {
+                label: Tr.channel-limit;
+                horizontal-stretch: 1;
+                Field {
+                    name: Tr.channel-limit;
+                    text <=> State.channel-dialog-limit;
+                    placeholder: Tr.channel-limit-placeholder;
+                    numeric: true;
+                    accepted => { Logic.channel-dialog-save(); }
+                }
+            }
+            Labelled {
+                label: Tr.channel-afk;
+                horizontal-stretch: 1;
+                Field {
+                    name: Tr.channel-afk;
+                    text <=> State.channel-dialog-afk;
+                    placeholder: Tr.channel-afk-placeholder;
+                    numeric: true;
+                    accepted => { Logic.channel-dialog-save(); }
+                }
+            }
+        }
+        CheckRow {
+            text: Tr.channel-keep;
+            hint: Tr.channel-keep-hint;
+            checked <=> State.channel-dialog-keep;
+        }
+        CheckRow {
+            text: Tr.channel-members-only;
+            hint: Tr.channel-members-only-hint;
+            checked <=> State.channel-dialog-members-only;
+        }
+        if State.channel-dialog-error != "" : Problem { text: State.channel-dialog-error; }
+        if !State.server-persistent : Note { text: Tr.channel-not-persistent-note; }
+    }
+
+    // ── A question ─────────────────────────────────────────────────
+    if State.confirm-open : QueryDialog {
+        page: root.page;
+        title: State.confirm-title;
+        body: State.confirm-body;
+        action: State.confirm-label;
+        cancel-text: State.confirm-cancel != "" ? State.confirm-cancel : Tr.cancel;
+        danger: true;
+        grave: State.confirm-grave;
+        cancelled => { Logic.confirm-cancel(); }
+        accepted => { Logic.confirm-accept(); }
+    }
+
+    // ── Kick, ban, disconnect, mute ────────────────────────────────
+    if State.moderation-open : moderation := QueryDialog {
+        property <int> first-tick: 0;
+        page: root.page;
+        title: State.moderation-title;
+        body: State.moderation-hint;
+        action: State.moderation-confirm-label;
+        cancel-text: Tr.cancel;
+        // The red is for what a click cannot put back.
+        danger: State.moderation-action == ModAction.kick || State.moderation-action == ModAction.ban;
+        has-field: true;
+        field-wanted => { reason.take-focus(); }
+        form-first => {
+            if (State.moderation-durations.length > 0) { self.first-tick += 1; } else { reason.take-focus(); }
+        }
+        cancelled => { Logic.moderation-cancel(); }
+        accepted => { Logic.moderation-confirm(); }
+        if State.moderation-durations.length > 0 : Labelled {
+            label: Tr.moderation-duration;
+            Picker {
+                property <int> tick: moderation.first-tick;
+                changed tick => { self.take-focus(); }
+                name: Tr.moderation-duration;
+                options: State.moderation-durations;
+                current <=> State.moderation-duration;
+            }
+        }
+        Labelled {
+            label: Tr.reason;
+            reason := Field {
+                name: Tr.reason;
+                placeholder: Tr.optional;
+                hint: Tr.moderation-reason-hint;
+                text <=> State.moderation-reason;
+                accepted => { Logic.moderation-confirm(); }
+            }
+        }
+        if !State.server-persistent : Note { text: Tr.banner-not-persistent; }
+    }
+
+    // ── Moderate: what staff may do to one person ──────────────────
+    // Moving them and their role apply as they are picked. Each of the
+    // rest closes this and does it, or asks first.
+    if State.staff-open : staff := FormDialog {
+        // Whichever of its three parts there are starts the form.
+        property <int> first-tick: 0;
+        property <bool> moves: State.staff-channels.length > 0;
+        property <bool> ranks: State.staff-roles.length > 0;
+        opened => {
+            // Not built yet when the dialog opens: see their `init`.
+            self.first-tick += 1;
+        }
+        form-first => { self.first-tick += 1; }
+        page: root.page;
+        title: State.staff-title;
+        closes-only: true;
+        cancel-text: Tr.close;
+        cancelled => { Logic.staff-closed(); }
+        if State.staff-channels.length > 0 : Labelled {
+            label: Tr.staff-move-to;
+            Picker {
+                property <int> tick: staff.first-tick;
+                init => { self.take-focus(); }
+                changed tick => { self.take-focus(); }
+                name: Tr.staff-move-to;
+                options: State.staff-channels;
+                current <=> State.staff-channel;
+                selected(i) => { Logic.staff-move(i); }
+            }
+        }
+        if State.staff-roles.length > 0 : Labelled {
+            label: Tr.staff-change-role;
+            Picker {
+                property <int> tick: staff.first-tick;
+                init => { if (!staff.moves) { self.take-focus(); } }
+                changed tick => { if (!staff.moves) { self.take-focus(); } }
+                name: Tr.staff-change-role;
+                options: State.staff-roles;
+                current <=> State.staff-role;
+                selected(i) => { Logic.staff-role(i); }
+            }
+        }
+        if State.staff-entries.length > 0 : VerticalLayout {
+            for e[i] in State.staff-entries : VerticalLayout {
+                if e.separator : Rectangle {
+                    height: 17px;
+                    Rectangle { height: 1px; background: Theme.rule; }
+                }
+                MenuItem {
+                    property <int> tick: staff.first-tick;
+                    property <bool> starts: i == 0 && !staff.moves && !staff.ranks;
+                    init => { if (self.starts) { self.take-focus(); } }
+                    changed tick => { if (self.starts) { self.take-focus(); } }
+                    tab-stop: true;
+                    text: e.label;
+                    has-icon: e.icon != "";
+                    icon: MenuIcons.of(e.icon);
+                    danger: e.danger;
+                    enabled: e.enabled;
+                    clicked => { Logic.staff-picked(e.id); }
+                }
+            }
+        }
+    }
+
+    // ── Report a person or a message to the moderators ─────────────
+    if State.report-open : FormDialog {
+        page: root.page;
+        title: State.report-title;
+        verb: Tr.send;
+        cancel-text: Tr.cancel;
+        valid: State.report-reason >= 0;
+        opened => { why.take-focus(); }
+        form-first => { why.take-focus(); }
+        cancelled => { Logic.report-cancel(); }
+        accepted => { Logic.report-send(); }
+        if State.report-excerpt != "" : Rectangle {
+            border-radius: Theme.radius-md;
+            background: Theme.ground;
+            height: quote.preferred-height + 2 * Theme.gap-sm;
+            quote := Text {
+                x: Theme.gap-md;
+                width: parent.width - 2 * Theme.gap-md;
+                text: State.report-excerpt;
+                color: Theme.text-dim;
+                font-size: Theme.small;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 80px;
+            }
+        }
+        Labelled {
+            label: Tr.reason;
+            why := Picker {
+                name: Tr.reason;
+                options: State.report-reasons;
+                current <=> State.report-reason;
+                placeholder: Tr.report-reason-placeholder;
+            }
+        }
+        Labelled {
+            label: Tr.report-note;
+            Field {
+                name: Tr.report-note;
+                placeholder: Tr.optional;
+                text <=> State.report-note;
+                accepted => { if (State.report-reason >= 0) { Logic.report-send(); } }
+            }
+        }
+        if State.report-block-offered : CheckRow {
+            text: Tr.report-also-block;
+            hint: Tr.report-also-block-hint;
+            checked <=> State.report-block;
+        }
+        Note { text: Tr.report-hint; }
+    }
+}

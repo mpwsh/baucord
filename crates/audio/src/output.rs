@@ -8,21 +8,20 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, SupportedStreamConfig};
 use crossbeam_channel::Receiver;
 use dasp_sample::{FromSample, Sample as DaspSample, ToSample};
 use log::{debug, error, info};
 use rtrb::{Consumer, Producer, RingBuffer};
-use rubato::{Async, Resampler};
 
 use crate::latch::{Ring, Wait};
 use crate::loopback::{LoopbackDelay, LOOPBACK_DELAY};
 use crate::processor::limiter::Limiter;
-use crate::resampler::build_output_resampler;
+use crate::resampler::{frames_for_ms, Chunk, Resampler};
 use crate::sounds::{SoundBank, SoundType};
 use crate::stats::AudioStats;
+use crate::stream::mix::MixBus;
 use crate::transport::jitter_buffer::{AdaptiveJitterBuffer, PeerTable};
 use crate::transport::packet::AudioPacket;
 use crate::{PcmFrame, OPUS_SAMPLE_RATE};
@@ -50,8 +49,7 @@ pub struct AudioOutput {
     /// cpal's device and the config it opens at: asked in `start_cpal`,
     /// only when the cpal path runs — a native backend (Windows, a
     /// phone's call path) finds its device by itself, and resolving it
-    /// was a device enumeration per open on the phones (review 2026-10,
-    /// P2-49). Asked first, a cpal failure kept the native path from ever being
+    /// was a device enumeration per open on the phones. Asked first, a cpal failure kept the native path from ever being
     /// tried: after a device change, cpal's default-device activation
     /// failed on every retry ("Cannot change thread mode after it is
     /// set") until the app restarted (PRODUCTION-PLAN.md CLI-12).
@@ -89,8 +87,7 @@ pub struct AudioOutput {
     loopback_rx: Option<Receiver<PcmFrame>>,
     sound_rx: Option<Receiver<SoundType>>,
     /// The chimes, decoded once per engine (`VoiceChat`): every open
-    /// built the 630 KB bank again, a phone at each join and leave (review
-    /// 2026-10, P3-25).
+    /// built the 630 KB bank again, a phone at each join and leave.
     sounds: Arc<SoundBank>,
 
     ring_producer: Option<Producer<f32>>,
@@ -149,9 +146,9 @@ impl AudioOutput {
         );
         let (ring_producer, ring_consumer) = RingBuffer::new(ring_size);
         // Wake latch: playback callback pings this after draining the ring;
-        // the worker refills on it and on nothing else (review P1-4).
+        // the worker refills on it and on nothing else.
         // The callback's ring is gated: silent while the worker rests
-        // with nothing to play (P2-44). The stop's and the packets' are
+        // with nothing to play. The stop's and the packets' are
         // not.
         let (stop_ring, wake_rx) = crate::latch::latch();
         let wake_tx = stop_ring.gated();
@@ -259,7 +256,7 @@ impl AudioOutput {
                     return Ok(());
                 }
                 // Once a streak: a device that is not there is tried
-                // again and again (review 2026-10, P2-38).
+                // again and again.
                 Err(e) if RENDER_FALLBACK_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) => {
                     log::debug!("Native WASAPI render unavailable ({e}); using cpal");
                 }
@@ -352,8 +349,7 @@ impl AudioOutput {
             // cpal's default is the console one; with "Default" meaning
             // the communications device (`communications_default`) this
             // fallback opened another device than voice follows, and the
-            // echo report described streams that were not there (review
-            // 2026-10, P3-31). That device, by name — cpal brings COM up
+            // echo report described streams that were not there. That device, by name — cpal brings COM up
             // on this thread before it is asked.
             #[cfg(windows)]
             let name = self.device_name.clone().or_else(|| {
@@ -416,9 +412,13 @@ impl AudioOutput {
         // cancellation) — ANDROID-SPEC.md D56, IOS-SPEC.md D52. The cpal
         // fallback is media too; the stream keeps its own output then.
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        let mix_streams = self.voice && self.native_voice.is_some();
+        let on_call_path = self.voice && self.native_voice.is_some();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let mix_streams = false;
+        let on_call_path = false;
+        let streams = on_call_path
+            .then(|| self.doorbell())
+            .flatten()
+            .map(|doorbell| (&crate::stream::mix::BUS, doorbell));
         if let (
             Some(ring_producer),
             Some(packet_rx),
@@ -447,7 +447,7 @@ impl AudioOutput {
                 device_sample_rate,
                 output_gain: self.output_gain.clone(),
                 deafened: self.deafened.clone(),
-                mix_streams,
+                streams,
             });
             self.worker_thread = Some(handle);
         }
@@ -564,8 +564,9 @@ struct WorkerParts {
     device_sample_rate: u32,
     output_gain: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
-    /// Add the watched streams' audio (`stream::mix`) to every hop.
-    mix_streams: bool,
+    /// The watched streams whose audio is added to every hop
+    /// (`stream::mix`), and the ring they wake this worker with.
+    streams: Option<(&'static MixBus, Ring)>,
 }
 
 #[allow(clippy::too_many_lines)] // one straight-line real-time loop
@@ -585,14 +586,15 @@ fn worker_loop(parts: WorkerParts) {
         device_sample_rate,
         output_gain,
         deafened,
-        mix_streams,
+        streams,
     } = parts;
 
     // While held, stream decoders play into this output (`stream::mix`).
-    let _stream_mixer = mix_streams.then(|| {
+    let streams = streams.map(|(bus, doorbell)| {
         debug!("Output worker mixes stream audio (call path)");
-        crate::stream::mix::BUS.mixer()
+        (bus, bus.mixer(doorbell))
     });
+    let streams_idle = || streams.as_ref().is_none_or(|(bus, _)| bus.is_idle());
 
     let mut jitter_buffer = AdaptiveJitterBuffer::new(OPUS_SAMPLE_RATE as usize, 10, peers);
 
@@ -604,21 +606,19 @@ fn worker_loop(parts: WorkerParts) {
 
     // Build output resampler EAGERLY (not in the audio callback)
     let needs_resample = device_sample_rate != OPUS_SAMPLE_RATE;
-    let mut resampler: Option<Async<f32>> = None;
-    let mut resampler_input: Vec<Vec<f32>> = Vec::new();
-    let mut resampler_output: Vec<Vec<f32>> = Vec::new();
-
-    if needs_resample {
-        let chunk = crate::resampler::frames_for_ms(device_sample_rate, 10);
-        match build_output_resampler(device_sample_rate, chunk, 1) {
-            Ok(r) => {
-                resampler_input = vec![Vec::with_capacity(r.input_frames_next() + 64)];
-                resampler_output = vec![vec![0.0f32; chunk * 2]];
-                resampler = Some(r);
-            }
-            Err(e) => error!("Failed to create output resampler: {e}"),
-        }
-    }
+    let mut resampler = needs_resample
+        .then(|| {
+            let chunk = Chunk::Output(frames_for_ms(device_sample_rate, 10));
+            Resampler::<1>::new(OPUS_SAMPLE_RATE, device_sample_rate, chunk)
+        })
+        .and_then(|built| {
+            built
+                .inspect_err(|e| error!("Failed to create output resampler: {e}"))
+                .ok()
+        });
+    // A hop at the device's rate.
+    let mut resampled: Vec<f32> =
+        Vec::with_capacity(resampler.as_ref().map_or(0, |r| 4 * r.output_frames_max()));
 
     let high_wm = ring_capacity * 85 / 100;
     // Ring fill to keep ahead of the device, and how many hops one pass
@@ -626,7 +626,6 @@ fn worker_loop(parts: WorkerParts) {
     let mut cushion = Cushion::for_callback(0, device_sample_rate, high_wm);
     let mut known_callback = 0usize;
     let mut hop_buf = vec![0.0f32; HOP];
-    let mut resample_accum: Vec<f32> = Vec::with_capacity(2048);
     let mut output_limiter = Limiter::new();
     let mut next_tick = Instant::now();
     // A microphone test's voice waits here on a phone (`loopback`).
@@ -646,7 +645,7 @@ fn worker_loop(parts: WorkerParts) {
         while let Ok((packet, arrival)) = packet_rx.try_recv() {
             // Queued while no output was open (a device change, a
             // phone's move between rooms): played now it would be old
-            // news, half a second and more late (P3-19).
+            // news, half a second and more late.
             if arrival.elapsed() > STALE_PACKET {
                 continue;
             }
@@ -744,52 +743,19 @@ fn worker_loop(parts: WorkerParts) {
             // A watched stream (phones, call path): after deafen and the
             // voice volume, which a stream ignores (it has its own), and
             // before the limiter, which must see the sum.
-            if mix_streams {
-                crate::stream::mix::BUS.mix_into(&mut hop_buf);
+            if let Some((bus, _)) = &streams {
+                bus.mix_into(&mut hop_buf);
             }
             output_limiter.process_samples(&mut hop_buf);
 
-            if let Some(ref mut r) = resampler {
-                resample_accum.extend_from_slice(&hop_buf);
-
-                while resample_accum.len() >= r.input_frames_next() {
-                    let needed = r.input_frames_next();
-                    resampler_input[0].clear();
-                    resampler_input[0].extend_from_slice(&resample_accum[..needed]);
-                    resample_accum.drain(..needed);
-
-                    let expected = r.output_frames_next();
-                    resampler_output[0].resize(expected, 0.0);
-
-                    let in_adapter = match SequentialSliceOfVecs::new(&resampler_input, 1, needed) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            error!("Output resampler adapter error: {e}");
-                            break;
-                        }
-                    };
-                    let mut out_adapter =
-                        match SequentialSliceOfVecs::new_mut(&mut resampler_output, 1, expected) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                error!("Output resampler output adapter error: {e}");
-                                break;
-                            }
-                        };
-
-                    match r.process_into_buffer(&in_adapter, &mut out_adapter, None) {
-                        Ok((_in_len, out_len)) => {
-                            // Chunked push; the ring-full remainder is dropped
-                            // (the fill gate above makes that rare).
-                            let _ =
-                                ring_producer.push_partial_slice(&resampler_output[0][..out_len]);
-                        }
-                        Err(e) => {
-                            error!("Output resampler error: {e}");
-                            break;
-                        }
-                    }
+            // Chunked push; the ring-full remainder is dropped (the fill
+            // gate above makes that rare).
+            if let Some(r) = resampler.as_mut() {
+                resampled.clear();
+                if let Err(e) = r.push(&hop_buf, &mut resampled) {
+                    error!("Output resampler: {e}");
                 }
+                let _ = ring_producer.push_partial_slice(&resampled);
             } else {
                 let _ = ring_producer.push_partial_slice(&hop_buf);
             }
@@ -804,7 +770,7 @@ fn worker_loop(parts: WorkerParts) {
         // ── Bookkeeping per 10 ms of wall time ───
         // The worker wakes on the device's callbacks (10 ms on the
         // desktop, up to 40 ms on Android) and on nothing else but the
-        // safety wait: no timer of its own (review P1-4). adapt() is
+        // safety wait: no timer of its own. adapt() is
         // tuned for a 10 ms cadence, so each wake runs it once for every
         // 10 ms that went by since the last.
         let now = Instant::now();
@@ -854,15 +820,15 @@ fn worker_loop(parts: WorkerParts) {
 
         // Nothing to play and nothing coming: rest. The device plays the
         // ring out and then silence without waking us; a packet, a
-        // chime or a stop does (P2-44). What arrived as we decided is
-        // looked at once more, after the flag is up.
+        // chime, a stream's sound or a stop does. What arrived as
+        // we decided is looked at once more, after the flag is up.
         let rest =
-            !mix_streams && playing.is_none() && loopback.is_empty() && jitter_buffer.is_quiet();
+            streams_idle() && playing.is_none() && loopback.is_empty() && jitter_buffer.is_quiet();
         if rest != resting {
             wake_rx.set_resting(rest);
             resting = rest;
         }
-        if resting && (!packet_rx.is_empty() || !sound_rx.is_empty()) {
+        if resting && (!packet_rx.is_empty() || !sound_rx.is_empty() || !streams_idle()) {
             continue;
         }
 
@@ -1008,5 +974,162 @@ mod tests {
     fn never_past_the_high_watermark() {
         let c = Cushion::for_callback(48_000, 48_000, HIGH_WM);
         assert_eq!(c.target_fill, HIGH_WM);
+    }
+
+    /// A worker on the call path with no device behind it: the test
+    /// drains the ring and rings for it.
+    struct Bench {
+        bus: &'static MixBus,
+        ring: Consumer<f32>,
+        doorbell: Ring,
+        should_stop: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Bench {
+        fn start() -> Self {
+            // The process's bus belongs to the engine under test elsewhere.
+            let bus: &'static MixBus = Box::leak(Box::new(MixBus::new()));
+            let (ring_producer, ring) = RingBuffer::new(9600);
+            let (_packets, packet_rx) = crossbeam_channel::bounded(8);
+            let (_loopback, loopback_rx) = crossbeam_channel::bounded(8);
+            let (_sounds, sound_rx) = crossbeam_channel::bounded(8);
+            let (doorbell, wake_rx) = crate::latch::latch();
+            let should_stop = Arc::new(AtomicBool::new(false));
+            let parts = WorkerParts {
+                ring_producer,
+                packet_rx,
+                loopback_rx,
+                sound_rx,
+                sounds: Arc::new(SoundBank::new()),
+                wake_rx,
+                callback_frames: Arc::new(AtomicUsize::new(0)),
+                peers: Arc::new(PeerTable::default()),
+                stats: Arc::new(AudioStats::new()),
+                should_stop: should_stop.clone(),
+                ring_capacity: 9600,
+                device_sample_rate: OPUS_SAMPLE_RATE,
+                output_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+                deafened: Arc::new(AtomicBool::new(false)),
+                streams: Some((bus, doorbell.clone())),
+            };
+            Self {
+                bus,
+                ring,
+                doorbell,
+                should_stop,
+                worker: Some(thread::spawn(move || worker_loop(parts))),
+            }
+        }
+
+        /// One device callback's worth: take what is queued, ring as the
+        /// callback does. Whether any of it was sound.
+        fn callback(&mut self) -> bool {
+            let queued = self.ring.slots();
+            let chunk = self.ring.read_chunk(queued).expect("just counted");
+            let (first, second) = chunk.as_slices();
+            let sound = first.iter().chain(second).any(|s| s.abs() > 1e-3);
+            chunk.commit_all();
+            self.doorbell.gated().ring();
+            sound
+        }
+
+        /// Callbacks until `done`, or a panic after five seconds.
+        fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) -> Duration {
+            let started = Instant::now();
+            while !done(self) {
+                assert!(started.elapsed() < Duration::from_secs(5), "{what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+            started.elapsed()
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            self.should_stop.store(true, Ordering::Relaxed);
+            self.doorbell.ring();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// On a phone's call path the worker rests while no stream plays, and
+    /// a stream's first cushion wakes it: at once, not at the resting
+    /// wait's end.
+    #[test]
+    fn the_worker_rests_between_streams_and_hears_every_one_start() {
+        let mut bench = Bench::start();
+        bench.until("never rested, no stream", |b| {
+            b.callback();
+            b.doorbell.resting()
+        });
+        let bus = bench.bus;
+        let mut source = bus.source();
+        // Open but silent: it still rests.
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            bench.doorbell.resting(),
+            "an open, silent stream kept it up"
+        );
+
+        for round in 0..60u32 {
+            // 100 ms: exactly the cushion a source waits for. Every other
+            // round the worker is caught on its way to rest.
+            if round % 2 == 0 {
+                bench.until("never rested again", |b| {
+                    b.callback();
+                    b.doorbell.resting()
+                });
+            }
+            for _ in 0..10 {
+                source.push(&[0.25; 480]);
+                if round % 3 == 0 {
+                    thread::yield_now();
+                }
+            }
+            let took = bench.until("the stream was never heard", Bench::callback);
+            assert!(
+                took < RESTING_WAIT / 2,
+                "round {round}: heard {took:?} after its push"
+            );
+            bench.until("the stream never ran dry", |b| {
+                b.callback();
+                b.bus.is_idle()
+            });
+        }
+    }
+
+    /// The push that lands after the worker found the bus idle and before
+    /// its flag is up rings nothing. The worker looks once more, and hears
+    /// it at once.
+    #[test]
+    fn a_push_as_the_worker_goes_to_rest_is_not_lost() {
+        let mut bench = Bench::start();
+        let bus = bench.bus;
+        let mut source = bus.source();
+        // Playing, so that the next idle look is the one before a rest.
+        source.push(&vec![0.25; 4_800]);
+        bench.until("the stream was never heard", Bench::callback);
+        assert!(!bench.doorbell.resting());
+        let (pushed_tx, pushed) = crossbeam_channel::bounded(1);
+        let doorbell = bench.doorbell.clone();
+        *bus.after_idle.lock().unwrap() = Some(Box::new(move || {
+            let resting = doorbell.resting();
+            source.push(&vec![0.25; 4_800]);
+            let _ = pushed_tx.send((source, resting, Instant::now()));
+        }));
+        let mut caught = None;
+        bench.until("the worker never looked for a rest", |b| {
+            b.callback();
+            caught = pushed.try_recv().ok();
+            caught.is_some()
+        });
+        let (_source, resting, at) = caught.expect("just seen");
+        assert!(!resting, "the push came before the flag");
+        bench.until("the push was never heard", Bench::callback);
+        let took = at.elapsed();
+        assert!(took < RESTING_WAIT / 2, "heard {took:?} after the push");
     }
 }

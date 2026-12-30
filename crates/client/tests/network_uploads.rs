@@ -1,4 +1,4 @@
-//! Every upload keeps its own state (review P1-17): two files sent
+//! Every upload keeps its own state: two files sent
 //! together both arrive and each reports its own progress,
 //! `CancelImage` still stops a picture after a
 //! file upload, and cancelling a file stops that file, not the picture

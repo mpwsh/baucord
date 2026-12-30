@@ -22,33 +22,40 @@ pub mod capture;
 #[cfg(target_os = "windows")]
 pub mod dxgi;
 
-// The real codec module is FFmpeg top to bottom, so it's swapped
-// wholesale on targets without an FFmpeg build. The stub exposes the
-// same types with constructors that fail cleanly — client code compiles
-// unchanged and its existing error paths handle the rest.
+// The desktops' codec module is FFmpeg top to bottom, so it's swapped
+// wholesale on targets without an FFmpeg build: there it names the
+// system's own encoder (2.0). Both call it `PlatformEncoder`.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod codec;
 #[cfg(any(target_os = "ios", target_os = "android"))]
-#[path = "codec_stub.rs"]
+#[path = "codec_phone.rs"]
 pub mod codec;
 
-// Android decodes with the platform's MediaCodec instead (the stub
-// above still provides the encoder, which Android does not have yet),
-// iOS with VideoToolbox. `yuv` is their step to RGBA, `annexb` the
+// Android decodes and encodes with the platform's MediaCodec, iOS with
+// VideoToolbox; their cameras are `camera2` and `avcapture`. `yuv` is their step to RGBA, `annexb` the
 // re-framing VideoToolbox needs and `held` MediaCodec's pacing of the
 // pictures it finishes, all platform-free so they are tested
 // everywhere.
 pub mod annexb;
+#[cfg(target_os = "ios")]
+pub mod avcapture;
+#[cfg(target_os = "android")]
+pub mod camera2;
 pub mod gpu_priority;
 pub mod held;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
+#[cfg(target_os = "android")]
+pub mod mediacodec_encoder;
 pub mod pool;
 // Drawn by the Windows capture only; compiled for the tests everywhere.
 #[cfg(any(target_os = "windows", test))]
 pub mod pointer;
+pub mod upright;
 #[cfg(target_os = "ios")]
 pub mod videotoolbox;
+#[cfg(target_os = "ios")]
+pub mod videotoolbox_encoder;
 #[cfg(target_os = "linux")]
 pub mod x11;
 pub mod yuv;
@@ -402,7 +409,7 @@ pub enum PictureFormat {
     /// Whoever shows the picture swaps it into RGBA as it writes the
     /// buffer it draws from ([`yuv::bgra_to_rgba_into`]): the decoder
     /// used to zero-fill a buffer and swap into it, and the picture was
-    /// then copied once more (review P2-43).
+    /// then copied once more.
     Bgra,
     /// The decoder's own 4:2:0 planes (Android's `MediaCodec`). Whoever
     /// shows the picture converts it ([`yuv::to_rgba_into`]) straight
@@ -453,10 +460,32 @@ pub enum CodecError {
     Encode(String),
     #[error("decode failed: {0}")]
     Decode(String),
+    /// See [`check_decoded_size`].
+    #[error("{width}x{height} picture refused, the limit is {MAX_DECODED_SIDE} a side")]
+    TooLarge { width: u32, height: u32 },
     #[error("color conversion failed: {0}")]
     ColorConversion(String),
     #[error("no usable H.264 encoder (tried: {0})")]
     NoEncoder(String),
+}
+
+/// The largest side of a picture a decoder hands out: the bound the wire
+/// puts on the size a frame announces (`protocol::MAX_VIDEO_DIMENSION`).
+/// The picture's real size comes from the bitstream, which the sharer
+/// writes: with no bound of its own, a few hundred bytes claiming
+/// 16000×16000 cost every viewer over a gigabyte.
+pub const MAX_DECODED_SIDE: u32 = 4096;
+
+/// Refuse a picture larger than [`MAX_DECODED_SIDE`] on either side.
+/// Every decoder asks before it allocates anything of that size.
+///
+/// # Errors
+/// [`CodecError::TooLarge`].
+pub fn check_decoded_size(width: u32, height: u32) -> Result<(), CodecError> {
+    if width > MAX_DECODED_SIDE || height > MAX_DECODED_SIDE {
+        return Err(CodecError::TooLarge { width, height });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -602,7 +631,7 @@ pub trait VideoEncoder {
     /// submitting a frame. Capture is change-driven, so a still screen
     /// makes no `encode` calls; this is how the frames a hardware
     /// encoder still holds leave on the next tick instead of with the
-    /// next change or refresh (review P1-13).
+    /// next change or refresh.
     ///
     /// # Errors
     /// As [`Self::encode`].
@@ -649,8 +678,10 @@ pub trait VideoDecoder {
     /// Hand out pictures no larger than `width × height` (aspect kept,
     /// never upscaled), for a picture only ever drawn small: a camera
     /// tile is at most 560 px wide, and a 720p camera converted at full
-    /// size was 110 MB/s of RGBA for it. Backends that hand out the
-    /// decoder's own planes ignore it.
+    /// size was 110 MB/s of RGBA for it. The `MediaCodec` backend hands
+    /// out the decoder's own planes, to be read at half size when they
+    /// are twice the bound ([`yuv::Yuv420Layout::halved_for`]);
+    /// `VideoToolbox` ignores it.
     fn set_output_bound(&mut self, _width: u32, _height: u32) {}
 
     /// The split of the last `decode` call that returned a picture
@@ -676,7 +707,7 @@ pub trait VideoDecoder {
     /// When a [`Self::poll`] could next hand out a picture, at `now`:
     /// `None` when none can come without another frame (the default —
     /// `decode` hands out every picture itself). The caller sleeps until
-    /// then instead of asking on a short timer (review P1-7).
+    /// then instead of asking on a short timer.
     fn next_poll(&self, _now: std::time::Instant) -> Option<std::time::Instant> {
         None
     }
@@ -684,7 +715,7 @@ pub trait VideoDecoder {
     /// The decoder lost its session (a failed decode; iOS takes it back
     /// in the background) and drops every frame until a keyframe: the
     /// caller asks the sharer for one. A still share sends none of its
-    /// own, and the picture stayed frozen (review 2026-10, P1-10).
+    /// own, and the picture stayed frozen.
     fn needs_keyframe(&self) -> bool {
         false
     }
@@ -701,6 +732,19 @@ mod tests {
         ];
         assert_eq!(describe_annexb_nals(&au), "SPS,PPS,IDR,nal12");
         assert_eq!(describe_annexb_nals(&[1, 2, 3]), "no start codes found");
+    }
+
+    #[test]
+    fn a_picture_is_refused_past_the_limit_on_either_side() {
+        for (w, h) in [(16, 16), (4096, 2160), (2160, 4096), (4096, 4096)] {
+            assert!(check_decoded_size(w, h).is_ok(), "{w}x{h}");
+        }
+        for (w, h) in [(4097, 16), (16, 4097), (16_000, 16_000), (u32::MAX, 1)] {
+            assert!(
+                matches!(check_decoded_size(w, h), Err(CodecError::TooLarge { .. })),
+                "{w}x{h}"
+            );
+        }
     }
 
     mod encoder_preference {

@@ -9,7 +9,8 @@ camera tiles show drawn frames too (`cam-*.png`).
     SLINT_VIEWER=/path/to/slint-viewer python3 tools/site-shots/shots.py [shot …]
 
 writes PNGs (and the fixtures) to tools/site-shots/out; copy the ones
-you want into web/img. SCALE=1 renders at 1x for a quick look.
+you want into web/img. SCALE=1 renders at 1x for a quick look, and
+SHOT_LANG=es-AR or pt-BR in another language.
 """
 import json, re, subprocess, sys, os, glob
 
@@ -55,7 +56,7 @@ def row(sname, **kw):
 def tr():
     names = re.findall(r'in property <string> ([\w-]+);', open(SL + '/tr.slint').read())
     ftl = {}
-    for line in open(ROOT + '/i18n/locales/en.ftl'):
+    for line in open(ROOT + '/i18n/locales/' + os.environ.get('SHOT_LANG', 'en') + '.ftl'):
         m = re.match(r'^([\w-]+) = (.*)$', line.rstrip('\n'))
         if m:
             ftl[m.group(1)] = m.group(2)
@@ -88,6 +89,7 @@ def chan(name, cid, label, **kw):
 def roster(in_lobby_call=True, recording=False):
     return [
         chan('Lobby', 1, '4', is_our_channel=in_lobby_call, timer_label='01:12:40', recording=recording,
+             can_record=in_lobby_call and not recording,
              rec_tip='Recording, started by empe · 00:18:22'),
         user('empe', 1, 1, is_us=True, role=4),
         user('maru', 1, 2, self_muted=False, speaking=True),
@@ -125,14 +127,14 @@ GENERAL = [
 def dms(active=-1):
     rows = [
         row('DmRow', name='maru', online=True, initial='M', tile_tint=TINT['maru'],
-            preview='snacks list, add yours', when='21:01', status='In Lobby', shown=True, unread=2),
+            preview='snacks list, add yours', when='21:01', status='In Lobby', unread=2),
         row('DmRow', name='Server', admin=True, initial='S', tile_tint='#444444',
-            preview='Lobby_2026-11-12_1h12m40s.wav', when='20:48', shown=True),
+            preview='Lobby_2026-11-12_1h12m40s.wav', when='20:48'),
         row('DmRow', name='lucas', online=True, initial='L', tile_tint=TINT['lucas'],
-            preview='You: trailer + subs for tonight', when='20:58', status='In Gaming', shown=True),
+            preview='You: trailer + subs for tonight', when='20:58', status='In Gaming'),
         row('DmRow', name='tomi', online=True, initial='T', tile_tint=TINT['tomi'],
-            preview='see you friday', when='Tue', status='In Lobby', shown=True),
-        row('DmRow', name='nico', initial='N', tile_tint=TINT['nico'], preview='gg', when='Nov 3', shown=True),
+            preview='see you friday', when='Tue', status='In Lobby'),
+        row('DmRow', name='nico', initial='N', tile_tint=TINT['nico'], preview='gg', when='Nov 3'),
     ]
     if active >= 0:
         rows[active]['active'] = True
@@ -145,7 +147,7 @@ CAMS = {'maru': ASSETS + '/cam-maru.png', 'empe': ASSETS + '/cam-empe.png'}
 
 
 def frames():
-    return [CAMS.get(t['name'], '') for t in tiles()]
+    return [CAMS.get(t['name'], BLANK) for t in tiles()]
 
 
 def tiles():
@@ -164,16 +166,14 @@ def tiles():
 
 def base_state():
     return {
-        'phase': 'main', 'connected': True, 'in-lobby': False, 'in-call': True, 'server-name': 'Los Conos',
-        'greeting': 'Movie night every Friday', 'users-count-label': 'Users: 6',
-        'users': roster(), 'chat': GENERAL, 'dms': dms(), 'stage-tiles': tiles(), 'stage-frames': frames(),
-        'stage-name': 'Lobby', 'stage-timer': '01:12:40', 'stage-channel': 1,
-        'view-main': 1, 'view-chat': True, 'view-messages': False,
-        'general-unread': 0, 'dm-unread-total': 2, 'perm-panel': True, 'perm-create-channels': True,
-        'perm-create-invites': True, 'camera-available': True, 'active-dm': -1,
-        'status-text': 'Connected', 'latency-line': 'Audio: 12ms | Net: 35ms',
-        'latency-up': '0.1', 'latency-down': '0.4', 'resource-line': 'CPU 3.1% · Mem 44 MB',
-        'show-timestamps': True, 'max-chars': 400,
+        'phase': 'main', 'in-lobby': False, 'in-call': True, 'server-name': 'Los Conos',
+        'greeting': 'Movie night every Friday', 'link-line': 'Connected · 35 ms',
+        'users': roster(), 'chat': GENERAL, 'dms': dms(), 'inbox': list(range(len(dms()))),
+        'stage-tiles': tiles(), 'stage-frames': frames(), 'stage-name': 'Lobby', 'stage-timer': '01:12:40',
+        'stage-channel': 1, 
+        'pane': 'chat', 'general-unread': 0, 'dm-unread-total': 2, 'perm-panel': True, 'perm-create-channels': True,
+        'perm-create-invites': True, 'camera-available': True, 'active-dm': -1, 'server-persistent': True,
+        'show-timestamps': True,
     }
 
 
@@ -190,14 +190,14 @@ def shots():
 
     # Channel view: cameras and tiles, the chat hidden.
     s = base_state()
-    s.update({'view-main': 2, 'view-chat': False, 'stage-recording': True, 'stage-can-stop': True,
+    s.update({'pane': 'call', 'stage-recording': True, 'stage-can-stop': True,
               'stage-rec-tip': 'Recording, started by empe · 00:18:22', 'general-unread': 3,
               'users': roster(recording=True)})
     out['stage'] = ({'State': s}, '1000x640')
 
     # Files, pictures and direct messages: Messages with maru.
     s = base_state()
-    s.update({'view-messages': True, 'active-dm': 0, 'conv-name': 'maru', 'dms': dms(0),
+    s.update({'pane': 'messages', 'narrow-chat-open': True, 'active-dm': 0, 'conv-name': 'maru', 'dms': dms(0),
               'chat': [
                   row('ChatRow', kind=4, body='Today'),
                   chat('maru', 'trailer + subs for tonight', '20:58'),
@@ -212,20 +212,20 @@ def shots():
     s['dms'][0]['unread'] = 0
     out['files'] = ({'State': s}, '1000x640')
 
-    # The user menu on maru.
+    # The person menu on maru.
     s = base_state()
-    M = lambda label, id_, **kw: row('MenuEntry', **{'label': label, 'id': id_, 'enabled': True, 'submenu': -1, **kw})
-    s.update({'menu-open': True, 'menu-x': 170, 'menu-y': 132, 'menu-volume': 1.25,
-              'menu-entries': [M('', 1, slider=True), M('Mute for me', 2), M('Message', 3),
-                               M('Move to', 4, separator=True, submenu=0), M('Role', 5, submenu=0),
-                               M('Mute', 6, submenu=0), M('Disconnect', 7), M('Kick', 8, danger=True),
-                               M('Ban', 9, danger=True)],
-              'menu-submenus': [[M('Gaming', 20), M('AFK', 21)]]})
+    M = lambda label, icon, id_, **kw: row('MenuEntry', **{'label': label, 'icon': icon, 'id': id_, 'enabled': True,
+                                                          **kw})
+    s.update({'menu-open': True, 'menu-x': 170, 'menu-y': 132, 'menu-volume': 1.25, 'menu-has-person': True,
+              'menu-person': user('maru', 1, 2, speaking=True), 'menu-person-line': 'In Lobby · Level 12',
+              'menu-entries': [M('Volume', '', 1, slider=True), M('Mute for me', 'volume-off', 2),
+                               M('Message', 'message', 3), M('Show profile', 'person', 4),
+                               M('Moderate', 'shield', 5)]})
     out['popover'] = ({'State': s}, '1000x640')
 
     # Joining a locked channel.
     s = base_state()
-    s.update({'channel-prompt-open': True, 'channel-prompt-name': 'Gaming', 'in-call': False, 'in-lobby': True,
+    s.update({'channel-prompt-open': True, 'channel-prompt-title': 'Join Gaming', 'in-call': False, 'in-lobby': True,
               'stage-name': '', 'stage-timer': '', 'users': roster(in_lobby_call=False)})
     s['users'] = [u for u in s['users'] if u['name'] != 'empe']
     s['users'][0]['member-label'] = '3'
@@ -243,7 +243,7 @@ def shots():
     s = base_state(); s.update({'settings-open': True, 'settings-tab': 5})
     out['settings-servers'] = ({'State': s, 'SettingsState': {
         'servers': servers, 'server-index': 0, 'server-name': 'Los Conos', 'server-ip': '216.238.121.18',
-        'server-port': '5000', 'server-fingerprint': 'SHA256:9f4d…a8f9', 'connected': True}}, '760x660')
+        'server-port': '5000', 'server-fingerprint': 'SHA256:9f4d…a8f9', 'connected': True}}, '1000x640')
     s = base_state(); s.update({'settings-open': True, 'settings-tab': 2})
     out['settings-audio'] = ({'State': s, 'SettingsState': {
         'input-devices': ['System default', 'Microphone (BY-V20)'], 'input-index': 1,
@@ -251,7 +251,7 @@ def shots():
         'transmission-modes': ['Voice activity', 'Push to talk'], 'transmission-index': 0,
         'mic-level': 0.42, 'gate-threshold': 0.12, 'input-gain': 1.0, 'output-gain': 1.0,
         'aec-modes': ['Off', 'On'], 'aec-index': 0,
-        'sensitivity-line': 'Speak normally — the bar should turn green while you talk.'}}, '760x660')
+        'sensitivity-line': 'Speak normally — the bar should turn green while you talk.'}}, '1000x640')
 
     # The admin panel's Users tab.
     A = lambda name, roles, online, seen, idx: row('AdminUserRow', user_id=name, name=name, roles=roles,
@@ -261,20 +261,23 @@ def shots():
         'users': [A('empe', 'admin', True, 'now', 3), A('lucas', 'organizer, streamer', True, 'now', 4),
                   A('maru', 'member', True, 'now', 1), A('vicky', 'member', True, 'now', 1),
                   A('tomi', 'guest', False, '2 h ago', 0), A('nico', 'member', False, '3 d ago', 1)],
-        'role-names': ['guest', 'member', 'organizer', 'admin', 'streamer']}}, '820x660')
+        'role-names': ['guest', 'member', 'organizer', 'admin', 'streamer']}}, '1000x640')
     return out
 
 
 def render(name, data, size, scale=2, component='MainWindow'):
     data = dict(data)
     data['Tr'] = tr()
+    # Our own title bar, and nothing half-way through a fade.
+    data.setdefault('Theme', {})['motion'] = 0
+    data.setdefault('WindowLogic', {})['chrome'] = 'own'
     path = f'{HERE}/{name}.json'
     json.dump(data, open(path, 'w'))
     env = dict(os.environ, SLINT_SCALE_FACTOR=str(scale))
     r = subprocess.run([VIEWER, SL + '/main.slint', '-L', 'lucide=' + LUC, '--component', component,
                         '--load-data', path, '--size', size, '--screenshot', f'{HERE}/{name}.png'],
                        env=env, capture_output=True, text=True, timeout=180)
-    noise = [l for l in r.stderr.splitlines() if 'unknown property' not in l and l.strip()]
+    noise = [l for l in r.stderr.splitlines() if re.match(r'(error|warning)', l, re.I)]
     if noise:
         print(name, '\n'.join(noise[:8]))
 

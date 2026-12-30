@@ -1,0 +1,256 @@
+// kit/marks.slint — small marks, each drawn once.
+
+import { Icon, IconSet, IconDisplay } from "@lucide";
+import { Theme } from "../theme.slint";
+
+/// An icon in a row: as wide as its size, as tall as the row.
+/// `IconDisplay` has a fixed height, which a layout would take as the
+/// row's own maximum.
+export component Glyph inherits Rectangle {
+    in property <Icon> icon;
+    in property <length> size: Theme.icon-md;
+    in property <brush> stroke: Theme.text-dim;
+    in property <float> stroke-width: Theme.stroke-regular;
+    /// Set where the glyph says something no word beside it does.
+    in property <string> name;
+    width: root.size;
+    min-height: root.size;
+    accessible-role: AccessibleRole.image;
+    accessible-label: root.name;
+    IconDisplay {
+        icon: root.icon;
+        size: root.size;
+        stroke: root.stroke;
+        stroke-width: root.stroke-width;
+    }
+}
+
+/// How many are unread. Grows sideways with its number.
+export component CountBubble inherits Rectangle {
+    in property <int> count;
+    in property <int> most: 99;
+    height: Theme.small + 6px;
+    width: Math.max(self.height, words.preferred-width + 10px);
+    border-radius: self.height / 2;
+    background: Theme.highlight;
+    visible: root.count > 0;
+    words := Text {
+        text: root.count > root.most ? "\{root.most}+" : root.count;
+        color: Theme.on-highlight;
+        font-size: Theme.small;
+        font-weight: Theme.bold;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+/// Live, REC, Watching: a word on a fill, never the colour alone.
+export component Mark inherits Rectangle {
+    in property <string> text;
+    in property <bool> quiet: false;
+    in property <bool> has-icon: false;
+    in property <Icon> icon;
+    property <color> ink: root.quiet ? Theme.on-highlight : Theme.on-danger;
+    height: Theme.small + 8px;
+    width: row.preferred-width;
+    border-radius: self.height / 2;
+    background: root.quiet ? Theme.highlight : Theme.danger-fill;
+    row := HorizontalLayout {
+        padding-left: Theme.gap-sm;
+        padding-right: Theme.gap-sm;
+        spacing: Theme.gap-xs;
+        if root.has-icon : Glyph {
+            icon: root.icon;
+            size: Theme.icon-sm;
+            stroke: root.ink;
+            stroke-width: Theme.stroke-strong;
+        }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: Theme.small;
+            font-weight: Theme.semibold;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component StatusDot inherits Rectangle {
+    in property <color> tone: Theme.live;
+    width: 8px;
+    Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.tone;
+    }
+}
+
+/// A picture, or the first letter on the person's colour: a rounded
+/// square, as the app's icon is. `speaking` rings it.
+export component Avatar inherits Rectangle {
+    in property <image> source;
+    in property <bool> has-image: false;
+    in property <string> initial;
+    in property <color> tint: Theme.raised;
+    in property <length> side: 28px;
+    in property <bool> speaking: false;
+    /// Muted by you: dimmed, with a line through it.
+    in property <bool> struck: false;
+    property <length> corner: root.side * Theme.avatar-corner;
+    width: root.side;
+    min-height: root.side;
+
+    if root.speaking : Rectangle {
+        width: root.side + 4px;
+        height: root.side + 4px;
+        border-radius: root.corner + 2px;
+        border-width: 2px;
+        border-color: Theme.live;
+    }
+    Rectangle {
+        width: root.side;
+        height: root.side;
+        border-radius: root.corner;
+        clip: true;
+        opacity: root.struck ? 0.45 : 1;
+        background: root.has-image ? transparent : root.tint;
+        if root.has-image : Image {
+            width: 100%;
+            height: 100%;
+            source: root.source;
+            image-fit: cover;
+        }
+        if !root.has-image : Text {
+            text: root.initial;
+            color: Theme.strong;
+            font-size: root.side * 0.46;
+            font-weight: Theme.semibold;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if root.struck : Rectangle {
+        width: root.side + 6px;
+        height: 2px;
+        background: Theme.text-faint;
+        transform-rotation: -45deg;
+    }
+}
+
+/// A turning loader. It draws every frame while it exists: put it
+/// behind an `if`, never `visible: false`.
+export component Spinner inherits Rectangle {
+    in property <length> size: Theme.icon-md;
+    in property <brush> stroke: Theme.text-dim;
+    width: root.size;
+    min-height: root.size;
+    Rectangle {
+        width: root.size;
+        height: root.size;
+        transform-rotation: Theme.motion == 0 ? 0deg
+            : Math.mod(animation-tick() / 0.9s, 1.0) * 360deg;
+        IconDisplay {
+            icon: IconSet.LoaderCircle;
+            size: root.size;
+            stroke: root.stroke;
+        }
+    }
+}
+
+/// How far along something is.
+export component ProgressBar inherits Rectangle {
+    in property <float> value;
+    in property <color> tone: Theme.highlight;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.raised;
+    accessible-role: progress-indicator;
+    accessible-value: root.value;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 1;
+    Rectangle {
+        x: 0;
+        width: parent.width * Math.clamp(root.value, 0, 1);
+        border-radius: 3px;
+        background: root.tone;
+    }
+}
+
+/// The glyphs a role may wear, by the name the server keeps
+/// (`permissions::ROLE_ICONS`). The list is closed, so the mapping lives
+/// here.
+export global RoleIcons {
+    pure public function of(name: string) -> Icon {
+        return name == "star" ? IconSet.Star
+            : name == "crown" ? IconSet.Crown
+            : name == "shield" ? IconSet.Shield
+            : name == "wrench" ? IconSet.Wrench
+            : name == "zap" ? IconSet.Zap
+            : name == "flame" ? IconSet.Flame
+            : name == "heart" ? IconSet.Heart
+            : name == "gem" ? IconSet.Gem
+            : name == "trophy" ? IconSet.Trophy
+            : name == "sword" ? IconSet.Sword
+            : name == "music" ? IconSet.Music
+            : name == "gamepad" ? IconSet.Gamepad2
+            : name == "video" ? IconSet.Video
+            : name == "mic" ? IconSet.Mic
+            : name == "eye" ? IconSet.Eye
+            : IconSet.Bot;
+    }
+}
+
+export component RoleGlyph inherits Rectangle {
+    /// As the server keeps it: "star", "crown".
+    in property <string> name;
+    in property <length> size: Theme.icon-sm;
+    in property <color> stroke: Theme.text-dim;
+    width: root.size;
+    min-height: root.size;
+    IconDisplay {
+        icon: RoleIcons.of(root.name);
+        size: root.size;
+        stroke: root.stroke;
+    }
+}
+
+/// How loud something is, gliding between two readings. With a
+/// `threshold`, green above it and dim below, and a mark where it is.
+export component LevelMeter inherits Rectangle {
+    in property <float> level;
+    /// 0 to 1, as `level`; below 0 there is none.
+    in property <float> threshold: -1;
+    property <float> at: Math.clamp(root.level, 0, 1);
+    property <float> mark: Math.clamp(root.threshold, 0, 1);
+    height: Theme.target;
+    Rectangle {
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.raised;
+        clip: true;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.at;
+            border-radius: 4px;
+            background: root.threshold >= 0 ? (root.at > root.mark ? Theme.live : Theme.edge)
+                : root.at > 0.9 ? Theme.danger-fill
+                : root.at > 0.7 ? Theme.caution : Theme.live;
+            animate width { duration: Theme.meter; easing: linear; }
+        }
+    }
+    if root.threshold >= 0 : Rectangle {
+        x: parent.width * root.mark - 1px;
+        width: 2px;
+        height: 16px;
+        background: Theme.danger;
+    }
+}
+
+/// The dog, on the pages before a server: a drawing, so it is sharp at
+/// every size and scale.
+export component Logo inherits Image {
+    width: 114px;
+    height: 128px;
+    source: @image-url("../../../../assets/icons/logo.svg");
+}

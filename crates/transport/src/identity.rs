@@ -56,7 +56,7 @@ pub(crate) fn key_log() -> Arc<dyn rustls::KeyLog> {
 // The server's side — its key files, its certificate, its retired keys
 // — is its own module behind the `server` feature: it is the only user
 // of `rcgen` (and through it `yasna` and `pem`), which every client
-// used to compile for code it never runs (review P3-3).
+// used to compile for code it never runs.
 #[cfg(any(test, feature = "server"))]
 mod server;
 #[cfg(any(test, feature = "server"))]
@@ -342,7 +342,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
         .open(path)
         .map_err(|e| IdentityError::Io(path.to_path_buf(), e))?;
     // On disk before anything renames it into place: a key lost to a
-    // power cut after the rename is an identity gone (P3-10).
+    // power cut after the rename is an identity gone.
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|e| IdentityError::Io(path.to_path_buf(), e))
@@ -749,7 +749,7 @@ mod tests {
     #[test]
     fn a_key_made_years_ago_vouches_after_its_rotation() {
         // Operators rotate old keys; the rename used to keep the key's
-        // creation time, and retention read that (review P1-15).
+        // creation time, and retention read that.
         let dir = scratch_identity_dir("id-old");
         let (first, _) = ServerIdentity::load_or_create(&dir).expect("create");
         set_mtime_ago(&dir.join(KEY_FILE), THREE_YEARS);

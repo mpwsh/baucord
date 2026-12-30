@@ -513,7 +513,7 @@ recording:                             # voice channel recording (1.5)
   max_minutes: 240                     # a recording ends itself here
   total_cap_gb: 10                     # a start is refused past this on disk
   retain_days: 30                      # 0 = keep recordings forever
-  transcribe: false                    # also a transcript, made on this server (1.7.0)
+  transcribe: false                    # also a transcript, made on this server (2.0.0)
 channels:
   - name: General
   - name: Gaming
@@ -533,9 +533,9 @@ channels:
           <strong>Recording</strong>: someone with the
           <code>record</code> permission (admins, and the built-in
           <code>recorder</code> role) starts it from a channel's menu or
-          with <code>/record</code>. It is one WAV of everyone's voice,
-          delivered by "Server" to the people who were in the channel,
-          and to nobody else. Running recordings are written to
+          with <code>/record</code>. It is one WAV of the voices of the
+          people who were in the channel when it started, delivered by
+          "Server" to them and to nobody else. Running recordings are written to
           <code>recordings/</code> beside the files; the server image
           builds libopus to decode the voice.
         </li>

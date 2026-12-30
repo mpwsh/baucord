@@ -1,85 +1,65 @@
-# Builds the Android APK and Play bundle on release, or on a manual run with a
-# release tag. Once the checks have passed, the signed APK is attached to
-# the release and uploaded to R2, and the bundle goes to Play's internal
-# testing track (on a release whenever the Play secret is there; on a
-# manual run only when its "play" box is ticked). Without the secret the
-# bundle stays a workflow artifact to upload by hand (android/README.md §6).
+# Builds the Android APK and the Play bundle. The release train calls it
+# with a tag (release-train.yml): both are then signed with the release
+# key, the train publishes the APK, and the bundle goes to Play's internal
+# testing track. *Run workflow* here is a dry run of any branch: both files
+# are unsigned and stay workflow artifacts. Without the Play secret the
+# bundle is an artifact to upload by hand (android/README.md §6).
 # Secrets: BAUCORD_KEYSTORE_BASE64, BAUCORD_KEYSTORE_PASSWORD,
-#          BAUCORD_KEY_PASSWORD, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
-#          PLAY_SERVICE_ACCOUNT_JSON (optional).
+#          BAUCORD_KEY_PASSWORD, PLAY_SERVICE_ACCOUNT_JSON (optional).
 name: android-release
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       tag:
-        description: "A release tag (v1.1.9) to rebuild and attach to that release; anything else is a dry run (workflow artifact only)"
-        default: "manual"
+        description: "The release tag to build and sign"
+        type: string
+        required: true
+      build:
+        description: "The version code: above every one Play has seen"
+        type: string
+        required: true
       play:
-        description: "Also upload the bundle to Play's internal track (needs PLAY_SERVICE_ACCOUNT_JSON)"
+        description: "Upload the bundle to Play's internal track"
         type: boolean
         default: false
+  workflow_dispatch:
 
-# The build needs nothing; the publish job asks for what it needs.
 permissions:
   contents: read
 
 jobs:
+  # The train has made them already, in the same run.
   licenses:
+    if: ${{ inputs.tag == '' }}
     uses: ./.github/workflows/licenses.yml
-    with:
-      ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
-
-  # The checks (format, lints, tests) on the tagged commit, beside the
-  # build: nothing is published until they passed (review 2026-10-27,
-  # P1-4). A dry run publishes nothing and skips them.
-  check:
-    if: ${{ github.event_name == 'release' || startsWith(github.event.inputs.tag, 'v') }}
-    uses: ./.github/workflows/pr-check.yaml
-    with:
-      ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
 
   android:
     needs: licenses
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+      TAG: ${{ inputs.tag || 'dry-run' }}
       # Not a secret: GitHub masks secret values everywhere in the log.
       KEY_ALIAS: baucord
     outputs:
       # "1" when the release key signed both files (a release tag's
-      # build): what the publish job waits for.
+      # build): what the upload to Play waits for.
       signed: ${{ steps.aab.outputs.signed }}
-      apk: ${{ steps.apk.outputs.name }}
       aab: ${{ steps.aab.outputs.name }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
+          ref: ${{ inputs.tag }}
 
       - name: Download license files
         uses: actions/download-artifact@v8
         with:
           name: licenses
           path: .
-
-      - name: Check tag matches crate version
-        if: startsWith(env.TAG, 'v')
-        run: |
-          set -eu
-          CRATE="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
-          if [ "${TAG#v}" != "$CRATE" ]; then
-            # No backticks inside these quotes: they would run a command
-            # (review 2026-10, P3-58).
-            echo "::error::release tag $TAG, but Cargo.toml says $CRATE — bump [workspace.package], then tag v$CRATE"
-            exit 1
-          fi
-          echo "version $CRATE"
 
       - name: Set up Java 21
         uses: actions/setup-java@v6
@@ -97,7 +77,7 @@ jobs:
           set -eux
           yes | sdkmanager --licenses >/dev/null || true
           LIST=$(sdkmanager --list 2>/dev/null)
-          NDK=$(echo "$LIST" | grep -oE 'ndk;29\.[0-9.]+' | sort -V | tail -1)
+          NDK=$(echo "$LIST" | grep -oE 'ndk;30\.[0-9.]+' | sort -V | tail -1)
           BT=$(echo "$LIST"  | grep -oE 'build-tools;36\.[0-9.]+' | sort -V | tail -1)
           CM=$(echo "$LIST"  | grep -oE 'cmake;[0-9.]+' | sort -V | tail -1)
           echo "ndk=$NDK build-tools=$BT cmake=$CM"
@@ -114,19 +94,9 @@ jobs:
           rustup target add aarch64-linux-android
           rustup show active-toolchain
 
-      # Restored on every run, saved by none: every run here is a
-      # release or a dispatch, whose cache is scoped to its tag or
-      # branch where no later run reads it, and it could evict main's
-      # (review 2026-10, P2-48).
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: android-release-arm64
-          save-if: false
-
       # A pinned, prebuilt cargo-ndk (its own release binaries, through
       # cargo-binstall). `cargo install` compiled whatever was newest
-      # from source on every run (review P3-48).
+      # from source on every run.
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:
@@ -134,13 +104,15 @@ jobs:
 
       - name: Build release APK and bundle (arm64-v8a)
         working-directory: android
+        env:
+          VERSION_CODE: ${{ inputs.build }}
         run: |
           set -eux
           chmod +x gradlew
           cargo ndk --version
           ./gradlew --no-daemon assembleRelease bundleRelease \
             -PcargoTargets=arm64-v8a \
-            -PbaucordVersionCode="${{ github.run_number }}" \
+            -PbaucordVersionCode="${VERSION_CODE:-1}" \
             -PbaucordVersionName="${TAG#v}"
           ls -la app/build/outputs/apk/release/ app/build/outputs/bundle/release/
 
@@ -170,7 +142,7 @@ jobs:
           export RELEASE_KS_PASS RELEASE_KEY_PASS
           "$BT/zipalign" -P 16 -f 4 "$APK_IN" aligned.apk
           # The release key signs a release tag's build only: a dry run
-          # from any branch stays unsigned (review 2026-10, P3-62).
+          # from any branch stays unsigned.
           if [ -n "$RELEASE_KS_B64" ] && [[ "$TAG" == v* ]]; then
             printf '%s' "$RELEASE_KS_B64" | tr -d ' \r\n' | base64 -d > "$KS"
             APK="baucord-${TAG}-android-arm64.apk"
@@ -188,11 +160,11 @@ jobs:
           "$BT/zipalign" -c -P 16 4 "$APK"
           echo "name=$APK" >> "$GITHUB_OUTPUT"
 
-      # A week: the release carries the APK; a bundle for Play is
-      # rebuilt from its tag (a dispatch with the tag) if it is missed.
-      # `archive: false` uploads the file as it is, and the artifact is
-      # then NAMED AFTER THE FILE (`name:` would be ignored): the
-      # publish job downloads it by that name.
+      # A week: the release carries the APK, and a missed bundle is
+      # rebuilt from its tag by the train. `archive: false` uploads the
+      # file as it is, and the artifact is then NAMED AFTER THE FILE
+      # (`name:` would be ignored): the jobs that download it ask for it
+      # by that name.
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
@@ -230,7 +202,7 @@ jobs:
             echo "::warning::no release key, or not a release tag: the bundle is unsigned (Play refuses it)"
             echo "signed=" >> "$GITHUB_OUTPUT"
           fi
-          if ! unzip -l "$AAB" | grep -q "BUNDLE-METADATA/com.android.tools.build.debugsymbols/"; then
+          if ! grep -q "BUNDLE-METADATA/com.android.tools.build.debugsymbols/" <<<"$(unzip -l "$AAB")"; then
             echo "::warning::no native debug symbols in the bundle"
           fi
           echo "name=$AAB" >> "$GITHUB_OUTPUT"
@@ -244,68 +216,32 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # What leaves the run, once the build is signed and the checks passed:
-  # the APK to the release and the website, the bundle to Play. The
-  # build job never holds the Play credential or a token that writes.
-  publish:
-    needs: [android, check]
-    if: ${{ needs.android.outputs.signed == '1' }}
+  # The bundle to Play, in a job of its own: the build never holds the
+  # Play credential. The train has run the checks before either.
+  play:
+    needs: android
+    if: ${{ !cancelled() && inputs.play && needs.android.outputs.signed == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: write   # gh release upload
     env:
-      TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
-      APK: ${{ needs.android.outputs.apk }}
       AAB: ${{ needs.android.outputs.aab }}
       # Secrets can't be tested in a step's `if:`; this env copy can.
       PLAY_SA_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
-      # A release uploads whenever it can; a manual run only when asked.
-      WANT_PLAY: ${{ github.event_name == 'release' || github.event.inputs.play == 'true' }}
     steps:
       # Only the release notes Play shows, from the tag being published.
       - name: Check out the Play release notes
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'v') && github.event.inputs.tag || '' }}
+          ref: ${{ inputs.tag }}
           sparse-checkout: android/play
           sparse-checkout-cone-mode: false
 
-      # Raw uploads (`archive: false`) are named after their file, so
-      # the names are the file names the build job printed. The first
-      # v1.4.0 run asked for `android-apk` and found nothing.
-      - name: Download the signed APK
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ env.APK }}
-          path: .
       - name: Download the signed bundle
         uses: actions/download-artifact@v8
         with:
           name: ${{ env.AAB }}
           path: .
-
-      - name: Attach APK to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$APK" --clobber --repo "$GITHUB_REPOSITORY"
-
-      - name: Stage APK for website
-        run: |
-          set -eux
-          mkdir -p r2-upload
-          cp "$APK" r2-upload/
-      - name: Upload APK to R2
-        uses: jakejarvis/s3-sync-action@v0.5.1
-        with:
-          args: --content-type application/vnd.android.package-archive
-        env:
-          AWS_S3_BUCKET: baucord
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_S3_ENDPOINT: https://6bcc35de83e46a771896026baf11b4ac.r2.cloudflarestorage.com
-          SOURCE_DIR: r2-upload
 
       # The bundle to Play's internal testing track, completed at once:
       # testers get it within minutes, as TestFlight does for iPhones.
@@ -314,7 +250,7 @@ jobs:
       # release to testing tracks, so a leaked secret reaches no further.
       # The action is pinned by commit: it holds the credential.
       - name: Upload bundle to Play (internal track)
-        if: ${{ env.WANT_PLAY == 'true' && env.PLAY_SA_JSON != '' }}
+        if: ${{ env.PLAY_SA_JSON != '' }}
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
@@ -322,10 +258,10 @@ jobs:
           releaseFiles: ${{ env.AAB }}
           track: internal
           status: completed
-          releaseName: ${{ env.TAG }}
+          releaseName: ${{ inputs.tag }}
           whatsNewDirectory: android/play/whatsnew
           changesNotSentForReview: false
 
       - name: Play upload wanted, no credential
-        if: ${{ env.WANT_PLAY == 'true' && env.PLAY_SA_JSON == '' }}
+        if: ${{ env.PLAY_SA_JSON == '' }}
         run: echo "::warning::PLAY_SERVICE_ACCOUNT_JSON is not set; the bundle is a workflow artifact to upload in Play Console by hand (android/README.md §6)"

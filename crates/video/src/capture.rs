@@ -258,8 +258,7 @@ impl Capturer {
                 // A drought is usually the secure desktop: a locked
                 // screen, a UAC prompt. Streaming works again once it is
                 // gone, so it is tried again from here; before, a lock
-                // longer than 12 s left the rest of the share on GDI
-                // (review 2026-10, P2-12).
+                // longer than 12 s left the rest of the share on GDI.
                 if failure.passing {
                     sc.stream_retry = Some(StreamRetry {
                         monitor_index,
@@ -400,8 +399,7 @@ const SILENCE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// …and how often it runs once a probe found the screen as the backend
 /// left it: a still screen, which is the usual reason for silence. The
 /// probe is a blit of the whole desktop and a compare; every 2 s for as
-/// long as nothing moved was most of what a still share cost (review
-/// P2-41). A probe that *did* find a change, or a duplication that is
+/// long as nothing moved was most of what a still share cost. A probe that *did* find a change, or a duplication that is
 /// lost, keeps the short interval: then the probe is the picture.
 #[cfg(target_os = "windows")]
 const STILL_PROBE_INTERVAL: Duration = Duration::from_secs(30);
@@ -726,7 +724,7 @@ impl StreamCapturer {
 
     /// Hold `frame` as the latest, giving the one it replaces back to
     /// `crate::pool`, where the capture worker takes its next buffer
-    /// from (review P1-11).
+    /// from.
     fn hold(&mut self, frame: Frame) {
         if let Some(old) = self.last.replace(frame) {
             crate::pool::recycle(old.data);
@@ -782,7 +780,7 @@ fn screenshot_bgra(monitor_index: usize) -> Result<(Vec<u8>, u32, u32), CaptureE
     let (width, height) = (image.width(), image.height());
     let mut data = image.into_raw();
     // RGBA → BGRA in place (swap R and B).
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Ok((data, width, height))
@@ -883,16 +881,14 @@ impl ScreenCapturer {
     /// [`CaptureStatus::Unchanged`], and the share loop encodes nothing
     /// for them but its once-a-second refresh. Every screenshot used to
     /// be `Fresh`, so a still screen on macOS and Linux — where this is
-    /// the only backend — was scaled and encoded 30 times a second
-    /// (review P2-41). The compare is a `memcmp` that stops at the first
+    /// the only backend — was scaled and encoded 30 times a second. The compare is a `memcmp` that stops at the first
     /// difference: under a millisecond for an unchanged 1080p frame,
     /// against several for its scale and encode.
-    ///
     /// The screenshot itself is not cheap — a full-screen grab and copy
     /// (and on X11 under xcap a conversion per pixel) — so once the
     /// screen has been still for [`STILL_AFTER`], one is taken every
     /// [`STILL_GRAB_EVERY`] instead of every tick; the first change
-    /// brings the full rate back (review 2026-10, P2-43). On macOS,
+    /// brings the full rate back. On macOS,
     /// Wayland and the Windows GDI fallback that change is up to 200 ms
     /// late after a still spell. X11 sessions read only where DAMAGE
     /// says (`crate::x11`) and wait for nothing.
@@ -982,7 +978,7 @@ mod tests {
         }
     }
 
-    /// Which of two queued desktop frames a share takes (review P3-28).
+    /// Which of two queued desktop frames a share takes.
     #[test]
     fn the_older_frame_goes_only_when_the_screen_is_faster() {
         let ms = Duration::from_millis;

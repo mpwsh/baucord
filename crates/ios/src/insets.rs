@@ -1,5 +1,5 @@
 //! Keeps the app clear of the status bar, the notch and the home
-//! indicator (IOS-SPEC.md §14 D34, D39).
+//! indicator (IOS-SPEC.md D34, D39).
 //!
 //! Slint reads the window's safe area when winit reports a resize, and
 //! winit reports one from its view's `layoutSubviews`. Two things went
@@ -31,6 +31,8 @@
 //! once per change: "safe area: top 20 … (status bar 20)".
 
 use std::cell::Cell;
+#[cfg(all(feature = "app", not(feature = "hello")))]
+use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -87,6 +89,9 @@ thread_local! {
     /// The probe is added to the first window that becomes key —
     /// winit's, the app's only one.
     static PROBED: Cell<bool> = const { Cell::new(false) };
+    /// That window.
+    #[cfg(all(feature = "app", not(feature = "hello")))]
+    static WINDOW: RefCell<Option<Retained<UIWindow>>> = const { RefCell::new(None) };
     /// The safe area last reported (pt: top, left, bottom, right, as
     /// bits: compared for change, never for closeness).
     static REPORTED: Cell<Option<[u64; 4]>> = const { Cell::new(None) };
@@ -101,12 +106,23 @@ fn status_bar_height(window: &UIWindow) -> f64 {
         .map_or(0.0, |bar| bar.statusBarFrame().size.height)
 }
 
+#[cfg(all(feature = "app", not(feature = "hello")))]
+#[expect(deprecated, reason = "its successor is iOS 26's; the app runs on 17")]
+fn follow_the_screen(window: &UIWindow) {
+    if let Some(scene) = window.windowScene() {
+        client::camera::set_screen_turn(scene.interfaceOrientation().0);
+    }
+}
+
 /// Hand the window's safe area to the app (and the log) when it
 /// changed: `UIKit`'s, with the top raised to the status bar.
 fn report(window: Option<&UIWindow>) {
     let Some(window) = window else {
         return;
     };
+    // The camera's picture is turned as the screen is.
+    #[cfg(all(feature = "app", not(feature = "hello")))]
+    follow_the_screen(window);
     let insets = window.safeAreaInsets();
     let status_bar = status_bar_height(window);
     let edges = [
@@ -149,6 +165,8 @@ fn add_probe(window: &UIWindow, mtm: MainThreadMarker) {
     probe.setAutoresizingMask(
         UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
     );
+    #[cfg(all(feature = "app", not(feature = "hello")))]
+    WINDOW.set(Some(objc2::Message::retain(window)));
     // Behind winit's view: covered, never drawn over the app.
     window.insertSubview_atIndex(&probe, 0);
     log::debug!("safe-area probe installed");
@@ -183,5 +201,39 @@ pub fn install() {
         )
     };
     // Wanted for the whole process (one window, one probe).
+    std::mem::forget(token);
+    #[cfg(all(feature = "app", not(feature = "hello")))]
+    watch_turns(&center, &queue);
+}
+
+/// From one landscape side straight to the other neither the window's
+/// size nor its safe area changes, so the probe hears nothing, and the
+/// camera's picture went out upside down. This notification comes after
+/// every turn of the interface.
+#[cfg(all(feature = "app", not(feature = "hello")))]
+#[expect(
+    deprecated,
+    reason = "what replaces it is a view controller's method, and the controller is winit's"
+)]
+fn watch_turns(center: &NSNotificationCenter, queue: &NSOperationQueue) {
+    use objc2_ui_kit::UIApplicationDidChangeStatusBarOrientationNotification;
+
+    let block = RcBlock::new(|_: NonNull<NSNotification>| {
+        WINDOW.with_borrow(|window| {
+            if let Some(window) = window {
+                follow_the_screen(window);
+            }
+        });
+    });
+    // SAFETY: the name is an immutable UIKit static; the block is
+    // `'static` and runs on the main queue, where `WINDOW` was set.
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(UIApplicationDidChangeStatusBarOrientationNotification),
+            None,
+            Some(queue),
+            &block,
+        )
+    };
     std::mem::forget(token);
 }

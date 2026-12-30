@@ -1,4 +1,4 @@
-//! The wire, pinned (review P2-62).
+//! The wire, pinned.
 //!
 //! `postcard` is positional: an enum variant is its index, a struct is
 //! its fields in order, and nothing on the wire names either. A
@@ -24,6 +24,10 @@
 //! row and leave every existing row alone. The one harmless cause is a
 //! rename of a field or variant (it changes `Debug`, not the wire):
 //! then, and only then, update that row.
+//!
+//! What `postcard` does not write is pinned below that: the media
+//! packets framed by hand, byte for byte, and the number of every lane,
+//! feature bit and permission bit.
 
 use std::fmt::Debug;
 
@@ -31,6 +35,11 @@ use protocol::admin::*;
 use protocol::messages::*;
 use protocol::recording::*;
 use protocol::safety::*;
+use protocol::{
+    frame, pack_system_audio, pack_video_frame, pack_voice_with_flags, parse_system_audio,
+    parse_video_header, parse_voice, red, split_sender, wrap_sender, Lane, SystemAudioHeader,
+    VideoHeader, VoiceHeader, VIDEO_CHUNK_PAYLOAD, VOICE_FLAG_RED,
+};
 use serde::de::DeserializeOwned;
 
 /// A variant or struct: its name, the bytes an all-zero body takes,
@@ -689,4 +698,236 @@ fn every_server_message_names_one_feature_bit_or_none() {
         "its own bit: a 1.1.0 client negotiated PROGRESS and cannot decode this"
     );
     assert_eq!(needs(ServerMessage::AccountDeleted), features::SAFETY);
+}
+
+// ── Framed by hand ──────────────────────────────────────────────────────
+
+/// Fields whose every byte differs, so that two swapped, or one written
+/// the other way round, cannot read the same.
+const SEQ: u32 = 0x1122_3344;
+const CLOCK: u32 = 0x5566_7788;
+
+#[test]
+fn a_voice_packet_keeps_its_bytes() {
+    let bytes = [
+        2, // version
+        1, // flags: a redundant bundle
+        0x44, 0x33, 0x22, 0x11, // sequence number
+        0x88, 0x77, 0x66, 0x55, // timestamp
+        0xA0, 0xA1, // payload
+    ];
+    let packed = pack_voice_with_flags(SEQ, CLOCK, VOICE_FLAG_RED, &[0xA0, 0xA1]);
+    assert_eq!(packed.as_deref(), Some(&bytes[..]));
+    let expected = VoiceHeader {
+        version: 2,
+        flags: 1,
+        seq: SEQ,
+        timestamp: CLOCK,
+    };
+    assert_eq!(parse_voice(&bytes), Some((expected, &[0xA0, 0xA1][..])));
+}
+
+/// The payload of a flagged voice packet; its lengths are big-endian.
+#[test]
+fn a_redundant_bundle_keeps_its_bytes() {
+    let bytes = [
+        2, // redundant blocks
+        0x07, 0x80, 0x00, 0x02, // the oldest: samples back, length
+        0x03, 0xC0, 0x00, 0x01, // the next
+        0xA0, 0xA1, // the oldest's bytes
+        0xB0, // the next's
+        0xC0, 0xC1, // this packet's own
+    ];
+    let mut packed = Vec::new();
+    let copies: [(u32, &[u8]); 2] = [(1920, &[0xA0, 0xA1]), (960, &[0xB0])];
+    red::encode(&[0xC0, 0xC1], &copies, &mut packed);
+    assert_eq!(packed, bytes);
+    let bundle = red::decode(&bytes).expect("a bundle");
+    assert_eq!(bundle.primary, [0xC0, 0xC1]);
+    let blocks: Vec<(u32, u32, &[u8])> = bundle
+        .redundant
+        .iter()
+        .map(|b| (b.ts_offset, b.seq_distance, b.data))
+        .collect();
+    assert_eq!(
+        blocks,
+        [(1920, 2, &[0xA0, 0xA1][..]), (960, 1, &[0xB0][..])]
+    );
+}
+
+#[test]
+fn a_system_audio_packet_keeps_its_bytes() {
+    let bytes = [
+        2, // version
+        1, // channels
+        0x34, 0x12, // duration, ms
+        0x44, 0x33, 0x22, 0x11, // sequence number
+        0xA0, 0xA1, // payload
+    ];
+    let packed = pack_system_audio(SEQ, 1, 0x1234, &[0xA0, 0xA1]);
+    assert_eq!(packed.as_deref(), Some(&bytes[..]));
+    let expected = SystemAudioHeader {
+        version: 2,
+        channels: 1,
+        duration_ms: 0x1234,
+        seq: SEQ,
+    };
+    assert_eq!(
+        parse_system_audio(&bytes),
+        Some((expected, &[0xA0, 0xA1][..]))
+    );
+}
+
+#[test]
+fn a_video_chunk_keeps_its_bytes() {
+    // The second chunk of two: the index and the count differ.
+    let bytes = [
+        3, // version
+        1, // flags: a keyframe
+        1, // chunk index
+        2, // chunk count
+        0x44, 0x33, 0x22, 0x11, // sequence number
+        0x00, 0x05, // width
+        0xD0, 0x02, // height
+        0x88, 0x77, 0x66, 0x55, // capture time
+        0xA1, // payload
+    ];
+    let mut frame = vec![0xA0; VIDEO_CHUNK_PAYLOAD];
+    frame.push(0xA1);
+    let chunks = pack_video_frame(SEQ, true, 1280, 720, CLOCK, &frame).expect("a frame");
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[1], bytes[..]);
+    let expected = VideoHeader {
+        version: 3,
+        flags: 1,
+        chunk_idx: 1,
+        chunk_count: 2,
+        seq: SEQ,
+        width: 1280,
+        height: 720,
+        timestamp_ms: CLOCK,
+    };
+    assert_eq!(parse_video_header(&bytes), Some((expected, &[0xA1][..])));
+}
+
+#[test]
+fn the_relay_envelope_keeps_its_bytes() {
+    let bytes = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xA0];
+    assert_eq!(wrap_sender(0x1122_3344_5566_7788, &[0xA0]), bytes);
+    assert_eq!(
+        split_sender(&bytes),
+        Some((0x1122_3344_5566_7788, &[0xA0][..]))
+    );
+}
+
+/// What precedes every message on a stream.
+#[test]
+fn a_stream_frame_keeps_its_length_prefix() {
+    assert_eq!(frame::prefix(0x1122_3344), [0x44, 0x33, 0x22, 0x11]);
+    assert_eq!(frame::encode(&[0xA0, 0xA1])[..], [2, 0, 0, 0, 0xA0, 0xA1]);
+    let mut decoder = frame::Decoder::new(16);
+    decoder.push(&[2, 0, 0, 0, 0xA0, 0xA1]);
+    let read = decoder.next_frame().expect("within the budget");
+    assert_eq!(read.as_deref(), Some(&[0xA0, 0xA1][..]));
+}
+
+#[test]
+fn every_lane_keeps_its_tag() {
+    let lanes = [
+        Lane::Control,
+        Lane::Signal,
+        Lane::Voice,
+        Lane::SystemAudio,
+        Lane::Video,
+        Lane::Media,
+    ];
+    for (tag, lane) in (0u8..).zip(lanes) {
+        assert_eq!(lane.tag(), tag, "{lane}");
+        assert_eq!(Lane::from_tag(tag), Some(lane));
+    }
+    assert_eq!(Lane::from_tag(6), None, "a new lane: add it at the end");
+    assert_eq!((CAMERA_UPLINK_TRACK, CAMERA_TRACK_BIT), (1, 1 << 63));
+}
+
+// ── Bit sets ────────────────────────────────────────────────────────────
+
+/// `features::ALL`: each bit's name and its number.
+const FEATURES: &[(&str, u32)] = &[
+    ("TELEMETRY", 0),
+    ("IDENTITY", 1),
+    ("PROFILES", 2),
+    ("HISTORY", 3),
+    ("ROLES", 4),
+    ("PROGRESS", 5),
+    ("BLOBS", 6),
+    ("INVITES", 7),
+    ("DM", 8),
+    ("CHANNELS_UI", 9),
+    ("ADMIN", 10),
+    ("PROGRESS_ALL", 11),
+    ("ROLE_LIST", 12),
+    ("FILES", 13),
+    ("ADMIN_PANEL", 14),
+    ("ADMIN_FEED", 15),
+    ("LOBBY", 16),
+    ("SAFETY", 17),
+    ("QUIET_REPORTS", 18),
+    ("ADMIN_PAGES", 19),
+    ("CHANNEL_CLOCK", 20),
+    ("RECORDING", 21),
+    ("LARGE_BLOBS", 22),
+    ("CAMERA", 23),
+    ("DM_PREVIEW", 24),
+    ("TRANSCRIPTS", 25),
+    ("FIXED_RECORDINGS", 26),
+];
+
+/// `permissions::PERMISSION_NAMES`, as listed. The database holds these
+/// too.
+const PERMISSIONS: &[(&str, u32)] = &[
+    ("join", 0),
+    ("speak", 1),
+    ("text", 2),
+    ("dm", 3),
+    ("share", 4),
+    ("upload", 5),
+    ("invite", 6),
+    ("create-channels", 7),
+    ("manage-own-channels", 8),
+    ("manage-channels", 9),
+    ("disconnect", 10),
+    ("kick", 11),
+    ("ban", 12),
+    ("mute", 13),
+    ("restrict", 14),
+    ("delete-messages", 23),
+    ("record", 24),
+    ("camera", 25),
+    ("manage-roles", 15),
+    ("manage-users", 16),
+    ("manage-invites", 17),
+    ("bypass-limits", 18),
+    ("gold", 20),
+    ("panel", 21),
+    ("admin-channel", 22),
+    ("admin", 19),
+];
+
+fn check_bits(what: &str, bits: &[(&str, u64)], golden: &[(&str, u32)]) {
+    let golden: Vec<(&str, u64)> = golden.iter().map(|(name, n)| (*name, 1 << n)).collect();
+    assert_eq!(
+        bits, golden,
+        "{what}: a bit moved or lost its name. A new one takes the next free number and a new \
+         row; every other row stays"
+    );
+}
+
+#[test]
+fn every_bit_keeps_its_number() {
+    check_bits("features", protocol::features::ALL, FEATURES);
+    check_bits(
+        "permissions",
+        &protocol::permissions::PERMISSION_NAMES,
+        PERMISSIONS,
+    );
 }

@@ -30,10 +30,10 @@ resolver = "2"
 # server, gateway, frontend, desktop, android, ios — they say
 # `version.workspace = true`), and the line the release workflows,
 # Android's Gradle script and the iOS scripts read: bump it here, and
-# nowhere else. It was eight manifests kept equal by hand (review P2-61).
+# nowhere else. It was eight manifests kept equal by hand.
 # Keep `version = "…"` at the start of its line: those readers match it.
 [workspace.package]
-version = "1.7.0"
+version = "2.0.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -51,7 +51,7 @@ crossbeam-channel = "0.5.15"
 # in the winit adapter's handle_focus_change (slint-ui/slint#6922).
 # Users hit it opening the volume popover. Re-enable once that is fixed
 # upstream.
-slint = { version = "~1.18.1", default-features = false, features = [
+slint = { version = "~1.19.1", default-features = false, features = [
   "std",
   "backend-winit",
   "renderer-skia",
@@ -61,7 +61,7 @@ slint = { version = "~1.18.1", default-features = false, features = [
 bytes = "1.12"
 thiserror = "2"
 rand = "0.10"
-# Declared once for the crates that share them (review P3-49); a crate
+# Declared once for the crates that share them; a crate
 # adds its own features where it needs them.
 chrono = "0.4.45"
 serde_json = "1.0"
@@ -71,7 +71,7 @@ env_logger = "0.11"
 windows = "0.62"
 # ── Shared lints (crates opt in with `[lints] workspace = true`) ────────
 [workspace.lints.rust]
-future-incompatible = "warn"
+future_incompatible = "warn"
 nonstandard_style = { level = "deny", priority = -1 }
 [workspace.lints.clippy]
 # Groups sit at negative priority so the individual lints below can
@@ -80,7 +80,7 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 redundant_clone = "deny"
 # Pedantic lints this workspace does not follow, and why (decided in
-# the 2026-09-18 tech-debt cycle, SESSION-GUIDE.md §4):
+# the 2026-09-18 tech-debt cycle, docs/rules/build.md):
 # DSP, frame geometry and timing code casts by design, and the values
 # stay in range by construction — `try_from` chains and `f64` detours
 # at ~150 sites would say nothing the surrounding code does not.
@@ -92,7 +92,7 @@ cast_possible_wrap = "allow"
 similar_names = "allow"
 # Every `unsafe` block and `unsafe impl` says why it is sound, in a
 # `// SAFETY:` comment above it (or above its statement, clippy.toml).
-# Google's Rust style guide and SESSION-GUIDE.md §4; the 2026-10-27
+# Google's Rust style guide and docs/rules/build.md; the 2026-10-27
 # review found ~40 blocks without one.
 undocumented_unsafe_blocks = "warn"
 # ── Release: fast binary ────────────────────────────────────────────────
@@ -127,22 +127,12 @@ opt-level = 3
 opt-level = 3
 
 # ── Vendored with a patch ───────────────────────────────────────────────
-# wasapi 0.24.0 plus `AudioClient::as_iaudioclient`, which the Windows
-# voice path needs to ask Windows not to lower other apps
-# (third_party/wasapi/BAUCORD-PATCH.md, AEC-SPEC.md E11). Drop this once
-# upstream exposes the client.
 [patch.crates-io]
-wasapi = { path = "third_party/wasapi" }
 nokhwa-bindings-macos = { path = "third_party/nokhwa-bindings-macos" }
 nokhwa-bindings-windows = { path = "third_party/nokhwa-bindings-windows" }
 nokhwa-bindings-linux = { path = "third_party/nokhwa-bindings-linux" }
-# Slint's Skia renderer 1.18.1, giving Skia a font's bytes where they
-# already are instead of copying the font's whole file to the heap: the
-# first emoji on macOS copied Apple Color Emoji, about 200 MB, held until
-# the app quit (third_party/i-slint-renderer-skia/BAUCORD-PATCH.md).
-# Drop this once upstream stops copying; bump it with Slint.
+# Slint's Skia renderer, opening a collection's font on Apple systems by
+# name instead of copying every table of it to the heap: about 200 MB for
+# Apple Color Emoji (third_party/i-slint-renderer-skia/BAUCORD-PATCH.md).
+# Bump it with Slint; drop it once upstream has the change.
 i-slint-renderer-skia = { path = "third_party/i-slint-renderer-skia" }
-# Slint's core 1.18.1, a click on a wrapped link counting on every line
-# of it, not only the last (third_party/i-slint-core/BAUCORD-PATCH.md).
-# Slint 1.19 has the same fix: drop this with that update.
-i-slint-core = { path = "third_party/i-slint-core" }

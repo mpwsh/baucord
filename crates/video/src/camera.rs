@@ -6,18 +6,23 @@
 //! Windows, `AVFoundation` on macOS, V4L2 on Linux — opened at the size
 //! closest to the size asked, and this module turns whatever the device
 //! hands out (YUYV, NV12, MJPEG, RGB, BGR, grey) into RGBA. The phones
-//! capture in their hosts and get a backend of their own here later;
-//! until then [`open`] refuses there.
+//! have a backend each (2.0): `camera2` and `avcapture`.
 //!
 //! [`Camera::frame`] blocks until the device's next picture: the
 //! caller's thread is paced by the camera, never by a timer.
 //!
 //! [nokhwa]: https://crates.io/crates/nokhwa
 
+use crate::yuv::{self, ColorSpec, Matrix, Plane, Range, Yuv420Layout};
 use crate::{Frame, PixelFormat};
 
 /// The frame rate asked of a camera; one without it gives its closest.
 pub const WANTED_FPS: u32 = 30;
+
+/// The names a phone's two cameras go by, in [`CameraInfo::name`] and
+/// the log.
+pub const FRONT: &str = "front";
+pub const BACK: &str = "back";
 
 /// A camera the system knows of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,16 @@ pub trait Camera {
     /// # Errors
     /// The device went away or sent something undecodable.
     fn frame(&mut self) -> Result<Frame, CameraError>;
+    /// The next picture, waited for as in [`Camera::frame`] and let go
+    /// without turning it into RGBA: nobody is looking.
+    ///
+    /// # Errors
+    /// The device went away.
+    fn skip(&mut self) -> Result<(), CameraError> {
+        let frame = self.frame()?;
+        self.recycle(frame.data);
+        Ok(())
+    }
     /// A frame's pixels, done with, for the next [`Camera::frame`] to
     /// write over.
     fn recycle(&mut self, _data: Vec<u8>) {}
@@ -83,27 +98,11 @@ pub enum RawFormat {
     Gray,
 }
 
-/// BT.601 limited range, as webcams send it, in fixed point.
-#[inline]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names
-)]
-fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
-    let c = (i32::from(y) - 16) * 298;
-    let d = i32::from(u) - 128;
-    let e = i32::from(v) - 128;
-    let r = (c + 409 * e + 128) >> 8;
-    let g = (c - 100 * d - 208 * e + 128) >> 8;
-    let b = (c + 516 * d + 128) >> 8;
-    [
-        r.clamp(0, 255) as u8,
-        g.clamp(0, 255) as u8,
-        b.clamp(0, 255) as u8,
-        255,
-    ]
-}
+/// What webcams send: BT.601, limited range.
+const WEBCAM_COLOR: ColorSpec = ColorSpec {
+    matrix: Matrix::Bt601,
+    range: Range::Limited,
+};
 
 /// One camera buffer as tightly packed RGBA, `width × height × 4`,
 /// written over `out` (a buffer the camera reuses: a fresh 3.7 MB at
@@ -133,11 +132,7 @@ pub fn to_rgba_into(
         RawFormat::Nv12 => w * h + w.div_ceil(2) * 2 * h.div_ceil(2),
         RawFormat::Rgb | RawFormat::Bgr => w * h * 3,
         RawFormat::Gray => w * h,
-        RawFormat::Mjpeg => {
-            let (pixels, width, height) = decode_mjpeg(data)?;
-            *out = pixels;
-            return Ok((width, height));
-        }
+        RawFormat::Mjpeg => return decode_mjpeg(data, out),
     };
     if data.len() < need || (format == RawFormat::Yuyv && w % 2 != 0) {
         return Err(short(need));
@@ -147,26 +142,42 @@ pub fn to_rgba_into(
     out.resize(w * h * 4, 0);
     match format {
         RawFormat::Yuyv => {
-            for (src, dst) in data[..need].chunks_exact(4).zip(out.chunks_exact_mut(8)) {
-                dst[..4].copy_from_slice(&yuv_to_rgba(src[0], src[1], src[3]));
-                dst[4..].copy_from_slice(&yuv_to_rgba(src[2], src[1], src[3]));
-            }
+            yuv::yuyv_to_rgba_into(&data[..need], WEBCAM_COLOR, out)
+                .map_err(CameraError::Decode)?;
         }
         RawFormat::Nv12 => {
-            let (luma, chroma) = data.split_at(w * h);
-            let stride = w.div_ceil(2) * 2;
-            for (row, dst_row) in out.chunks_exact_mut(w * 4).enumerate() {
-                let uv = &chroma[(row / 2) * stride..];
-                let y_row = &luma[row * w..(row + 1) * w];
-                for (col, (&y, dst)) in y_row.iter().zip(dst_row.chunks_exact_mut(4)).enumerate() {
-                    let i = (col / 2) * 2;
-                    dst.copy_from_slice(&yuv_to_rgba(y, uv[i], uv[i + 1]));
-                }
-            }
+            // Rows without padding; an odd width still has whole chroma
+            // pairs.
+            let chroma = |offset: usize| Plane {
+                offset: w * h + offset,
+                row_stride: w.div_ceil(2) * 2,
+                pixel_stride: 2,
+            };
+            let layout = Yuv420Layout {
+                y: Plane {
+                    offset: 0,
+                    row_stride: w,
+                    pixel_stride: 1,
+                },
+                u: chroma(0),
+                v: chroma(1),
+                crop_x: 0,
+                crop_y: 0,
+                width,
+                height,
+                step: 1,
+            };
+            yuv::to_rgba_into(data, &layout, WEBCAM_COLOR, out, None)
+                .map_err(CameraError::Decode)?;
         }
         RawFormat::Rgb | RawFormat::Bgr => {
             let bgr = format == RawFormat::Bgr;
-            for (src, dst) in data[..need].chunks_exact(3).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in data[..need]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
                 let (r, b) = if bgr {
                     (src[2], src[0])
                 } else {
@@ -176,7 +187,7 @@ pub fn to_rgba_into(
             }
         }
         RawFormat::Gray => {
-            for (&g, dst) in data[..need].iter().zip(out.chunks_exact_mut(4)) {
+            for (&g, dst) in data[..need].iter().zip(out.as_chunks_mut::<4>().0) {
                 dst.copy_from_slice(&[g, g, g, 255]);
             }
         }
@@ -185,21 +196,23 @@ pub fn to_rgba_into(
     Ok((width, height))
 }
 
-fn decode_mjpeg(data: &[u8]) -> Result<(Vec<u8>, u32, u32), CameraError> {
+/// One JPEG into `out`, sized to it; the picture's size.
+fn decode_mjpeg(data: &[u8], out: &mut Vec<u8>) -> Result<(u32, u32), CameraError> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
 
+    let failed = |e| CameraError::Decode(format!("MJPEG: {e:?}"));
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
-    let pixels = decoder
-        .decode()
-        .map_err(|e| CameraError::Decode(format!("MJPEG: {e:?}")))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| CameraError::Decode("MJPEG: no header".into()))?;
-    Ok((pixels, u32::from(info.width), u32::from(info.height)))
+    decoder.decode_headers().map_err(failed)?;
+    let (Some(info), Some(len)) = (decoder.info(), decoder.output_buffer_size()) else {
+        return Err(CameraError::Decode("MJPEG: no header".into()));
+    };
+    out.resize(len, 0);
+    decoder.decode_into(out).map_err(failed)?;
+    Ok((u32::from(info.width), u32::from(info.height)))
 }
 
 // ── Picking a format ────────────────────────────────────────────────────
@@ -399,7 +412,7 @@ mod desktop {
     /// frame formats!"), and lists a mode once per rate field, three
     /// times. A camera that offers NV12, YUY2, then MJPEG never showed
     /// its MJPEG modes, which on USB 2 are the only smooth 720p and
-    /// 1080p, so it opened at 480p (P2-21). Each readable format asked
+    /// 1080p, so it opened at 480p. Each readable format asked
     /// for on its own.
     #[cfg(target_os = "windows")]
     fn windows_formats(camera: &mut nokhwa::Camera) -> Vec<CameraFormat> {
@@ -560,6 +573,13 @@ mod desktop {
             })
         }
 
+        fn skip(&mut self) -> Result<(), CameraError> {
+            self.camera
+                .frame()
+                .map(|_| ())
+                .map_err(|e| backend_error(&e))
+        }
+
         fn recycle(&mut self, data: Vec<u8>) {
             self.spare = Some(data);
         }
@@ -588,24 +608,30 @@ mod desktop {
     }
 }
 
-/// The cameras the system knows of, in its order.
+/// The cameras the system knows of, in its order. A phone has two, by
+/// the names `"front"` and `"back"`, front first.
 ///
 /// # Errors
-/// The platform's camera API failed, or there is none here yet.
+/// The platform's camera API failed.
 pub fn list_cameras() -> Result<Vec<CameraInfo>, CameraError> {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         desktop::list()
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(target_os = "android")]
     {
-        Err(CameraError::Unsupported)
+        crate::camera2::list()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        Ok(crate::avcapture::list())
     }
 }
 
 /// Open camera `index` (a [`CameraInfo::index`]) at the size closest
 /// to `height` (16:9, 30 fps); on macOS this may show the system's
-/// permission prompt and wait for the answer.
+/// permission prompt and wait for the answer. A phone opens its cameras
+/// at one size (`upright::PHONE_SHORT_SIDE`), and has asked by now.
 ///
 /// # Errors
 /// No such camera, access refused, or the device would not start.
@@ -614,10 +640,15 @@ pub fn open(index: u32, height: u32) -> Result<Box<dyn Camera>, CameraError> {
     {
         Ok(Box::new(desktop::open(index, height)?))
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(target_os = "android")]
     {
-        let _ = (index, height);
-        Err(CameraError::Unsupported)
+        let _ = height;
+        Ok(Box::new(crate::camera2::open(index)?))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = height;
+        Ok(Box::new(crate::avcapture::open(index)?))
     }
 }
 
@@ -633,7 +664,7 @@ pub fn heights(index: u32) -> Result<Vec<u32>, CameraError> {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         let _ = index;
-        Err(CameraError::Unsupported)
+        Ok(vec![crate::upright::PHONE_SHORT_SIDE])
     }
 }
 
@@ -642,7 +673,7 @@ pub fn heights(index: u32) -> Result<Vec<u32>, CameraError> {
 /// with `mirror`, flipped left to right as it is written. Returns the
 /// picture's width and height. Nearest-neighbour: the tile is small.
 /// Bounded on both sides at once, a 640×480 camera came out 320×240
-/// for a 640×360 bound, soft on a tile 560 px wide (P3-15).
+/// for a 640×360 bound, soft on a tile 560 px wide.
 ///
 /// `out` is the caller's to keep: one that already has the picture's
 /// size is written over as it is, so a self-view at the camera's own
@@ -674,12 +705,12 @@ pub fn downscale_rgba_into(
         // A buffer shorter than its size says (never from our own
         // cameras) leaves the rest black, as it always did.
         let Some(src) = frame.data.get(start..start + src_row) else {
-            for px in row.chunks_exact_mut(4) {
+            for px in row.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             }
             continue;
         };
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let from = if mirror { w - 1 - x } else { x } * step * 4;
             let s = &src[from..from + 4];
             if swap {
@@ -718,6 +749,94 @@ mod tests {
             [1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255]
         );
         assert_eq!(out.as_ptr(), before, "the same allocation, not a new one");
+    }
+
+    /// The conversion a camera frame went through before it took the
+    /// decoders' row paths: BT.601 limited range in Q8, a pixel at a time.
+    fn reference(y: u8, u: u8, v: u8) -> [u8; 4] {
+        let luma = (i32::from(y) - 16) * 298;
+        let (cb, cr) = (i32::from(u) - 128, i32::from(v) - 128);
+        [
+            luma + 409 * cr,
+            luma - 100 * cb - 208 * cr,
+            luma + 516 * cb,
+            255 << 8,
+        ]
+        .map(|x| ((x + 128) >> 8).clamp(0, 255) as u8)
+    }
+
+    /// The row paths round in Q14 and the old conversion in Q8, so a
+    /// channel may differ by one step. Never by more, for any sample.
+    const TOLERANCE: u8 = 1;
+
+    fn assert_close(got: &[u8], want: &[u8], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}");
+        if let Some(i) = (0..got.len()).find(|&i| got[i].abs_diff(want[i]) > TOLERANCE) {
+            panic!("{what}: byte {i} is {}, was {}", got[i], want[i]);
+        }
+    }
+
+    #[test]
+    fn every_yuv_sample_converts_as_it_did() {
+        // Every Y for every U and V, as YUYV: 256 × 256 rows of 256.
+        let mut src = vec![0u8; 512];
+        let (mut got, mut want) = (Vec::new(), vec![0u8; 1024]);
+        for u in 0..=255u8 {
+            for v in 0..=255u8 {
+                for y in 0..128u8 {
+                    let at = usize::from(y) * 4;
+                    src[at..at + 4].copy_from_slice(&[2 * y, u, 2 * y + 1, v]);
+                }
+                for y in 0..=255u8 {
+                    let at = usize::from(y) * 4;
+                    want[at..at + 4].copy_from_slice(&reference(y, u, v));
+                }
+                to_rgba_into(RawFormat::Yuyv, 256, 1, &src, &mut got).unwrap();
+                assert_close(&got, &want, "YUYV");
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_pictures_convert_as_they_did_whatever_their_size() {
+        for (w, h) in [(1280usize, 720usize), (640, 480), (7, 5), (6, 3), (1, 1)] {
+            let stride = w.div_ceil(2) * 2;
+            let len = w * h + stride * h.div_ceil(2);
+            let mut lcg = 1u32;
+            let src: Vec<u8> = (0..len)
+                .map(|_| {
+                    lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (lcg >> 24) as u8
+                })
+                .collect();
+            let want: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let (row, col) = (i / w, i % w);
+                    let uv = w * h + row / 2 * stride + col / 2 * 2;
+                    reference(src[i], src[uv], src[uv + 1])
+                })
+                .collect();
+            let (got, ..) = to_rgba(RawFormat::Nv12, w as u32, h as u32, &src).unwrap();
+            assert_close(&got, &want, &format!("NV12 {w}x{h}"));
+        }
+    }
+
+    /// A 16×8 baseline JPEG: the left half dark, the right half light.
+    const JPEG: &[u8] = include_bytes!("../tests/data/16x8.jpg");
+
+    #[test]
+    fn an_mjpeg_frame_is_written_into_the_kept_buffer() {
+        let mut fresh = Vec::new();
+        // The JPEG's own size wins over the one given.
+        let size = to_rgba_into(RawFormat::Mjpeg, 640, 480, JPEG, &mut fresh).unwrap();
+        assert_eq!((size, fresh.len()), ((16, 8), 16 * 8 * 4));
+        assert!(fresh[0] < 60 && fresh[15 * 4] > 200, "dark, then light");
+
+        let mut kept = vec![9u8; 64 * 64 * 4];
+        let before = kept.as_ptr();
+        to_rgba_into(RawFormat::Mjpeg, 640, 480, JPEG, &mut kept).unwrap();
+        assert_eq!(kept.as_ptr(), before, "the same allocation, not a new one");
+        assert_eq!(kept, fresh, "nothing left of what it held");
     }
 
     #[test]
@@ -888,7 +1007,7 @@ mod tests {
     }
 
     fn reds(pixels: &[u8]) -> Vec<u8> {
-        pixels.chunks_exact(4).map(|px| px[0]).collect()
+        pixels.as_chunks::<4>().0.iter().map(|px| px[0]).collect()
     }
 
     #[test]

@@ -45,7 +45,7 @@ const STOP_COOLDOWN: Duration = Duration::from_millis(1500);
 /// worker's [`SpeakingIndicator`], the engine (mute, presence and a
 /// closed microphone put it out) and the engine's owner. Each change
 /// rings [`Self::new`]'s receiver, so the owner waits for an edge
-/// instead of polling the flag every 20 ms (review P1-5).
+/// instead of polling the flag every 20 ms.
 pub struct SpeakingFlag {
     on: AtomicBool,
     edges: Sender<()>,
@@ -85,7 +85,7 @@ pub struct SpeakingIndicator {
     /// after it. It counted from the light's rising edge, so a phrase
     /// pause past 1.5 s into a long sentence put it out and the next
     /// word lit it again — an edge a second, each fanned out by the
-    /// server and redrawn on every client (review 2026-10, P2-8).
+    /// server and redrawn on every client.
     last_speech: Instant,
 }
 

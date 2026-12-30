@@ -104,8 +104,8 @@ is not notarized: the first open needs **Open Anyway**, as above.
   ID–signed app updating itself is not asked.
 - **No App Store build:** the Mac App Store requires the sandbox, and
   the desktop's video (FFmpeg with x264, GPL-3.0) and keybinds
-  (Accessibility) do not fit it as they are (PRODUCTION-PLAN.md, the
-  2026-10-24 entry in §7).
+  (Accessibility) do not fit it as they are
+  (docs/history/production-plan-done.md, the 2026-10-24 entry).
 - **Minimum:** macOS 11, as the binaries are built for.
 
 ## 5. Building it on your Mac

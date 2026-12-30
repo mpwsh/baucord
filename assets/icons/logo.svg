@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 934 1050">
+  <defs>
+    <g id="back">
+      <path fill="#dcd7d4" d="M480 800H190L136 944Q290 1050 480 1050Z"/>
+      <path fill="#b9b3b2" d="M480 840H205Q270 960 400 1047Q433 1050 480 1050Z"/>
+      <path fill="#fbfaf8" d="M230 150Q30 178 3 262Q-4 322 42 396L170 330Z"/>
+      <path fill="#d5cfcc" d="M3 262Q-4 322 42 396L110 330Q40 330 3 262Z"/>
+    </g>
+    <g id="head">
+      <path fill="#fbfaf8" d="M480 176L467 164Q432 112 356 115Q380 128 386 146Q340 122 282 130Q304 140 312 156Q235 160 196 215Q160 330 178 470Q186 560 206 606Q128 690 152 772Q162 738 181 724Q172 810 246 872Q240 850 242 838Q276 896 330 916Q380 940 440 950L480 950Z"/>
+      <path fill="#e4dfdc" d="M196 400Q214 304 316 304Q398 312 420 420L467 460V612H200Q178 500 196 400Z"/>
+      <path fill="#c9c2bf" d="M236 398Q250 338 318 338Q384 344 388 420L312 430Z"/>
+      <circle cx="312" cy="414" r="62" fill="#050608"/>
+      <path fill="#fbfaf8" d="M480 440Q462 430 446 398Q448 440 426 462Q388 440 344 462Q376 468 396 480Q250 480 206 610L300 720H480Z"/>
+    </g>
+    <g id="cup">
+      <path fill="#66708a" d="M100 330L112 240H152L140 330Z"/>
+      <path fill="#414a5e" d="M146 302Q36 304 36 454Q38 606 146 606Z"/>
+      <path fill="#7f89a1" d="M118 320Q58 344 56 420Q62 456 118 456Z"/>
+      <path fill="#242a36" d="M118 330Q122 300 158 300Q214 306 204 470Q214 600 166 626Q128 622 118 560Z"/>
+    </g>
+  </defs>
+  <use xlink:href="#back"/><use xlink:href="#back" transform="matrix(-1 0 0 1 934 0)"/>
+  <use xlink:href="#head"/><use xlink:href="#head" transform="matrix(-1 0 0 1 934 0)"/>
+  <circle cx="331" cy="392" r="19" fill="#fff"/><circle cx="641" cy="392" r="19" fill="#fff"/>
+  <path fill="#c9c3c1" d="M467 786Q318 792 312 884Q318 950 384 968Q434 990 467 1022Q500 990 550 968Q616 950 622 884Q616 792 467 786Z"/>
+  <path fill="#fbfaf8" d="M467 820Q386 850 392 920Q440 950 467 1022Q494 950 542 920Q548 850 467 820Z"/>
+  <path fill="#050608" d="M467 578Q378 578 378 638Q384 704 452 724V752Q444 784 402 790Q467 818 532 790Q490 784 482 752V724Q550 704 556 638Q556 578 467 578Z"/>
+  <path fill="#6d7080" d="M424 612Q424 598 467 598Q510 598 510 612Q510 628 467 628Q424 628 424 612Z"/>
+  <path fill="none" stroke="#242a36" stroke-width="34" d="M146 262Q230 50 467 50Q704 50 788 262"/>
+  <path fill="none" stroke="#525c74" stroke-width="40" stroke-linecap="round" d="M124 246Q210 20 467 20Q724 20 810 246"/>
+  <use xlink:href="#cup"/><use xlink:href="#cup" transform="matrix(-1 0 0 1 934 0)"/>
+</svg>

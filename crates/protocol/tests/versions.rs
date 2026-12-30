@@ -1,4 +1,4 @@
-//! The public crates move together (SESSION-GUIDE.md §4): their version
+//! The public crates move together (docs/rules/protocol.md): their version
 //! is what users, the server and the app stores see. Every platform
 //! reads it — the desktop's updater and About page from `frontend`, the
 //! wire's `client_version` from this crate, the server's from `server`,
@@ -7,7 +7,7 @@
 //! 1.1.6 did: the apps said 1.1.6 and told the server 1.1.5.
 //!
 //! The number lives once, under `[workspace.package]` in the root
-//! `Cargo.toml` (review P2-61), and each public crate inherits it. This
+//! `Cargo.toml`, and each public crate inherits it. This
 //! test holds them to that.
 
 use std::path::Path;

@@ -28,14 +28,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfig};
 use crossbeam_channel::{Sender, TrySendError};
 use dasp_sample::{FromSample, Sample as DaspSample, ToSample};
 use log::{error, info};
 use rtrb::{Consumer, Producer, RingBuffer};
-use rubato::{Async, Resampler};
 
 use crate::input_config::InputConfig;
 use crate::latch::{Ring, Wait};
@@ -44,7 +42,7 @@ use crate::processor::compressor::Compressor;
 use crate::processor::gate::NoiseGate;
 use crate::processor::speaking::{SpeakingFlag, SpeakingIndicator};
 use crate::processor::{FrameContext, InputChain};
-use crate::resampler::build_input_resampler;
+use crate::resampler::{frames_for_ms, Chunk, Resampler};
 use crate::stats::AudioStats;
 use crate::{PcmFrame, FRAME_SIZE, OPUS_SAMPLE_RATE};
 
@@ -130,8 +128,7 @@ impl AudioInput {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // cpal is asked only by the cpal path (`start_cpal`): a phone on
         // the call path, or Windows' native capture, never needs it, and
-        // asking was a device enumeration per open (review 2026-10,
-        // P2-49). The ring is made for 48 kHz, the native backends'
+        // asking was a device enumeration per open. The ring is made for 48 kHz, the native backends'
         // rate; `start_cpal` grows it if cpal's rate needs more.
         let cpal: Option<(Device, SupportedStreamConfig)> = None;
         let (ring_producer, ring_consumer) = RingBuffer::new(ring_size_for(
@@ -188,7 +185,7 @@ impl AudioInput {
                     return Ok(());
                 }
                 // Once a streak: a device that is not there is tried
-                // again and again (review 2026-10, P2-38).
+                // again and again.
                 Err(e)
                     if CAPTURE_FALLBACK_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) =>
                 {
@@ -337,8 +334,7 @@ impl AudioInput {
             // cpal's default is the console one; with "Default" meaning
             // the communications device (`communications_default`) this
             // fallback opened another device than voice follows, and the
-            // echo report described streams that were not there (review
-            // 2026-10, P3-31). That device, by name — cpal brings COM up
+            // echo report described streams that were not there. That device, by name — cpal brings COM up
             // on this thread before it is asked.
             #[cfg(windows)]
             let name = self.device_name.clone().or_else(|| {
@@ -434,8 +430,7 @@ impl AudioInput {
             // real-time on some hosts, where a log line is a file write;
             // the stats line has the count, the engine's reopen line the
             // loss. Nor counted as overruns, which the data path counts
-            // itself — AAudio's xruns were counted twice (review 2026-10,
-            // P3-33).
+            // itself — AAudio's xruns were counted twice.
             // A stream the system invalidated is gone as a lost device
             // is, and reopened the same way: cpal stops a Core Audio
             // unit whose device changed its sample rate (Audio MIDI
@@ -537,29 +532,22 @@ fn worker_loop(
 ) {
     // ── Resampler setup ─────────────────────────────────────
     let needs_resample = device_sample_rate != OPUS_SAMPLE_RATE;
-    let mut resampler: Option<Async<f32>> = None;
-    let mut resampler_input: Vec<Vec<f32>> = Vec::new();
-    let mut resampler_output: Vec<Vec<f32>> = Vec::new();
-    let mut resampler_accum = Vec::with_capacity(4096);
-
-    if needs_resample {
+    let mut resampler = if needs_resample {
         let chunk = if device_sample_rate > OPUS_SAMPLE_RATE {
             FRAME_SIZE
         } else {
-            crate::resampler::frames_for_ms(device_sample_rate, 10)
+            frames_for_ms(device_sample_rate, 10)
         };
-        match build_input_resampler(device_sample_rate, chunk, 1) {
-            Ok(r) => {
-                resampler_input = vec![Vec::with_capacity(r.input_frames_next())];
-                resampler_output = vec![vec![0.0f32; r.output_frames_max()]];
-                resampler = Some(r);
-            }
+        match Resampler::<1>::new(device_sample_rate, OPUS_SAMPLE_RATE, Chunk::Input(chunk)) {
+            Ok(r) => Some(r),
             Err(e) => {
                 error!("Failed to create input resampler: {e}");
                 return;
             }
         }
-    }
+    } else {
+        None
+    };
 
     let mut read_buf = vec![0.0f32; 4096];
     let mut accumulator: Vec<f32> = Vec::with_capacity(FRAME_SIZE * 4);
@@ -574,8 +562,7 @@ fn worker_loop(
     let mut muted = false;
     while !should_stop.load(Ordering::Relaxed) {
         // Muted, or (the desktop) out of a voice room, where the relay
-        // would drop it anyway: nothing is denoised, encoded or sent
-        // (review P1-6).
+        // would drop it anyway: nothing is denoised, encoded or sent.
         if config.silenced() {
             if !muted {
                 // What it was saying goes with it: the meters would
@@ -599,7 +586,7 @@ fn worker_loop(
             // nothing — the callback's next (unmuted) buffer rings at
             // once — and a stop rings too, so it is long: five wakes a
             // second for as long as one stayed muted or in the lobby
-            // was the 200 ms safety wait (review 2026-10, P3-24).
+            // was the 200 ms safety wait.
             if !wake_rx.wait(SILENCED_WAIT) {
                 break;
             }
@@ -608,17 +595,18 @@ fn worker_loop(
         if muted {
             // The unmute edge: a clean chain, as if the microphone had
             // just opened. Once here, not on every pass while muted —
-            // a reset rebuilds RNNoise's whole state (review P1-4).
+            // a reset rebuilds RNNoise's whole state.
             muted = false;
             chain.reset();
             accumulator.clear();
-            resampler_accum.clear();
+            if let Some(r) = resampler.as_mut() {
+                r.clear();
+            }
         }
 
-        #[allow(clippy::redundant_closure_for_method_calls)] // keeps Self/T inference explicit
         let target = resampler
             .as_ref()
-            .map_or(FRAME_SIZE, |r| r.input_frames_next());
+            .map_or(FRAME_SIZE, Resampler::input_short);
 
         let want = target.min(read_buf.len());
         let (popped, _) = ring_consumer.pop_partial_slice(&mut read_buf[..want]);
@@ -627,11 +615,11 @@ fn worker_loop(
         if n_read == 0 {
             // Block until the capture callback has queued what the next
             // frame needs: it rings once that much is there, not at
-            // every buffer (P2-45), so the timeout is only a safety net,
-            // not a tick (review P1-4). The look after setting the mark
+            // every buffer, so the timeout is only a safety net,
+            // not a tick. The look after setting the mark
             // catches a callback that read the old one.
             let short = match resampler.as_ref() {
-                Some(r) => r.input_frames_next().saturating_sub(resampler_accum.len()),
+                Some(r) => r.input_short(),
                 None => FRAME_SIZE.saturating_sub(accumulator.len()),
             };
             config.wake_at.store(short.max(1), Ordering::SeqCst);
@@ -645,41 +633,9 @@ fn worker_loop(
             continue;
         }
 
-        if let Some(ref mut r) = resampler {
-            resampler_accum.extend_from_slice(&read_buf[..n_read]);
-
-            let needed = r.input_frames_next();
-            if resampler_accum.len() < needed {
-                continue;
-            }
-            resampler_input[0].clear();
-            resampler_input[0].extend_from_slice(&resampler_accum[..needed]);
-            resampler_accum.drain(..needed);
-
-            let expected = r.output_frames_next();
-            resampler_output[0].resize(expected, 0.0);
-
-            let in_adapter = match SequentialSliceOfVecs::new(&resampler_input, 1, needed) {
-                Ok(a) => a,
-                Err(e) => {
-                    error!("Input resampler adapter error: {e}");
-                    continue;
-                }
-            };
-            let mut out_adapter =
-                match SequentialSliceOfVecs::new_mut(&mut resampler_output, 1, expected) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        error!("Input resampler output adapter error: {e}");
-                        continue;
-                    }
-                };
-
-            match r.process_into_buffer(&in_adapter, &mut out_adapter, None) {
-                Ok((_in_len, out_len)) => {
-                    accumulator.extend_from_slice(&resampler_output[0][..out_len]);
-                }
-                Err(e) => error!("Resampler error: {e}"),
+        if let Some(r) = resampler.as_mut() {
+            if let Err(e) = r.push(&read_buf[..n_read], &mut accumulator) {
+                error!("Input resampler: {e}");
             }
         } else {
             accumulator.extend_from_slice(&read_buf[..n_read]);

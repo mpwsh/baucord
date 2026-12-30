@@ -19,8 +19,7 @@
 //! every [`POLL`] while a binding is held, so a release is seen even
 //! if its event is not. With the keyboard at rest it does not wake.
 //! Until 1.2.1 it read the state every 12 ms for as long as a session
-//! lasted, about 83 wakes a second (review P1-3).
-//!
+//! lasted, about 83 wakes a second.
 //! The events are trusted only once they have shown they arrive. A
 //! fresh watcher also reads on a slow clock ([`HEARTBEAT`], backing
 //! off to [`HEARTBEAT_MAX`] while nothing happens): a press that the
@@ -31,8 +30,7 @@
 //! After [`PROVEN_PRESSES`] presses that events did announce, the
 //! clock stops, for every later watcher of the process too: a rebind
 //! or a reconnect starts a new one, and default keys are pressed
-//! rarely enough that each one sat at 4 Hz for most of a session
-//! (review 2026-10, P2-34).
+//! rarely enough that each one sat at 4 Hz for most of a session.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
@@ -191,7 +189,7 @@ pub fn access_granted() -> bool {
 
 /// Ask the user for that say-so: on macOS, the system's Accessibility
 /// prompt, which also lists the app in System Settings. Nothing
-/// elsewhere. For a button, never for a launch (review P2-30).
+/// elsewhere. For a button, never for a launch.
 pub fn ask_for_access() {
     os::ask_for_access();
 }

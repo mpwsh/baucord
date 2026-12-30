@@ -4,9 +4,10 @@
 //! The tick decides and announces; the recorder thread
 //! ([`crate::recorder`]) does the decoding and the disk. A recording is
 //! kept by its channel's *name*, the one thing a renumbering list change
-//! keeps. Everyone placed in the channel while it runs is a participant
-//! and gets an access row at once (so a crash loses nobody); when the
-//! file is ready each participant online is sent `RecordingReady`, and
+//! keeps. Its participants are the people in the channel when it starts,
+//! and nobody else (2.0): only their voices reach the recorder, only
+//! they see that it runs, and only they get the file. Each has an
+//! access row at once (so a crash loses nobody); when the file is ready each participant online is sent `RecordingReady`, and
 //! the others find it in their list on their next visit. The file's
 //! bytes are served to its participants alone
 //! ([`ChatServer::may_fetch`]).
@@ -18,7 +19,7 @@ use log::{info, warn};
 use protocol::recording::{
     RecordingDenyReason, RecordingItem, RecordingStopReason, TranscriptFile,
 };
-use protocol::{features, permissions, BlobId, ClientId, ServerMessage, UserId};
+use protocol::{permissions, BlobId, ClientId, ServerMessage, UserId};
 
 use super::{ChatServer, Waiting};
 use crate::persistence::{Command, Query, RecordingEnd, RecordingFile, RecordingRow};
@@ -34,14 +35,21 @@ const LIST_PAGE: u16 = 50;
 #[derive(Debug, Clone)]
 pub(super) struct ActiveRecording {
     pub rec_id: u64,
-    /// The channel's name: the key across renumbering.
+    /// The channel's name now: the key across renumbering. A rename
+    /// moves it (`apply_channel_list`).
     pub channel: String,
+    /// The channel's name when it started: what its row in the store
+    /// says, and so its file and its card.
+    pub started_as: String,
     pub started: Instant,
     pub started_wall: u64,
     pub by: UserId,
     pub by_name: String,
+    /// Who was in the channel when it started. Users, not sessions:
+    /// someone who leaves and comes back is still one of them.
     pub participants: HashSet<UserId>,
-    /// Every session placed in it, by name, for its transcript.
+    /// Their sessions, by name: whose voice the recorder is given, and
+    /// who the transcript names.
     pub voices: HashMap<ClientId, (String, UserId)>,
     /// What it is being transcribed with (`recording.transcribe`), as
     /// set when it started; `None`: no transcript.
@@ -70,7 +78,7 @@ impl ChatServer {
     }
 
     /// Borrowed: `recording_in` runs per recorded voice packet, and
-    /// made a `String` each time (P3-6).
+    /// made a `String` each time.
     fn channel_name_of(&self, channel_id: u16) -> Option<&str> {
         self.channel_list
             .get(usize::from(channel_id))
@@ -139,18 +147,11 @@ impl ChatServer {
         if self.recording_bytes() >= u64::from(cfg.total_cap_gb) << 30 {
             return Some(RecordingDenyReason::StorageFull);
         }
-        let everyone_sees_the_label = self
-            .room_members
-            .get(&channel_id)
-            .is_none_or(|m| m.iter().all(|c| self.has_feature(*c, features::RECORDING)));
-        (!everyone_sees_the_label).then_some(RecordingDenyReason::OldClients)
+        None
     }
 
     /// `StartRecording`.
-    pub(super) fn handle_start_recording(&mut self, client: ClientId, channel_id: u16) {
-        let Some(by) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_start_recording(&mut self, client: ClientId, by: UserId, channel_id: u16) {
         if let Some(reason) = self.start_refusal(client, channel_id) {
             self.deny_recording(client, channel_id, reason);
             return;
@@ -171,13 +172,11 @@ impl ChatServer {
         self.next_rec_id += 1;
         let by_name = self.username_of(client);
         let started_wall = self.wall_now();
-        let participants: HashSet<UserId> = members
-            .iter()
-            .filter_map(|m| self.user_of.get(m).copied())
-            .collect();
+        let participants: HashSet<UserId> =
+            members.iter().filter_map(|m| self.user_of(*m)).collect();
         let voices: HashMap<ClientId, (String, UserId)> = members
             .iter()
-            .filter_map(|m| Some((*m, (self.username_of(*m), *self.user_of.get(m)?))))
+            .filter_map(|m| self.sessions.get(m).map(|s| (*m, (s.name.clone(), s.user))))
             .collect();
         let speech = cfg.speech();
         self.persist.begin_group();
@@ -216,6 +215,7 @@ impl ChatServer {
             ActiveRecording {
                 rec_id,
                 channel: channel.clone(),
+                started_as: channel.clone(),
                 started: self.now,
                 started_wall,
                 by,
@@ -239,15 +239,28 @@ impl ChatServer {
             by,
             by_name,
         };
-        let everyone = self.clients();
-        self.send_to(&everyone, &msg);
+        // Everyone in the channel, since that is who is recorded, and
+        // their other sessions.
+        let recorded = self
+            .recordings
+            .get(&rec_id)
+            .map(|r| self.sessions_among(&r.participants))
+            .unwrap_or_default();
+        self.send_to(&recorded, &msg);
     }
 
-    /// `StopRecording`: any holder of `record`, from anywhere.
-    pub(super) fn handle_stop_recording(&mut self, client: ClientId, channel_id: u16) {
-        let Some(by) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    /// The sessions online of `people`.
+    fn sessions_among(&self, people: &HashSet<UserId>) -> Vec<ClientId> {
+        self.roster
+            .iter()
+            .filter(|c| self.user_of(**c).is_some_and(|u| people.contains(&u)))
+            .copied()
+            .collect()
+    }
+
+    /// `StopRecording`: any holder of `record`, from anywhere, whether
+    /// or not they are being recorded.
+    pub(super) fn handle_stop_recording(&mut self, client: ClientId, by: UserId, channel_id: u16) {
         if !self.has_permission(client, permissions::RECORD) {
             self.deny_recording(client, channel_id, RecordingDenyReason::NoPermission);
             return;
@@ -257,10 +270,30 @@ impl ChatServer {
             return;
         };
         let name = self.username_of(client);
-        self.end_recording(rec_id, RecordingStopReason::Stopped, Some((by, name)));
+        let outside = self
+            .recordings
+            .get(&rec_id)
+            .is_some_and(|r| !r.participants.contains(&by));
+        self.end_recording(
+            rec_id,
+            RecordingStopReason::Stopped,
+            Some((by, name.clone())),
+        );
+        // Whoever stopped a recording they are not in is told as well:
+        // otherwise nothing would answer them.
+        if outside && let Some(done) = self.finishing.get(&rec_id) {
+            let msg = ServerMessage::RecordingStopped {
+                channel_id,
+                rec_id,
+                duration_ms: done.duration_ms,
+                reason: done.reason,
+                by_name: Some(name),
+            };
+            self.send_msg(client, &msg);
+        }
     }
 
-    /// End a running recording: the tap goes, everyone is told, and the
+    /// End a running recording: the tap goes, its people are told, and the
     /// recorder finishes the file (or, at shutdown, parks it).
     pub(super) fn end_recording(
         &mut self,
@@ -326,13 +359,13 @@ impl ChatServer {
                 reason,
                 by_name: by.as_ref().map(|(_, n)| n.clone()),
             };
-            let everyone = self.clients();
-            self.send_to(&everyone, &msg);
+            let recorded = self.sessions_among(&rec.participants);
+            self.send_to(&recorded, &msg);
         }
         self.finishing.insert(
             rec_id,
             FinishingRecording {
-                channel: rec.channel,
+                channel: rec.started_as,
                 started_wall: rec.started_wall,
                 by_name: rec.by_name,
                 duration_ms,
@@ -343,10 +376,11 @@ impl ChatServer {
         );
     }
 
-    /// A session was placed in `channel_id`: recorded from now on if
-    /// it is recording.
+    /// A session was placed in `channel_id`. If a recording runs there
+    /// and they were in it when it started, their voice is recorded
+    /// again; anyone else's is not.
     pub(super) fn note_recording_participant(&mut self, client: ClientId, channel_id: u16) {
-        let Some(user) = self.user_of.get(&client).copied() else {
+        let Some(user) = self.user_of(client) else {
             return;
         };
         let Some(name) = self.channel_name_of(channel_id).map(str::to_string) else {
@@ -356,13 +390,8 @@ impl ChatServer {
         let Some(rec) = self.recordings.values_mut().find(|r| r.channel == name) else {
             return;
         };
-        rec.voices.entry(client).or_insert((speaker, user));
-        if rec.participants.insert(user) {
-            let rec_id = rec.rec_id;
-            self.persist.send(Command::GrantRecording {
-                rec_id,
-                users: vec![user],
-            });
+        if rec.participants.contains(&user) {
+            rec.voices.entry(client).or_insert((speaker, user));
         }
     }
 
@@ -377,7 +406,7 @@ impl ChatServer {
         use crate::recorder::transcript::{About, Speaker};
         let spool = self.spool_dir.clone()?;
         let blobs = self.blobs_dir.clone()?;
-        let file = protocol::recording::file_name(&rec.channel, rec.started_wall, duration_ms);
+        let file = protocol::recording::file_name(&rec.started_as, rec.started_wall, duration_ms);
         let stem = file.strip_suffix(".wav").unwrap_or(&file).to_string();
         let mut speakers: Vec<Speaker> = rec
             .voices
@@ -393,7 +422,7 @@ impl ChatServer {
             about: About {
                 rec_id: rec.rec_id,
                 server: self.config.server.name.clone(),
-                channel: rec.channel.clone(),
+                channel: rec.started_as.clone(),
                 started_at: rec.started_wall,
                 duration_ms,
                 model: transcript_model(rec.speech),
@@ -403,12 +432,6 @@ impl ChatServer {
             spool,
             stem,
         })
-    }
-
-    /// Whether a session may join a channel that is recording: only a
-    /// client that can show the label.
-    pub(super) fn may_join_recording(&self, client: ClientId, channel_id: u16) -> bool {
-        self.recording_in(channel_id).is_none() || self.has_feature(client, features::RECORDING)
     }
 
     /// After membership or the list changed: a recording whose channel
@@ -422,7 +445,15 @@ impl ChatServer {
             .values()
             .filter_map(|r| match self.channel_id_named(&r.channel) {
                 None => Some((r.rec_id, RecordingStopReason::ChannelGone)),
-                Some(id) if !self.room_members.contains_key(&id) => {
+                // None of the people it records is left, whoever else is.
+                Some(id)
+                    if !self.room_members.get(&id).is_some_and(|m| {
+                        m.iter().any(|c| {
+                            self.user_of(*c)
+                                .is_some_and(|u| r.participants.contains(&u))
+                        })
+                    }) =>
+                {
                     Some((r.rec_id, RecordingStopReason::Empty))
                 }
                 Some(_) => None,
@@ -453,7 +484,12 @@ impl ChatServer {
     pub(super) fn pump_recordings(&mut self) {
         let tapped = std::mem::take(&mut self.voice.tapped);
         for (channel_id, sender, bytes) in tapped {
-            if let Some(rec_id) = self.recording_in(channel_id).map(|r| r.rec_id) {
+            // Only the voices of whoever was there when it started.
+            let rec_id = self
+                .recording_in(channel_id)
+                .filter(|r| r.voices.contains_key(&sender))
+                .map(|r| r.rec_id);
+            if let Some(rec_id) = rec_id {
                 self.recorder.packet(rec_id, sender, self.now, bytes);
             }
         }
@@ -633,22 +669,22 @@ impl ChatServer {
         let Some(allowed) = self.recording_access.get(blob_id) else {
             return true;
         };
-        self.user_of
-            .get(&client)
-            .is_some_and(|u| allowed.contains(u))
+        self.user_of(client).is_some_and(|u| allowed.contains(&u))
     }
 
     // ── The list in the "Server" conversation ───────────────────────
 
     /// After `Session`, and on `FetchRecordings`: a page of this user's
     /// recordings.
-    pub(super) fn handle_fetch_recordings(&mut self, client: ClientId, before: Option<u64>) {
-        if !self.has_feature(client, features::RECORDING) || !self.persist.is_persistent() {
+    pub(super) fn handle_fetch_recordings(
+        &mut self,
+        client: ClientId,
+        user: UserId,
+        before: Option<u64>,
+    ) {
+        if !self.persist.is_persistent() {
             return;
         }
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
         let ask = self.persist.ask(
             Query::Recordings {
                 user,
@@ -691,10 +727,7 @@ impl ChatServer {
     }
 
     /// `RemoveRecording`: off this user's list, and out of their reach.
-    pub(super) fn handle_remove_recording(&mut self, client: ClientId, rec_id: u64) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_remove_recording(&mut self, user: UserId, rec_id: u64) {
         let blobs = self
             .recording_blob_of
             .get(&rec_id)
@@ -716,7 +749,7 @@ impl ChatServer {
         self.persist
             .send(Command::RemoveRecordingAccess { rec_id, user });
         // Nobody left who may fetch it: the store deletes it and its
-        // files (P2-12), and it is forgotten here on the same rule.
+        // files, and it is forgotten here on the same rule.
         let unreachable = !blobs.is_empty()
             && blobs
                 .iter()
@@ -740,18 +773,20 @@ impl ChatServer {
     }
 
     /// `MarkRecordingsSeen`.
-    pub(super) fn handle_recordings_seen(&mut self, client: ClientId, up_to: u64) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_recordings_seen(&mut self, user: UserId, up_to: u64) {
         self.persist.send(Command::RecordingsSeen { user, up_to });
     }
 
-    /// After `Init`: what is recording now, for the REC labels.
+    /// After `Init` and a new channel list: the recordings `client` is
+    /// in, for the REC labels.
     pub(super) fn send_recordings_running(&mut self, client: ClientId) {
+        let Some(user) = self.user_of(client) else {
+            return;
+        };
         let running: Vec<ServerMessage> = self
             .recordings
             .values()
+            .filter(|r| r.participants.contains(&user))
             .filter_map(|r| {
                 Some(ServerMessage::RecordingStarted {
                     channel_id: self.channel_id_named(&r.channel)?,

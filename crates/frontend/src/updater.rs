@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use app_core::update::{
-    app_bundle_download_url, download_url, is_newer, PLATFORM_SUFFIX, VERSION_URL,
+    app_bundle_download_url, checksum_of, checksums_url, download_url, is_newer, PLATFORM_SUFFIX,
+    VERSION_URL,
 };
 use i18n::t;
 use log::{error, info, warn};
@@ -165,6 +166,57 @@ pub fn start_download(app: &mut crate::app::AppState) {
     });
 }
 
+/// What the release says `filename` hashes to.
+fn fetch_checksum(version: &str, filename: &str) -> Result<[u8; 32], String> {
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+    let sums = agent
+        .get(checksums_url(version))
+        .call()
+        .and_then(|mut resp| resp.body_mut().read_to_string())
+        .map_err(|e| format!("The release's checksums did not come: {e}"))?;
+    checksum_of(&sums, filename)
+        .ok_or_else(|| format!("The release's checksums have none for {filename}"))
+}
+
+/// `from` into `to`, hashed on the way: an error unless it is the file
+/// `expected` is the SHA-256 of. `go_on` is told the bytes so far after
+/// each piece, and says whether to keep going.
+fn copy_checked(
+    from: &mut impl std::io::Read,
+    to: &mut impl std::io::Write,
+    expected: &[u8; 32],
+    mut go_on: impl FnMut(u64) -> bool,
+) -> Result<(), String> {
+    let mut hasher = transport::sha256::Hasher::new();
+    let mut buf = [0u8; 16384];
+    let mut copied = 0u64;
+    loop {
+        if !go_on(copied) {
+            return Err("Download cancelled".to_string());
+        }
+        let n = from
+            .read(&mut buf)
+            .map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        to.write_all(&buf[..n])
+            .map_err(|e| format!("Write error: {e}"))?;
+        copied += n as u64;
+    }
+    if hasher.finish() == *expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "The download ({copied} bytes) is not the file that was released: its SHA-256 differs"
+        ))
+    }
+}
+
 fn download_zip(
     version: &str,
     progress: &AtomicU32,
@@ -189,6 +241,8 @@ fn download_zip(
     let filename = url.rsplit('/').next().unwrap_or("baucord-update.zip");
     let dest = dir.join(filename);
 
+    // Asked for first: without it nothing that comes down could be used.
+    let expected = fetch_checksum(version, filename)?;
     info!("Downloading {url} → {}", dest.display());
 
     // A stalled link fails in 30 s; a slow one may take as long as it
@@ -213,35 +267,23 @@ fn download_zip(
 
     // Written as `.part` and renamed when whole: a download that fails
     // or is cancelled leaves nothing behind, and a zip under the real
-    // name is always a whole one (review 2026-10, P3-11).
+    // name is always a whole one.
     let part = dest.with_extension("zip.part");
     let mut file = std::fs::File::create(&part)
         .map_err(|e| format!("Failed to create {}: {e}", part.display()))?;
 
-    let mut reader = resp.body_mut().as_reader();
-    let mut buf = [0u8; 16384];
-    let mut downloaded: u64 = 0;
-
-    let copied = loop {
-        if cancelled.load(Ordering::Relaxed) {
-            break Err("Download cancelled".to_string());
-        }
-        let n = match std::io::Read::read(&mut reader, &mut buf) {
-            Ok(n) => n,
-            Err(e) => break Err(format!("Read error: {e}")),
-        };
-        if n == 0 {
-            break Ok(());
-        }
-        if let Err(e) = std::io::Write::write_all(&mut file, &buf[..n]) {
-            break Err(format!("Write error: {e}"));
-        }
-        downloaded += n as u64;
-        if let Some(total) = content_length {
-            let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
-            progress.store(frac.to_bits(), Ordering::Relaxed);
-        }
-    };
+    let copied = copy_checked(
+        &mut resp.body_mut().as_reader(),
+        &mut file,
+        &expected,
+        |downloaded| {
+            if let Some(total) = content_length {
+                let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                progress.store(frac.to_bits(), Ordering::Relaxed);
+            }
+            !cancelled.load(Ordering::Relaxed)
+        },
+    );
     drop(file);
     if let Err(e) = copied.and_then(|()| {
         std::fs::rename(&part, &dest).map_err(|e| format!("Failed to keep the download: {e}"))
@@ -259,7 +301,7 @@ fn download_zip(
 /// What an update cut short leaves beside the app: the bare binary's
 /// staging folder and a `.zip.part`, the bundle's work folder. Removed
 /// at startup — an update that finished relaunched this copy, and one
-/// that did not starts again from the download (P3-32).
+/// that did not starts again from the download.
 pub fn clean_leftovers() {
     let mut dirs = Vec::new();
     if let Some(app) = installed_bundle() {
@@ -351,7 +393,7 @@ fn install_bundle(zip_path: &Path, app: &Path) -> Result<(), String> {
 /// Extract the downloaded zip, replace both executables, and relaunch.
 ///
 /// Runs on a thread of its own (`AppState::finish_leaving`): extracting
-/// the zip took the window with it for seconds (review 2026-10, P3-11).
+/// the zip took the window with it for seconds.
 /// Ends in `process::exit`; returns only on an error.
 ///
 /// A copy installed as `baucord.app` (macOS) replaces its bundle whole
@@ -421,7 +463,7 @@ pub fn extract_and_install(zip_path: &str) -> Result<(), String> {
     // no return (the app above is already replaced), so a failure here
     // is said and the update goes on: a running server holds its file
     // on Windows, and an error left the new app unlaunched and the
-    // staging folder behind (P1-21). That server keeps its version
+    // staging folder behind. That server keeps its version
     // until the next update; its database migrates when a new one
     // starts, after copying itself (`<db>.schema-<n>`).
     let companion_exe = exe_name(COMPANION_EXE_STEM);
@@ -461,6 +503,8 @@ fn relaunch(exe: &Path) -> Result<(), String> {
     // The variable tells it to wait for us to go first (`instance`).
     // The same arguments carry over, so a `--profile` run comes back
     // on its own profile.
+    // It reads the settings as it starts.
+    crate::app::persist_from_worker();
     std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
         .env(crate::instance::RELAUNCH_ENV, "1")
@@ -565,5 +609,40 @@ fn cleanup_staging(zip_path: &Path, extract_dir: &Path) {
     }
     if let Err(e) = std::fs::remove_file(zip_path) {
         error!("Failed to clean zip file: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELEASED: &[u8] = b"the zip as it was released";
+
+    fn copy(body: &[u8], keep_going: bool) -> (Result<(), String>, Vec<u8>) {
+        let mut to = Vec::new();
+        let expected = transport::sha256::digest(RELEASED);
+        let result = copy_checked(&mut &*body, &mut to, &expected, |_| keep_going);
+        (result, to)
+    }
+
+    #[test]
+    fn the_released_file_is_taken() {
+        assert_eq!(copy(RELEASED, true), (Ok(()), RELEASED.to_vec()));
+    }
+
+    #[test]
+    fn another_file_is_refused() {
+        let mut changed = RELEASED.to_vec();
+        changed[4] ^= 1;
+        assert!(copy(&changed, true).0.is_err());
+        // Cut short, as a dropped connection leaves it.
+        assert!(copy(&RELEASED[..10], true).0.is_err());
+    }
+
+    #[test]
+    fn a_cancelled_download_stops() {
+        let (result, to) = copy(RELEASED, false);
+        assert!(result.is_err());
+        assert!(to.is_empty());
     }
 }

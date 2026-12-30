@@ -1,939 +1,38 @@
-// chat.slint — rich chat history + composer.
+// chat.slint — the chat pane: the conversation's header, its history
+// and the composer (composer.slint).
 //
-// The FLTK build's 1,500-line custom-drawn ChatView collapses into a
-// ListView over a row model. Row kinds:
-//   0 message  — [12:34] name  body (wraps)
-//   1 system   — muted italic notice
-//   2 image    — header + rounded inline image; GIFs animate (the shell
-//                swaps frames into `image` on a slint::Timer, autoplay
-//                ~3 loops → freeze → hover replay), click opens the
-//                gallery viewer, right-click offers save/open
-//   3 code     — ```-fenced block as a monospace panel (links stay
-//                inline in message rows: the markdown translator
-//                linkifies them for StyledText)
+// The history is a ListView over `State.chat`; what each kind of row
+// looks like is in chat-rows.slint. How the list keeps to the newest
+// message, and lets go of it, is described where it is done, below; any
+// change to that runs `tools/chat-scroll-sim`.
 //
-// Context menus are the window's own overlay (main.slint), filled by
-// the host from app-core's `menu`: copy / select / edit / delete for
-// messages, open / save for images, cut / copy / paste in the
-// composer. A right-click reaches a row's TouchArea because the
-// read-only TextInputs ignore every button but the left one; a
-// StyledText accepts them all, so on a formatted body the menu opens
-// from the header, the gutter or the margin.
-//
-// The composer: emoji + attach icon buttons, the input, live counter
-// (amber past 380), send. The emoji palette is an in-window popover —
-// the entire FLTK focus-churn saga (Unfocus debounce, generation
-// guards, deferred teardown) is retired by construction.
+// Context menus are the window's own overlay (menu.slint), filled by
+// the host from app-core's `menu`. A right-click reaches a row's
+// TouchArea because the read-only TextInputs ignore every button but the
+// left one; a StyledText takes them all, so on a formatted body the menu
+// opens from the header, the gutter or the margin.
 
 import { ListView } from "std-widgets.slint";
-import { Icon, IconSet, IconDisplay } from "@lucide";
+import { IconSet } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
-import { State, Logic, ChatRow, DmRow, ChatSelect } from "globals.slint";
-import { IconBtn, AvatarTile, ProgressRing, LongPress, Spinner } from "widgets.slint";
+import { State, Logic, DmRow, ChatSelect } from "globals.slint";
+import { RovingList, FocusRing } from "kit/pressable.slint";
+import { Btn, BtnKind, ToolIcon } from "kit/buttons.slint";
+import { ViewHeader } from "kit/header.slint";
+import { Spinner } from "kit/marks.slint";
+import { Banner } from "kit/overlays.slint";
+import { MessageRow, SystemRow, ImageRow, CodeRow, DayMarkerRow, FileRow, RowTexts } from "chat-rows.slint";
+import { Composer } from "composer.slint";
 
-// ── Rows ────────────────────────────────────────────────────────────────
-//
-// Two densities (Settings → General → Chat). Cozy, the default, is
-// Slack's shape: a gutter with the author's picture, a header (name,
-// time) on the first message of a run, bodies below; a continuation
-// (same author within five minutes) shows only its body, aligned.
-// Compact is one line per message: name, time, body.
-
-/// The author's picture in the gutter, on the first row of a run.
-/// Hovering it summons the profile card (the host maps the name to
-/// the roster row; someone who left gets none).
-component Gutter inherits Rectangle {
-    in property <ChatRow> data;
-    in property <bool> head;
-    /// A right-click on the picture: the row opens its menu there
-    /// (the tile's own TouchArea would otherwise swallow it).
-    callback context(x: length, y: length);
-    /// The pointer (on touch: a finger) is on the picture.
-    callback hovered(bool);
-    width: Theme.chat-gutter;
-    if head : tile := Rectangle {
-        x: Theme.gap-sm;
-        y: 0px;
-        width: 36px;
-        height: 36px;
-        AvatarTile {
-            source: data.avatar;
-            has-image: data.has-avatar;
-            initial: data.initial;
-            tint: data.tile-tint;
-            side: 36px;
-            corner: 8px;
-            ring-room: false;
-        }
-        TouchArea {
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                    root.context(self.absolute-position.x + self.mouse-x,
-                        self.absolute-position.y + self.mouse-y);
-                }
-            }
-            changed has-hover => {
-                if (self.has-hover) {
-                    State.card-x = tile.absolute-position.x;
-                    State.card-y = tile.absolute-position.y;
-                    State.card-anchor-h = tile.height;
-                }
-                Logic.author-hovered(data.user, self.has-hover);
-                root.hovered(self.has-hover);
-            }
-        }
-    }
-}
-
-/// Name and time, on the first row of a run.
-component RowHeader inherits HorizontalLayout {
-    in property <ChatRow> data;
-    spacing: Theme.gap-sm;
-    height: Theme.chat-header;
-    Text {
-        text: data.user;
-        color: data.has-name-color ? data.name-color : Theme.accent-text;
-        font-size: Theme.font-body;
-        font-weight: data.name-style == 2 ? 600 : 700;
-        font-italic: data.name-style == 2;
-        vertical-alignment: center;
-    }
-    if State.show-timestamps : Text {
-        text: data.ts;
-        color: Theme.text-muted;
-        font-size: Theme.font-sm;
-        vertical-alignment: center;
-    }
-    Rectangle { }
-}
-
-/// What a person's row has around its body, whatever the body is: the
-/// roster's hover tint, the right-click (and, on touch, the held
-/// finger) that opens the row's menu, the author's picture in the
-/// gutter and the name line on the first row of a run. The row puts
-/// its body inside and says where the name line goes. (Four rows each
-/// carried a copy; review P2-58.)
-component RowFrame inherits Rectangle {
-    in property <ChatRow> data;
-    /// The body is in its selectable plain view: told to the host with
-    /// the menu request (a text row's; false elsewhere).
-    in property <bool> selecting: false;
-    /// Where the row's content starts, from its top edge.
-    in property <length> top;
-    /// The name line: whether this row has one, where it starts and
-    /// what it leaves free on the right.
-    in property <bool> header-shown: root.cozy && root.head;
-    in property <length> header-x: Theme.chat-gutter;
-    in property <length> header-margin: Theme.gap-sm;
-    /// A DM is open: its lines are bubbles, ours on the right, with no
-    /// picture or name (1.5; the header says who it is with).
-    out property <bool> bubble: State.active-dm >= 0;
-    out property <bool> mine: root.bubble && root.data.own;
-    out property <bool> cozy: !State.compact-rows && !root.bubble;
-    out property <bool> head: !root.data.continuation && !root.bubble;
-    /// A long press opened the menu and the finger is still down: its
-    /// release is not a tap.
-    out property <bool> held: lp.fired;
-    /// Open the row's menu at window coordinates.
-    public function context-menu(x: length, y: length) {
-        Logic.row-context(root.data, root.selecting, x, y);
-    }
-
-    // The TouchArea wraps the content, so its hover holds over the
-    // text bodies as well. None while messages are picked: the hover
-    // tint is opaque and would hide the pick tint under it.
-    border-radius: Theme.radius-sm;
-    background: ctx.has-hover && !root.bubble && !ChatSelect.active ? Theme.hover : transparent;
-    animate background { duration: 100ms; }
-
-    /// A finger on the author's picture: holding it is the person's
-    /// card (as on a roster row), not the message's menu.
-    property <bool> on-avatar: false;
-
-    // Under everything: a read-only body ignores right-clicks, so
-    // they land here.
-    lp := LongPress {
-        pressing: ctx.has-hover && !root.on-avatar;
-        long-pressed => {
-            root.context-menu(ctx.absolute-position.x + ctx.mouse-x,
-                ctx.absolute-position.y + ctx.mouse-y);
-        }
-    }
-    ctx := TouchArea {
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                root.context-menu(self.absolute-position.x + self.mouse-x,
-                    self.absolute-position.y + self.mouse-y);
-            }
-        }
-        // A row reused for another message, or a picture that went
-        // away under the pointer, never sends its own exit.
-        changed has-hover => {
-            if (!self.has-hover) { root.on-avatar = false; }
-        }
-        Rectangle {
-            if root.cozy : Gutter {
-                x: 0px;
-                y: root.top;
-                height: 36px;
-                data: root.data;
-                head: root.head;
-                context(x, y) => { root.context-menu(x, y); }
-                hovered(on) => { root.on-avatar = on; }
-            }
-            if root.header-shown : RowHeader {
-                x: root.header-x;
-                y: root.top;
-                width: parent.width - root.header-x - root.header-margin;
-                data: root.data;
-            }
-            @children
-        }
-    }
-}
-
-component MessageRow inherits RowFrame {
-    /// StyledText cannot be selected with the mouse, so a styled row
-    /// can be switched to its selectable plain view (menu, or a
-    /// double-click on the text) and back.
-    in property <bool> select-mode: false;
-    callback select-requested(bool);
-
-    // Which view is up: the selectable input for plain rows and for
-    // styled rows in select mode, the StyledText otherwise.
-    property <bool> plain-view: !root.data.styled || root.select-mode;
-    top: root.bubble ? (root.data.continuation ? 2px : 8px)
-        : root.cozy ? (root.head ? Theme.gap-md : 2px) : (root.head ? 4px : 1px);
-    property <length> header-h: root.cozy && root.head ? Theme.chat-header : 0px;
-    // A bubble: its text's own width up to three quarters of the row,
-    // the time under it on the right.
-    property <length> pad-x: 12px;
-    property <length> pad-y: 8px;
-    property <length> meta-h: State.show-timestamps ? 15px : 0px;
-    property <length> bubble-max: root.width * 0.75 - 2 * root.pad-x - 24px;
-    property <length> inner-w: Math.max(Math.min(root.bubble-max,
-            measure.preferred-width + 2px),
-        when.preferred-width, 24px);
-    property <length> bubble-x: root.mine ? root.width - 12px - root.inner-w - 2 * root.pad-x : 12px;
-    height: root.bubble ? root.top + cell.height + 2 * root.pad-y + root.meta-h + 2px
-        : root.top + root.header-h + cell.height + (root.cozy ? 4px : 3px);
-    selecting: root.select-mode;
-    // Measured off-layout, in a box of no size: an unwrapped text's
-    // width would otherwise become the list's minimum, and a
-    // horizontal scrollbar.
-    Rectangle {
-        width: 0px;
-        height: 0px;
-        visible: false;
-        // What the cell shows: a deleted message has no body, and its
-        // bubble was as wide as its time ("Mess" of "Message deleted").
-        measure := Text {
-            text: root.data.deleted ? Tr.chat-deleted-placeholder
-                : root.data.edited ? "\{root.data.body} \{Tr.chat-edited-mark}" : root.data.body;
-            font-size: root.data.deleted ? Theme.font-body : Theme.font-message;
-            font-italic: root.data.deleted;
-        }
-    }
-    if root.bubble : Rectangle {
-        x: root.bubble-x;
-        y: root.top;
-        width: root.inner-w + 2 * root.pad-x;
-        height: cell.height + 2 * root.pad-y + root.meta-h;
-        background: root.mine ? Theme.bubble-own : Theme.bg-tertiary;
-        border-top-left-radius: 14px;
-        border-top-right-radius: 14px;
-        border-bottom-left-radius: root.mine ? 14px : 4px;
-        border-bottom-right-radius: root.mine ? 4px : 14px;
-        opacity: root.data.pending ? 0.6 : 1.0;
-    }
-    when := Text {
-        visible: root.bubble && State.show-timestamps;
-        x: root.bubble-x + root.pad-x + root.inner-w - self.preferred-width;
-        y: root.top + root.pad-y + cell.height + 1px;
-        text: root.data.ts;
-        color: root.mine ? Theme.bubble-own-meta : Theme.text-muted;
-        font-size: Theme.font-xs;
-    }
-
-    // Compact: name and time inline, in front of the body. Always
-    // instantiated (hidden in cozy) so the cell can read its width.
-    compact-head := HorizontalLayout {
-        x: Theme.gap-sm;
-        y: root.top;
-        height: cell.height;
-        visible: !root.cozy && root.head;
-        spacing: Theme.gap-sm;
-        Text {
-            text: root.data.user;
-            color: root.data.has-name-color ? root.data.name-color : Theme.accent-text;
-            font-size: Theme.font-body;
-            font-weight: root.data.name-style == 2 ? 600 : 700;
-            font-italic: root.data.name-style == 2;
-        }
-        if State.show-timestamps : Text {
-            text: root.data.ts;
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            vertical-alignment: center;
-        }
-    }
-
-    // Plain messages render in a read-only TextInput (mouse
-    // selection + Ctrl/Cmd+C); styled ones in a StyledText
-    // (inline bold/italic/code — not selectable, but the
-    // right-click Copy still grabs the raw text). Both live in
-    // one cell; `visible` picks the active one and the cell
-    // tracks its height. A deleted message keeps its header and
-    // shows a muted placeholder instead.
-    cell := Rectangle {
-        x: root.bubble ? root.bubble-x + root.pad-x
-            : root.cozy ? Theme.chat-gutter
-            : root.head ? Theme.gap-sm + compact-head.preferred-width + Theme.gap-sm
-            : Theme.gap-sm + 20px;
-        y: root.bubble ? root.top + root.pad-y : root.top + root.header-h;
-        width: root.bubble ? root.inner-w
-            : parent.width - self.x - Theme.gap-sm
-            - (root.data.edited && !root.plain-view && !root.data.deleted ? mark.preferred-width + Theme.gap-sm : 0px);
-        height: root.data.deleted ? gone.preferred-height
-            : root.plain-view ? body.preferred-height
-            : styled-body.preferred-height;
-        // Under the StyledText: a double-click on the text
-        // (off a link) switches to the selectable view.
-        if root.data.styled && !root.select-mode : TouchArea {
-            double-clicked => { root.select-requested(true); }
-        }
-        body := TextInput {
-            x: 0;
-            y: 0;
-            width: 100%;
-            visible: root.plain-view && !root.data.deleted;
-            text: root.data.edited ? "\{root.data.body} \{Tr.chat-edited-mark}" : root.data.body;
-            read-only: true;
-            single-line: false;
-            // Sent and waiting for the server: muted until acked.
-            color: root.data.pending ? Theme.text-muted : Theme.text-primary;
-            font-size: Theme.font-message;
-            wrap: word-wrap;
-            // While messages are picked, the text's own selection (the
-            // press began in it) is not shown: the rows' highlight is.
-            selection-background-color: ChatSelect.active ? transparent : Theme.accent;
-            selection-foreground-color: ChatSelect.active ? self.color : Theme.on-accent;
-            // A key on a read-only row: printable characters go
-            // to the composer (see Logic.type-through); the
-            // rest (⌘C, arrows) stays here for the selection.
-            key-pressed(ev) => {
-                if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
-                    && ev.text != "") {
-                    if (Logic.type-through(ev.text)) { return accept; }
-                }
-                reject
-            }
-        }
-        styled-body := StyledText {
-            x: 0;
-            y: 0;
-            width: 100%;
-            visible: !root.plain-view && !root.data.deleted;
-            text: root.data.body-styled;
-            default-color: Theme.text-primary;
-            default-font-size: Theme.font-message;
-            // On our own bubble's blue the accent read at 2.90–3.92:1;
-            // the bubble's own light tone reads.
-            link-color: root.bubble && root.mine ? Theme.bubble-own-meta : Theme.accent-text;
-            link-clicked(url) => { if (!root.held) { Logic.link-clicked(url); } }
-        }
-        gone := Text {
-            x: 0;
-            y: 0;
-            width: 100%;
-            visible: root.data.deleted;
-            text: Tr.chat-deleted-placeholder;
-            color: Theme.text-muted;
-            font-size: Theme.font-body;
-            font-italic: true;
-        }
-    }
-    // The mark for a styled body: StyledText is pre-parsed, so it
-    // sits beside the cell rather than inside the text.
-    mark := Text {
-        x: cell.x + cell.width + Theme.gap-sm;
-        y: cell.y;
-        visible: root.data.edited && !root.plain-view && !root.data.deleted && !root.bubble;
-        text: Tr.chat-edited-mark;
-        color: Theme.text-muted;
-        font-size: Theme.font-sm;
-    }
-}
-
-component SystemRow inherits Rectangle {
-    in property <ChatRow> data;
-    height: body.preferred-height + 6px;
-    // Read-only input rather than Text: an invite code or a server
-    // notice is something people select and copy.
-    HorizontalLayout {
-        padding-left: Theme.gap-sm;
-        padding-right: Theme.gap-sm;
-        padding-top: 3px;
-        body := TextInput {
-            text: data.body;
-            read-only: true;
-            single-line: false;
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            font-italic: true;
-            wrap: word-wrap;
-            selection-background-color: Theme.accent;
-            selection-foreground-color: Theme.on-accent;
-            // A key on a read-only row: printable characters go
-            // to the composer (see Logic.type-through); the
-            // rest (⌘C, arrows) stays here for the selection.
-            key-pressed(ev) => {
-                if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
-                    && ev.text != "") {
-                    if (Logic.type-through(ev.text)) { return accept; }
-                }
-                reject
-            }
-        }
-    }
-}
-
-/// "Thursday, August 27th" between two days, on a rule.
-// ── File card (spec §7) ─────────────────────────────────────────────────
-// A bordered card under the usual header: a type glyph, the name, the
-// size, and Save. Nothing is previewed or opened; Save fetches the
-// bytes into the Downloads folder.
-component FileRow inherits RowFrame {
-    top: root.cozy && root.head ? Theme.gap-xs : 2px;
-    height: root.top + (root.cozy && root.head ? 20px : 0px) + root.card-h + Theme.gap-xs;
-    header-margin: Theme.gap-md;
-    // Taller when the name takes a second line (P2-41).
-    property <length> card-h: Math.max(60px, name.height + 2px + meta.preferred-height + 2 * Theme.gap-sm);
-
-    property <length> card-w: Math.min(360px, root.width
-        - (root.bubble ? 24px : (root.cozy ? Theme.chat-gutter : Theme.gap-sm) + Theme.gap-md));
-    card := Rectangle {
-        x: root.mine ? parent.width - root.card-w - 12px
-            : root.bubble ? 12px : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
-        y: root.top + (root.cozy && root.head ? 20px : 0px);
-        width: root.card-w;
-        height: root.card-h;
-        border-radius: Theme.radius-md;
-        background: Theme.bg-secondary;
-        border-width: 1px;
-        border-color: Theme.border;
-        opacity: root.data.pending ? 0.6 : 1.0;
-        HorizontalLayout {
-            padding: Theme.gap-sm;
-            spacing: Theme.gap-sm;
-            // The type word in a tile, where an image would be.
-            Rectangle {
-                width: 44px;
-                border-radius: Theme.radius-sm;
-                background: Theme.bg-tertiary;
-                Text {
-                    // Inside the tile, whatever the word.
-                    width: parent.width - 4px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    text: root.data.file-kind;
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-xs;
-                    font-weight: 700;
-                    overflow: elide;
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-                horizontal-stretch: 1;
-                // Two lines before the cut: on a phone one line held
-                // "Scr…" (P2-41). A name has few spaces: break anywhere.
-                name := Text {
-                    text: root.data.body;
-                    color: Theme.text-primary;
-                    font-size: Theme.font-body;
-                    font-weight: 500;
-                    wrap: char-wrap;
-                    overflow: elide;
-                    height: Math.min(self.preferred-height,
-                        2.5 * (self.font-metrics.ascent - self.font-metrics.descent));
-                }
-                // The size — or, while bytes move, what is
-                // happening and how far along.
-                meta := Text {
-                    text: root.data.transfer-kind == 1
-                        ? Tr.file-uploading-pct + " " + root.data.transfer-pct + "%"
-                        : root.data.transfer-kind == 2
-                        ? Tr.file-downloading-pct + " " + root.data.transfer-pct + "%"
-                        : root.data.file-meta;
-                    color: root.data.transfer-kind != 0 ? Theme.accent-text : Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    overflow: elide;
-                }
-            }
-            // Already saved: a check and Open, with a small
-            // re-download beside them.
-            if root.data.transfer-kind == 0 && root.data.file-saved : HorizontalLayout {
-                spacing: Theme.gap-xs;
-                Rectangle {
-                    width: 16px;
-                    IconDisplay {
-                        icon: IconSet.Check;
-                        size: 16px;
-                        stroke: Theme.success;
-                    }
-                }
-                Rectangle {
-                    width: open-lbl.preferred-width + 2 * Theme.gap-sm;
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        height: 28px;
-                        border-radius: Theme.radius-sm;
-                        background: open-t.has-hover ? Theme.hover : Theme.bg-tertiary;
-                        animate background { duration: 150ms; }
-                        open-lbl := Text {
-                            text: Tr.file-open;
-                            color: Theme.text-primary;
-                            font-size: Theme.font-sm;
-                            font-weight: 500;
-                            vertical-alignment: center;
-                            horizontal-alignment: center;
-                        }
-                        open-t := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { if (!root.held) { Logic.file-open(root.data.row-id); } }
-                        }
-                    }
-                }
-                Rectangle {
-                    width: 28px;
-                    IconBtn {
-                        y: (parent.height - self.height) / 2;
-                        size: 28px;
-                        icon-size: 14px;
-                        icon: IconSet.Download;
-                        tooltip: Tr.file-save-again;
-                        clicked => { if (!root.held) { Logic.file-save(root.data.row-id); } }
-                    }
-                }
-            }
-            Rectangle {
-                width: root.data.file-saved && root.data.transfer-kind == 0 ? 0px
-                    : root.data.transfer-kind != 0 ? 28px + Theme.gap-xs + 28px
-                    : save-lbl.preferred-width + 2 * Theme.gap-sm;
-                // Save — or a turning ring while a transfer runs.
-                if root.data.transfer-kind == 0 && !root.data.file-saved : Rectangle {
-                    y: (parent.height - self.height) / 2;
-                    height: 28px;
-                    border-radius: Theme.radius-sm;
-                    background: save-t.has-hover ? Theme.hover : Theme.bg-tertiary;
-                    animate background { duration: 150ms; }
-                    Text {
-                        text: Tr.file-save;
-                        color: Theme.text-primary;
-                        font-size: Theme.font-sm;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                        horizontal-alignment: center;
-                    }
-                    save-t := TouchArea {
-                        enabled: !root.data.pending;
-                        mouse-cursor: pointer;
-                        clicked => { if (!root.held) { Logic.file-save(root.data.row-id); } }
-                    }
-                }
-                // A ring that fills with the percent: determinate,
-                // so it says how far, not just that something moves.
-                // The ✕ beside it stops the transfer.
-                if root.data.transfer-kind != 0 : ProgressRing {
-                    y: (parent.height - self.height) / 2;
-                    percent: root.data.transfer-pct;
-                }
-                if root.data.transfer-kind != 0 : IconBtn {
-                    x: 28px + Theme.gap-xs;
-                    y: (parent.height - self.height) / 2;
-                    size: 28px;
-                    icon-size: 14px;
-                    icon: IconSet.X;
-                    tooltip: Tr.file-cancel;
-                    clicked => { if (!root.held) { Logic.file-cancel(root.data.row-id); } }
-                }
-                // Measured off-screen so the slot keeps its width
-                // whichever face shows.
-                save-lbl := Text {
-                    text: Tr.file-save;
-                    font-size: Theme.font-sm;
-                    font-weight: 500;
-                    visible: false;
-                }
-            }
-        }
-        // A progress rail along the bottom edge.
-        if root.data.transfer-kind != 0 : Rectangle {
-            x: 0;
-            y: parent.height - 3px;
-            height: 3px;
-            width: parent.width * Math.clamp(root.data.transfer-pct, 0, 100) / 100;
-            background: Theme.accent-text;
-            animate width { duration: 150ms; }
-        }
-    }
-}
-
-component DayMarkerRow inherits Rectangle {
-    in property <ChatRow> data;
-    height: 34px;
-    HorizontalLayout {
-        padding-left: Theme.gap-sm;
-        padding-right: Theme.gap-sm;
-        spacing: Theme.gap-md;
-        Rectangle {
-            height: 1px;
-            y: (parent.height - 1px) / 2;
-            background: Theme.border;
-            horizontal-stretch: 1;
-        }
-        Rectangle {
-            // Never wider than the row: an unwrapped label's width is
-            // a *minimum* the ListView adopts as its viewport width,
-            // and that is a horizontal scrollbar.
-            width: Math.min(label.preferred-width + 2 * Theme.gap-md, root.width * 0.8);
-            height: 24px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 12px;
-            background: Theme.bg-secondary;
-            border-width: 1px;
-            border-color: Theme.border;
-            label := Text {
-                width: parent.width - 2 * Theme.gap-sm;
-                text: data.body;
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-        }
-        Rectangle {
-            height: 1px;
-            y: (parent.height - 1px) / 2;
-            background: Theme.border;
-            horizontal-stretch: 1;
-        }
-    }
-}
-
-component CodeRow inherits RowFrame {
-    top: root.head ? (root.cozy ? Theme.gap-sm : 4px) : 2px;
-    property <length> header-h: root.head ? Theme.chat-header : 0px;
-    property <length> left: root.bubble ? 12px : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
-    height: root.top + root.header-h + panel.height + 6px;
-    header-shown: root.head;
-    header-x: root.left;
-
-    VerticalLayout {
-        x: root.left;
-        y: root.top + root.header-h;
-        width: parent.width - root.left - Theme.gap-sm;
-        panel := Rectangle {
-            height: code.preferred-height + 2 * Theme.gap-sm;
-            background: Theme.surface;
-            border-radius: Theme.radius-md;
-            border-width: 1px;
-            border-color: Theme.border;
-            // Manually positioned (no layout) so long lines can't
-            // inflate ancestors; read-only TextInput keeps code
-            // selectable — the thing people copy most.
-            code := TextInput {
-                x: Theme.gap-sm;
-                y: Theme.gap-sm;
-                width: parent.width - 2 * Theme.gap-sm;
-                text: root.data.body;
-                read-only: true;
-                single-line: false;
-                wrap: word-wrap;
-                color: Theme.mono-text;
-                font-family: "monospace";
-                font-size: Theme.font-sm;
-                selection-background-color: Theme.accent;
-                selection-foreground-color: Theme.on-accent;
-                // A key on a read-only row: printable characters go
-                // to the composer (see Logic.type-through); the
-                // rest (⌘C, arrows) stays here for the selection.
-                key-pressed(ev) => {
-                    if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
-                        && ev.text != "") {
-                        if (Logic.type-through(ev.text)) { return accept; }
-                    }
-                    reject
-                }
-            }
-        }
-    }
-}
-
-component ImageRow inherits RowFrame {
-
-    // Fit within 360×280 like before, and never wider than the view.
-    property <length> avail: root.width - (root.bubble ? 24px
-        : (root.cozy ? Theme.chat-gutter : Theme.gap-sm) + Theme.gap-sm);
-    property <float> maxw: Math.min(360.0, avail / 1px);
-    property <float> scale: Math.min(1.0, Math.min(
-        maxw / Math.max(1.0, root.data.img-w),
-        280.0 / Math.max(1.0, root.data.img-h)));
-    property <length> disp-w: Math.max(1.0, root.data.img-w * scale) * 1px;
-    property <length> disp-h: Math.max(1.0, root.data.img-h * scale) * 1px;
-
-    top: root.head ? (root.cozy ? Theme.gap-sm : 4px) : 2px;
-    property <length> header-h: root.head ? Theme.chat-header : 0px;
-    property <length> left: root.mine ? root.width - root.disp-w - 12px
-        : root.bubble ? 12px : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
-    height: root.top + root.header-h + disp-h + 6px;
-    header-shown: root.head;
-    header-x: root.left;
-
-    VerticalLayout {
-        x: root.left;
-        y: root.top + root.header-h;
-        width: parent.width - root.left - Theme.gap-sm;
-        HorizontalLayout {
-            frame := Rectangle {
-                width: root.disp-w;
-                height: root.disp-h;
-                border-radius: Theme.radius-md;
-                background: Theme.surface;
-                clip: true;
-                // A playing GIF's frame, or the picture as the host
-                // decoded it for this row (only rows on screen are
-                // built, so only they hold pixels). One decoded while
-                // the row shows fades in over its empty frame; one
-                // already decoded is simply there.
-                Image {
-                    width: 100%;
-                    height: 100%;
-                    source: root.data.image.width > 0 ? root.data.image
-                        : Logic.chat-picture(root.data.row-id, root.data.image-rev);
-                    image-fit: contain;
-                    opacity: self.source.width > 0 ? 1 : 0;
-                    animate opacity { duration: 120ms; }
-                }
-                // On its way up: muted, with the ring, the percent
-                // and a ✕ over the picture (the file card's look).
-                if root.data.transfer-kind != 0 : Rectangle {
-                    background: #00000088;
-                    border-radius: Theme.radius-md;
-                    HorizontalLayout {
-                        alignment: center;
-                        spacing: Theme.gap-sm;
-                        VerticalLayout {
-                            alignment: center;
-                            HorizontalLayout {
-                                spacing: Theme.gap-sm;
-                                ProgressRing {
-                                    percent: root.data.transfer-pct;
-                                    track-color: #FFFFFF55;
-                                    ring-color: white;
-                                }
-                                Text {
-                                    text: Tr.file-uploading-pct + " " + root.data.transfer-pct + "%";
-                                    color: white;
-                                    font-size: Theme.font-sm;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-                                IconBtn {
-                                    size: 28px;
-                                    icon-size: 14px;
-                                    icon: IconSet.X;
-                                    tooltip: Tr.file-cancel;
-                                    clicked => { if (!root.held) { Logic.file-cancel(root.data.row-id); } }
-                                }
-                            }
-                        }
-                    }
-                }
-                it := TouchArea {
-                    enabled: root.data.transfer-kind == 0;
-                    mouse-cursor: pointer;
-                    // Not the release of a long press (its menu is open).
-                    clicked => { if (!root.held) { Logic.row-open-image(root.data.row-id); } }
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                            root.context-menu(self.absolute-position.x + self.mouse-x,
-                                self.absolute-position.y + self.mouse-y);
-                        }
-                    }
-                    changed has-hover => {
-                        if (root.data.is-gif) { Logic.gif-hover(root.data.row-id, self.has-hover); }
-                    }
-                }
-            }
-            Rectangle { }   // left-align the image
-        }
-    }
-}
-
-// ── Composer + history ──────────────────────────────────────────────────
-
-component ComposerField inherits Rectangle {
-    in-out property <string> text <=> input.text;
-    /// A right-click anywhere on the field (the input ignores the
-    /// button; the Flickable only intercepts the left one).
-    callback context(x: length, y: length);
-    // UTF-8 byte offsets, the unit set-selection-offsets consumes —
-    // forwarded to the host for cursor-relative edits.
-    out property <int> cursor-offset <=> input.cursor-position-byte-offset;
-    out property <int> anchor-offset <=> input.anchor-position-byte-offset;
-    callback edited;
-    out property <bool> input-focused: input.has-focus;
-    public function focus-input() { input.focus(); }
-    public function set-cursor(pos: int) { input.set-selection-offsets(pos, pos); }
-    public function select-all() { input.select-all(); }
-    /// Android: the word the keyboard is still composing is shown in
-    /// the field but is not in `text` until the keyboard commits it —
-    /// on a space or punctuation, not on Enter or the send button, so a
-    /// message sent mid-word went out without it and the word stayed
-    /// behind (users: "it won't send until I type a space"). Slint
-    /// commits the composition when the field loses focus; losing it
-    /// and taking it straight back does that and keeps the keyboard.
-    /// Elsewhere a composition is the IME's to finish (desktop IMEs
-    /// commit before Enter reaches us).
-    public function commit-composition() {
-        if (Platform.os == OperatingSystemType.android && input.preedit-text != "") {
-            input.clear-focus();
-            input.focus();
-        }
-    }
-
-    // Grows with the draft like Discord: one line at rest, up to ~5
-    // lines, then scrolls internally with the caret kept visible.
-    // Wrapping means content pressure is vertical only, and the
-    // explicit clamp caps it — nothing can inflate the composer row
-    // sideways (Enter/Shift+Enter routing lives in the enclosing
-    // FocusScope's capture handler).
-    height: clamp(input.preferred-height + 16px, 40px, 124px);
-    min-width: 120px;
-    border-radius: Theme.radius-md;
-    background: Theme.surface;
-    border-width: 1px;
-    // The focus cue must reach 3:1: the accent itself is 2.35–2.89:1
-    // on the field's ground, its text tone 4.86–5.98:1.
-    border-color: input.has-focus ? Theme.accent-text : Theme.border;
-    animate border-color { duration: 150ms; }
-
-    in property <string> placeholder;
-    TouchArea {
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                root.context(self.absolute-position.x + self.mouse-x,
-                    self.absolute-position.y + self.mouse-y);
-            }
-        }
-    }
-    // The hint for an empty draft: the room, or the person.
-    // (Not over a first word the keyboard is still composing.)
-    if root.placeholder != "" && input.text == "" && input.preedit-text == "" : Text {
-        x: Theme.gap-md;
-        y: 0;
-        height: parent.height;
-        text: root.placeholder;
-        color: Theme.text-muted;
-        font-size: Theme.font-body;
-        vertical-alignment: center;
-    }
-
-    fl := Flickable {
-        x: Theme.gap-md;
-        y: 8px;
-        width: parent.width - 2 * Theme.gap-md;
-        height: parent.height - 16px;
-        content-height: max(self.height, input.preferred-height);
-        input := TextInput {
-            width: fl.width;
-            // Fill the field when the draft fits so a single line
-            // centers vertically; taller drafts take their natural
-            // height and scroll.
-            height: max(fl.height, self.preferred-height);
-            vertical-alignment: center;
-            single-line: false;
-            wrap: word-wrap;
-            font-size: Theme.font-body;
-            color: Theme.text-primary;
-            // Slint draws a composing word with the selection colours,
-            // so on Android every word looked selected while typed;
-            // plain text instead until the keyboard commits it.
-            selection-background-color: self.preedit-text != "" ? transparent : Theme.accent;
-            selection-foreground-color: self.preedit-text != "" ? Theme.text-primary : Theme.on-accent;
-            edited => { root.edited(); }
-            cursor-position-changed(pos) => {
-                if (pos.y + fl.content-y < 0px) {
-                    fl.content-y = -pos.y;
-                } else if (pos.y + fl.content-y + 20px > fl.height) {
-                    fl.content-y = fl.height - pos.y - 20px;
-                }
-            }
-        }
-    }
-}
-
-// The narrow layout's way back to the list (ANDROID-SPEC.md D26): an
-// arrow, and how many unread messages wait in the other conversations
-// (every DM's, plus General's while a DM is open) — the list is where
-// they are, and from here nothing else would say so.
-component NavBack inherits Rectangle {
-    callback clicked;
-    property <int> elsewhere: State.dm-unread-total
-        + (State.active-dm >= 0 ? State.general-unread : 0);
-    // Finger-sized on a touch host (review 2026-10, P3-18).
-    width: State.touch-host ? 40px : 32px;
-    height: self.width;
-    IconBtn {
-        size: parent.width;
-        icon-size: 20px;
-        icon: IconSet.ArrowLeft;
-        idle-color: Theme.text-primary;
-        clicked => { root.clicked(); }
-    }
-    // Centred on the arrow's top-right corner.
-    if root.elsewhere > 0 : Rectangle {
-        x: 26px - self.width / 2;
-        y: 6px - self.height / 2;
-        width: Math.max(self.height, count.preferred-width + 10px);
-        height: 18px;
-        border-radius: 9px;
-        background: Theme.accent;
-        border-width: 2px;
-        border-color: Theme.bg-secondary;
-        count := Text {
-            text: root.elsewhere > 99 ? "99+" : "\{root.elsewhere}";
-            color: Theme.on-accent;
-            font-size: Theme.font-xs;
-            font-weight: 700;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-        }
-    }
-}
-
-// A header's trailing icon button (clear the view; General's
-// activity toggle), centered in the header's height.
-component HeaderBtn inherits Rectangle {
-    in property <Icon> icon;
-    in property <string> tooltip;
-    callback clicked;
-    width: State.touch-host ? 40px : 32px;
-    IconBtn {
-        y: (parent.height - self.height) / 2;
-        size: parent.width;
-        icon-size: 18px;
-        icon: root.icon;
-        tooltip: root.tooltip;
-        tooltip-below: true;
-        clicked => { root.clicked(); }
-    }
+/// What the next look at the laid-out rows is for (`ChatPane.probe`).
+enum Probe {
+    /// Only whether the reader is still at the end.
+    settle,
+    /// Put the ring on the row at the edge that was paged to.
+    place,
+    /// Open the menu of the row with the ring.
+    menu,
 }
 
 export component ChatPane inherits Rectangle {
@@ -943,11 +42,16 @@ export component ChatPane inherits Rectangle {
     /// The pane is on screen. Off (a page over it, the window in the
     /// tray or minimized, a phone app in the background) a follow owed
     /// waits, and is done when the pane is back: it ran 8 to 90 frames
-    /// a message whether or not anyone saw it (review 2026-10, P1-3).
+    /// a message whether or not anyone saw it.
     in property <bool> drawn: true;
-    /// The pane's ground: a step lighter beside Channel view or the
-    /// channel list, so its edge reads (1.5); the window's in Messages.
-    in property <brush> ground: Theme.bg-primary;
+    in property <brush> ground: Theme.ground;
+    /// The header reaches the window's left or right edge: where the
+    /// system's or the app's own window buttons go.
+    in property <bool> starts-window: false;
+    in property <bool> ends-window: false;
+    /// The server's chat stands over the channel list (a narrow window):
+    /// its header leads back (`Logic.chat-back`).
+    in property <bool> over-list: false;
     background: root.ground;
 
     public function scroll-to-end() {
@@ -960,13 +64,32 @@ export component ChatPane inherits Rectangle {
         root.follow-pending = true;
         root.scroll-to-end();
     }
+    /// The two buttons that lead there are gone once it is there.
+    function to-newest() {
+        root.pin-to-bottom();
+        if (FocusRing.shown) { history.focus(); }
+    }
     /// Whether new rows are followed (the reader is at the newest).
     public pure function following() -> bool { return root.stick-to-bottom; }
     /// How far the view is from the newest row (0 at the bottom).
     public pure function bottom-gap() -> length { return list.gap(); }
-    public function focus-composer() { input.focus-input(); }
-    public pure function composer-focused() -> bool { return input.input-focused; }
-    public function composer-set-cursor(pos: int) { input.set-cursor(pos); }
+    /// The keyboard to the history: F6 from the rest of the window.
+    public function focus-history() { history.focus(); }
+    /// Give the keyboard back after a menu, a dialog or a page: to the
+    /// history when it was taken from there, else to the composer.
+    public function focus-composer() {
+        if (root.back-to-history) {
+            root.back-to-history = false;
+            history.focus();
+        } else {
+            composer.focus-input();
+            root.back-to-history = false;
+        }
+    }
+    /// The history opened what closes now.
+    public pure function owes-history() -> bool { return root.back-to-history; }
+    public pure function composer-focused() -> bool { return composer.focused; }
+    public function composer-set-cursor(pos: int) { composer.set-cursor(pos); }
     /// The host appended rows to the conversation on screen. A reader
     /// stuck to the bottom follows them (on the layout pass that
     /// measures them: a scroll-to-end right after a push reads the old
@@ -1069,762 +192,510 @@ export component ChatPane inherits Rectangle {
         }
     }
 
-    col := VerticalLayout {
-        padding: Theme.gap-md;
-        spacing: Theme.gap-sm;
+    // ── The keyboard in the history ────────────────────────────────
+    // One Tab stop with a ring that moves over the rows. A key moves the
+    // list as the reader's hand does (`reader-moves`), so it holds or
+    // lets go of the end by the same rules. What depends on where the
+    // rows are is asked of them two frames later, once they are laid
+    // out: `probe` counts those frames and rests at 0.
+    private property <bool> back-to-history: false;
+    private property <int> probe: 0;
+    private property <Probe> probe-for: Probe.settle;
+    /// Where in the list the ring goes after a page: near its top going
+    /// up, near its bottom going down.
+    private property <length> probe-y;
+    /// The row with the ring is in view, if only in part: its menu opens
+    /// there. If it is not, it is brought into view and asked once more.
+    private property <bool> probe-met;
+    private property <bool> probe-again;
 
-        // ── Conversation header (spec §6): where you are. General
-        // says so too (the `#`, and how many are here); a DM has the
-        // person, a way back, and on a memory-mode server the fact
-        // that nothing is kept.
-        if State.active-dm < 0 : Rectangle {
-            height: general-head.preferred-height + 2 * Theme.gap-sm;
-            border-radius: Theme.radius-sm;
-            background: Theme.bg-secondary;
-            general-head := HorizontalLayout {
-                padding-left: Theme.gap-sm;
-                padding-right: Theme.gap-sm;
-                spacing: Theme.gap-sm;
-                // The same slot the DM header's back button takes, so
-                // the title sits at one x in both. Narrow: the way back
-                // to the list instead.
-                // Slid in over another page (narrow): back to it.
-                // Otherwise (1.5) the arrow hides the chat, as Chat on
-                // the rail does.
-                if root.narrow && State.narrow-chat-open : NavBack {
-                    clicked => { State.narrow-chat-open = false; }
-                }
-                if !root.narrow || !State.narrow-chat-open : Rectangle {
-                    width: State.touch-host ? 40px : 32px;
-                    IconBtn {
-                        y: (parent.height - self.height) / 2;
-                        size: parent.width;
-                        icon-size: 18px;
-                        icon: IconSet.ArrowLeft;
-                        idle-color: Theme.text-primary;
-                        tooltip: Tr.chat-hide;
-                        tooltip-below: true;
-                        clicked => { Logic.chat-back(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 1px;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: Tr.dm-general;
-                        color: Theme.text-primary;
-                        font-size: Theme.font-body;
-                        font-weight: 600;
-                        overflow: elide;
-                    }
-                    // The server's greeting (it used to be a chat line
-                    // on every login), then who is here.
-                    if State.greeting != "" : Text {
-                        text: State.greeting;
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-sm;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: State.users-count-label;
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        overflow: elide;
-                    }
-                }
-                // Clear the view, then flip between what was said and
-                // who came and went (the page; the bubble to go back).
-                HorizontalLayout {
-                    spacing: 2px;
-                    HeaderBtn {
-                        icon: IconSet.BrushCleaning;
-                        tooltip: Tr.chat-clear-tooltip;
-                        clicked => { Logic.clear-chat(); }
-                    }
-                    HeaderBtn {
-                        icon: State.activity-open ? IconSet.MessageCircle : IconSet.FileText;
-                        tooltip: State.activity-open ? Tr.activity-hide : Tr.activity-show;
-                        clicked => { Logic.general-view(!State.activity-open); }
-                    }
-                }
+    function look(what: Probe) {
+        root.probe-for = what;
+        root.probe = 1;
+    }
+    /// Bring a row into view, and the keyboard with it.
+    function show-row(index: int) {
+        if (!history.has-focus) { history.focus(); }
+        if (index >= State.chat.length - 1) {
+            if (!root.stick-to-bottom) { root.pin-to-bottom(); }
+            return;
+        }
+        root.reader-moves();
+        list.ensure-row-visible(index, ScrollBehavior.instant);
+        root.look(Probe.settle);
+    }
+    function page(up: bool) {
+        // A line or two stay in view, to read on from.
+        let step = list.visible-height - 2 * root.line;
+        root.reader-moves();
+        if (up) {
+            list.content-y = Math.min(0px, list.content-y + step);
+            root.probe-y = Theme.gap-xl;
+        } else {
+            list.content-y = Math.max(-Math.max(0px, list.content-height - list.visible-height),
+                list.content-y - step);
+            root.probe-y = list.visible-height - Theme.gap-xl;
+        }
+        root.look(Probe.place);
+    }
+    /// A row folds or unfolds, `by` that much. Its top stays where it is
+    /// while it is in view; a row put away from its end keeps what is
+    /// under it still instead. Shown whole, a row grows past the end, so
+    /// the end is let go: following it would take the text away from
+    /// under the reader.
+    function fold-row(top: length, on: bool, by: length) {
+        root.reader-moves();
+        if (on) {
+            root.let-go();
+        } else if (top < 0px) {
+            list.content-y = Math.min(0px, list.content-y + by);
+        }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.probe > 0;
+        triggered => {
+            if (root.probe == 1 && list.gap() > 48px) { root.let-go(); }
+            if (root.probe >= 3 && root.probe-for == Probe.menu && !root.probe-met && root.probe-again) {
+                root.show-row(history.current);
+                root.probe-again = false;
+                root.look(Probe.menu);
+            } else {
+                root.probe = root.probe >= 3 ? 0 : root.probe + 1;
             }
         }
-        // A DM: the person — their picture, name and where they are —
-        // the way back to the inbox on a phone (wide, it is beside).
-        if State.active-dm >= 0 : dm-box := Rectangle {
-            property <DmRow> who: State.dms[State.active-dm];
-            height: dm-head.preferred-height + 2 * Theme.gap-sm;
-            border-radius: Theme.radius-sm;
-            background: Theme.bg-secondary;
-            dm-head := HorizontalLayout {
-                padding-left: Theme.gap-sm;
-                padding-right: Theme.gap-xs;
-                spacing: Theme.gap-sm;
-                if root.narrow : NavBack {
-                    clicked => { State.narrow-chat-open = false; }
+    }
+    // A fold asked of a row that is not in view is nobody's to do.
+    Timer {
+        interval: 100ms;
+        running: State.fold-row >= 0;
+        triggered => { State.fold-row = -1; }
+    }
+
+    /// Twelve lines of a message, and of a code block: what a fold
+    /// leaves. Measured together, since a line's own height is rounded.
+    private property <string> twelve: "X\nX\nX\nX\nX\nX\nX\nX\nX\nX\nX\nX";
+    private property <length> line: message-ruler.preferred-height / 12;
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        message-ruler := Text { text: root.twelve; font-size: Theme.message; }
+        code-ruler := Text { text: root.twelve; font-size: Theme.small; font-family: "monospace"; }
+    }
+
+    FocusScope {
+        // Only listens: the keyboard passes through it.
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Tab || ev.text == Key.Backtab) { RowTexts.live = false; }
+            reject
+        }
+        VerticalLayout {
+            // ── Where you are ──────────────────────────────────────
+            head := ViewHeader {
+                property <bool> dm: State.active-dm >= 0;
+                property <DmRow> who: State.dms[State.active-dm];
+                // Slid in over another page (narrow): back to it.
+                property <bool> to-list: root.narrow && (self.dm || State.narrow-chat-open);
+                starts-window: root.starts-window;
+                ends-window: root.ends-window;
+                title: self.dm ? State.conv-name : Tr.chat;
+                context: self.dm ? (self.who.status != "" ? self.who.status
+                        : State.server-persistent ? Tr.dm-direct-message : Tr.dm-note-memory)
+                    : State.greeting;
+                person: self.dm && !self.who.admin;
+                picture: self.who.avatar;
+                has-picture: self.who.has-avatar;
+                initial: self.who.initial;
+                tint: self.who.tile-tint;
+                can-go-back: self.to-list || (!self.dm && root.over-list);
+                back-name: Tr.back;
+                // The other conversations' unread: the list is where
+                // they are, and from here nothing else would say so.
+                back-count: self.to-list ? State.dm-unread-total + (self.dm ? State.general-unread : 0) : 0;
+                back => {
+                    if (self.to-list) { State.narrow-chat-open = false; }
+                    else { Logic.chat-back(); }
                 }
-                if !dm-box.who.admin : Rectangle {
-                    width: 36px;
-                    AvatarTile {
-                        y: (parent.height - self.height) / 2;
-                        source: dm-box.who.avatar;
-                        has-image: dm-box.who.has-avatar;
-                        initial: dm-box.who.initial;
-                        tint: dm-box.who.tile-tint;
-                        side: 36px;
-                        corner: 18px;
-                        ring: false;
-                        ring-room: false;
-                    }
-                }
-                if dm-box.who.admin : Rectangle {
-                    width: 36px;
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 36px;
-                        height: 36px;
-                        border-radius: 10px;
-                        background: Theme.border;
-                        IconDisplay {
-                            icon: IconSet.Server;
-                            size: 18px;
-                            stroke: Theme.text-primary;
-                        }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 1px;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: State.conv-name;
-                        color: Theme.text-primary;
-                        font-size: Theme.font-md;
-                        font-weight: 600;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: dm-box.who.status != "" ? dm-box.who.status
-                            : State.server-persistent ? Tr.dm-direct-message : Tr.dm-note-memory;
-                        color: dm-box.who.status != "" ? Theme.success : Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        overflow: elide;
-                    }
-                }
-                HeaderBtn {
+                ToolIcon {
                     icon: IconSet.BrushCleaning;
-                    tooltip: Tr.chat-clear-tooltip;
+                    name: Tr.chat-clear;
+                    description: Tr.chat-clear-hint;
+                    tip: Tr.chat-clear-hint;
+                    tip-below: true;
                     clicked => { Logic.clear-chat(); }
                 }
-            }
-        }
-
-        // Standing notice on a memory-mode server (spec §1.1): what
-        // is decided here lasts until the server restarts.
-        if !State.server-persistent : Rectangle {
-            height: banner.preferred-height + 2 * Theme.gap-sm;
-            border-radius: Theme.radius-sm;
-            background: Theme.warning.with-alpha(0.12);
-            border-width: 1px;
-            border-color: Theme.warning.with-alpha(0.5);
-            HorizontalLayout {
-                padding-left: Theme.gap-md;
-                padding-right: Theme.gap-md;
-                spacing: Theme.gap-sm;
-                Rectangle {
-                    width: 14px;
-                    IconDisplay {
-                        icon: IconSet.TriangleAlert;
-                        size: 14px;
-                        stroke: Theme.warning;
-                    }
+                // Between what was said and who came and went.
+                if !head.dm : ToolIcon {
+                    icon: State.activity-open ? IconSet.MessageCircle : IconSet.FileText;
+                    name: State.activity-open ? Tr.activity-hide : Tr.activity-show;
+                    tip-below: true;
+                    clicked => { Logic.general-view(!State.activity-open); }
                 }
-                banner := Text {
+            }
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: Theme.gap-md;
+                padding-top: Theme.gap-xs;
+                spacing: Theme.gap-sm;
+
+                // On a memory-mode server (spec §1.1) what is decided
+                // here lasts until it restarts.
+                if !State.server-persistent : Banner {
+                    icon: IconSet.TriangleAlert;
+                    tone: Theme.caution;
                     text: Tr.banner-not-persistent;
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                    horizontal-stretch: 1;
                 }
-            }
-        }
 
-        // "Load earlier": appears once the reader reaches the top and
-        // the server said older pages exist; the page is put in front.
-        if State.history-more && !State.activity-open && list.content-y >= -2px : Rectangle {
-            height: 28px;
-            border-radius: Theme.radius-sm;
-            background: le.has-hover && !State.history-loading ? Theme.hover : transparent;
-            animate background { duration: 150ms; }
-            HorizontalLayout {
-                alignment: center;
-                spacing: Theme.gap-xs;
-                Rectangle {
-                    width: 14px;
-                    IconDisplay {
-                        icon: State.history-loading ? IconSet.LoaderCircle : IconSet.History;
-                        size: 14px;
-                        stroke: Theme.text-secondary;
-                    }
-                }
-                Text {
-                    text: State.history-loading ? Tr.chat-loading : Tr.chat-load-earlier;
-                    color: State.history-loading ? Theme.text-muted : Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    vertical-alignment: center;
-                }
-            }
-            le := TouchArea {
-                enabled: !State.history-loading;
-                mouse-cursor: pointer;
-                clicked => { Logic.load-earlier(); }
-            }
-        }
-
-        // The history, and over an empty one a word on what this place
-        // is and what to do (the composer is right below).
-        list-box := Rectangle {
-            vertical-stretch: 1;
-            // The general chat's replay after a connect lands out of
-            // sight, then shows at once, at its newest message.
-            property <bool> settling: State.chat-settling && State.active-dm < 0 && !State.activity-open;
-            list := ListView {
-                width: 100%;
-                height: 100%;
-                opacity: list-box.settling ? 0 : 1;
-                animate opacity { duration: 150ms; }
-                // Rows wrap to the pane, never widen it: a bubble
-                // measures its text's natural width, and that width
-                // must not become the list's (a horizontal scrollbar).
-                content-width: self.visible-width;
-                // The app compiles with Slint's default widget style, fluent, on
-                // every target — and fluent's ScrollView never pans on a drag
-                // (a mouse drag selects). A finger has nothing else to scroll
-                // with, so a touch host turns panning on (ANDROID-SPEC.md D27).
-                mouse-drag-pan-enabled: State.touch-host;
-                // Stick and let go: see the notes at the top of
-                // ChatPane. `gap` is how far the viewport's bottom is
-                // from the end of the content (0 at the bottom; real
-                // pixels near it, where the last rows are laid out).
-                private property <length> last-content-y;
-                pure function gap() -> length {
-                    self.content-height - self.visible-height + self.content-y
-                }
-                // The stock scrollbar moves the list on a wheel or its
-                // arrows without reporting `scrolled`; ours (below)
-                // does.
-                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                scrolled => { root.reader-moves(); }
-                changed content-y => {
-                    if (self.gap() <= 2px) {
-                        root.hold-bottom();
-                    } else if (root.user-scrolling) {
-                        if (self.content-y > self.last-content-y + 0.25px) {
-                            root.let-go();
-                        } else if (self.content-y < self.last-content-y - 0.25px
-                            && self.gap() <= 48px) {
-                            // Wheeled down to within a step of the end:
-                            // the last rows' estimate can leave it a few
-                            // px short. Hold; the follow closes the gap.
-                            root.hold-bottom();
-                        }
-                    }
-                    // Anything else is the list re-estimating, or our
-                    // own follow: never a reason to let go.
-                    self.last-content-y = self.content-y;
-                }
-                changed content-height => {
-                    if (root.stick-to-bottom && !root.user-scrolling) { root.follow-pending = true; }
-                }
-                changed visible-height => {
-                    if (root.stick-to-bottom && !root.user-scrolling) {
-                        root.scroll-to-end();
-                        root.follow-pending = true;
-                    }
-                }
-                for row[i] in State.chat : Rectangle {
-                    // One delegate per row, hosting only the matching kind.
-                    // `if`, not `visible`: an invisible instance still
-                    // hands the ListView its minimum width, and a day
-                    // marker's pill sized to a message body was a
-                    // horizontal scrollbar. ListView virtualizes, so only
-                    // on-screen rows exist.
-                    height: cell.preferred-height;
-                    // Dragging across messages picks them (ChatSelect):
-                    // the row under the pressed pointer is its end.
-                    property <bool> under: ChatSelect.pressed
-                        && ChatSelect.pointer-x >= self.absolute-position.x
-                        && ChatSelect.pointer-x < self.absolute-position.x + self.width
-                        && ChatSelect.pointer-y >= self.absolute-position.y
-                        && ChatSelect.pointer-y < self.absolute-position.y + self.height;
-                    changed under => {
-                        if (self.under) {
-                            if (ChatSelect.anchor < 0) {
-                                ChatSelect.anchor = i;
-                            }
-                            ChatSelect.focus = i;
-                            if (i != ChatSelect.anchor) {
-                                ChatSelect.active = true;
-                            }
-                        }
-                    }
-                    // Picked: a message or code block between the ends.
-                    property <bool> picked: ChatSelect.active && (row.kind == 0 || row.kind == 3)
-                        && !row.deleted
-                        && i >= Math.min(ChatSelect.anchor, ChatSelect.focus)
-                        && i <= Math.max(ChatSelect.anchor, ChatSelect.focus);
-                    background: self.picked ? Theme.accent.with-alpha(0.22) : transparent;
-                    cell := VerticalLayout {
-                        if row.kind == 0 : MessageRow {
-                            data: row;
-                            select-mode: State.selecting-row == row.row-id;
-                            select-requested(on) => { State.selecting-row = on ? row.row-id : -1; }
-                        }
-                        if row.kind == 1 : SystemRow { data: row; }
-                        if row.kind == 2 : ImageRow { data: row; }
-                        if row.kind == 3 : CodeRow { data: row; }
-                        if row.kind == 4 : DayMarkerRow { data: row; }
-                        if row.kind == 5 : FileRow { data: row; }
-                    }
-                }
-            }
-            // The list's scrollbar, in place of the ListView's own:
-            // the stock one's look (a thin thumb that widens under the
-            // pointer), but every move it makes is the reader's. A
-            // wheel over it is not taken here: it falls through to the
-            // list, which scrolls and says so.
-            if !list-box.settling && list.content-height > list.visible-height + 1px : bar := Rectangle {
-                x: list.x + list.width - self.width;
-                y: list.y;
-                width: 14px;
-                height: list.height;
-                property <length> range: list.content-height - list.visible-height;
-                property <length> track: self.height - 8px;
-                property <length> thumb-h: Math.min(self.track,
-                    Math.max(24px, self.track * (list.visible-height / list.content-height)));
-                property <bool> hot: bar-touch.has-hover || bar-touch.pressed;
-                Rectangle {
-                    width: bar.hot ? 6px : 3px;
-                    height: bar.thumb-h;
-                    x: parent.width - self.width - 4px;
-                    y: 4px + (bar.track - self.height)
-                        * Math.clamp(-list.content-y / Math.max(1px, bar.range), 0, 1);
-                    border-radius: self.width / 2;
-                    background: bar.hot ? Theme.text-muted : Theme.border;
-                    animate width { duration: 150ms; easing: ease-out; }
-                    animate background { duration: 150ms; }
-                }
-                bar-touch := TouchArea {
-                    mouse-cursor: default;
-                    // Where the drag started, re-based when the range
-                    // moves under it (the list re-estimating as rows
-                    // are laid out), like the stock one.
-                    property <length> start-y;
-                    property <length> start-value;
-                    property <length> start-range;
-                    function rebase() {
-                        self.start-y = self.mouse-y;
-                        self.start-value = -list.content-y;
-                        self.start-range = bar.range;
-                    }
-                    pointer-event(e) => {
-                        if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
-                            self.rebase();
-                        }
-                    }
-                    moved => {
-                        if (self.pressed) {
-                            if (self.start-range != bar.range) { self.rebase(); }
-                            root.reader-moves();
-                            list.content-y = -Math.clamp(self.start-value
-                                + (self.mouse-y - self.start-y)
-                                    * (bar.range / Math.max(1px, bar.track - bar.thumb-h)),
-                                0px, bar.range);
-                        }
-                    }
-                }
-            }
-            if list-box.settling : VerticalLayout {
-                alignment: center;
-                spacing: Theme.gap-sm;
-                HorizontalLayout {
+                // Appears once the reader reaches the top and the
+                // server said older pages exist; the page is put in
+                // front.
+                if State.history-more && !State.activity-open && list.content-y >= -2px : HorizontalLayout {
                     alignment: center;
-                    Spinner { size: 24px; }
-                }
-                Text {
-                    text: Tr.chat-loading;
-                    color: Theme.text-muted;
-                    font-size: Theme.font-sm;
-                    horizontal-alignment: center;
-                }
-            }
-            if State.chat.length == 0 && !list-box.settling
-                && (State.activity-open || (!State.history-more && !State.history-loading)) : VerticalLayout {
-                alignment: center;
-                padding: Theme.gap-xl;
-                spacing: Theme.gap-xs;
-                Text {
-                    text: State.activity-open ? Tr.activity-empty-title : Tr.chat-empty-title;
-                    color: Theme.text-primary;
-                    font-size: Theme.font-md;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: State.activity-open ? Tr.activity-empty
-                        : State.active-dm >= 0 ? Tr.chat-empty-dm : Tr.chat-empty-general;
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-body;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-            }
-        }
-
-        // Editing one of our messages: say so, and give Escape a
-        // visible way out.
-        if State.editing : Rectangle {
-            height: State.touch-host ? 44px : 26px;
-            border-radius: Theme.radius-sm;
-            background: Theme.bg-secondary;
-            HorizontalLayout {
-                padding-left: Theme.gap-sm;
-                padding-right: 2px;
-                spacing: Theme.gap-xs;
-                Rectangle {
-                    width: 14px;
-                    IconDisplay {
-                        icon: IconSet.Pencil;
-                        size: 14px;
-                        stroke: Theme.accent;
-                    }
-                }
-                Text {
-                    text: Tr.chat-editing;
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-                IconBtn {
-                    // Finger-sized on a touch host (review 2026-10,
-                    // P3-18); the bar grows with it.
-                    size: State.touch-host ? 40px : 22px;
-                    icon-size: 14px;
-                    icon: IconSet.X;
-                    clicked => { Logic.edit-cancel(); }
-                }
-            }
-        }
-
-        // Composer. The extra top padding keeps the newest message
-        // clear of the field.
-        HorizontalLayout {
-            padding-top: Theme.gap-sm;
-            spacing: Theme.gap-sm;
-            emoji-btn := IconBtn {
-                icon: IconSet.Smile;
-                tooltip: Tr.chat-emoji-tooltip;
-                clicked => { emoji-pop.show(); }
-            }
-            IconBtn {
-                icon: IconSet.Paperclip;
-                tooltip: Tr.chat-attach-tooltip;
-                clicked => { Logic.attach-image(); }
-            }
-            // capture-key-pressed runs BEFORE the focused TextInput:
-            // Enter sends (Shift+Enter falls through and inserts the
-            // newline — the input is multi-line now), and Ctrl/Cmd+V
-            // reaches the host's paste chain (copied file → native
-            // PNG → toolkit image → text) instead of the plain
-            // text-only default. Everything else falls through.
-            paste-scope := FocusScope {
-                horizontal-stretch: 1;
-                // A FocusScope is not a layout, so it doesn't report
-                // the field's grown height to the row —
-                // without this the row stays 40px and the field spills
-                // past the window bottom. With it, the row grows and
-                // the history shrinks: the composer expands upward.
-                height: input.height;
-                capture-key-pressed(ev) => {
-                    if (ev.text == Key.Return && !ev.modifiers.shift) {
-                        input.commit-composition();
-                        Logic.send-message();
-                        return accept;
-                    }
-                    if (ev.text == Key.Escape && State.editing) {
-                        Logic.edit-cancel();
-                        return accept;
-                    }
-                    // Deterministic Shift+Enter: splice the newline
-                    // ourselves (platforms disagree on whether a
-                    // shifted Return reaches the TextInput's insert
-                    // path).
-                    if (ev.text == Key.Return && ev.modifiers.shift) {
-                        Logic.composer-newline(input.cursor-offset, input.anchor-offset);
-                        return accept;
-                    }
-                    // Select all, explicitly: ⌘A on macOS (Slint reports
-                    // ⌘ as `control` there) and Ctrl+A elsewhere. Handled
-                    // here rather than left to the input so it cannot
-                    // depend on which shortcut table the input consults.
-                    if (ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
-                        && (ev.text == "a" || ev.text == "A")) {
-                        input.select-all();
-                        return accept;
-                    }
-                    // macOS line navigation (Ctrl+A / Ctrl+E, like
-                    // every NSTextView). Slint swaps Apple modifiers —
-                    // Cmd arrives as `control`, the physical Ctrl key
-                    // as `meta` — so the physical-Ctrl test is `meta`.
-                    // The key's text under Ctrl may be the control
-                    // character rather than the letter, hence both.
-                    if (Platform.os == OperatingSystemType.macos
-                        && ev.modifiers.meta && !ev.modifiers.control
-                        && (ev.text == "a" || ev.text == "A" || ev.text == "\u{1}")) {
-                        Logic.composer-line-edge(input.cursor-offset, false);
-                        return accept;
-                    }
-                    if (Platform.os == OperatingSystemType.macos
-                        && ev.modifiers.meta && !ev.modifiers.control
-                        && (ev.text == "e" || ev.text == "E" || ev.text == "\u{5}")) {
-                        Logic.composer-line-edge(input.cursor-offset, true);
-                        return accept;
-                    }
-                    // ⌘← / ⌘→ to the line edges, ⌘↑ / ⌘↓ to the start
-                    // and end of the draft, as in every macOS text view.
-                    if (Platform.os == OperatingSystemType.macos
-                        && ev.modifiers.control && !ev.modifiers.meta) {
-                        if (ev.text == Key.LeftArrow) {
-                            Logic.composer-line-edge(input.cursor-offset, false);
-                            return accept;
-                        }
-                        if (ev.text == Key.RightArrow) {
-                            Logic.composer-line-edge(input.cursor-offset, true);
-                            return accept;
-                        }
-                        if (ev.text == Key.UpArrow) {
-                            input.set-cursor(0);
-                            return accept;
-                        }
-                        if (ev.text == Key.DownArrow) {
-                            Logic.composer-doc-end();
-                            return accept;
+                    Btn {
+                        kind: BtnKind.flat;
+                        small: true;
+                        has-icon: true;
+                        icon: State.history-loading ? IconSet.LoaderCircle : IconSet.History;
+                        text: State.history-loading ? Tr.loading : Tr.chat-load-earlier;
+                        enabled: !State.history-loading;
+                        clicked => {
+                            Logic.load-earlier();
+                            // It goes away while the page loads.
+                            if (FocusRing.shown) { history.focus(); }
                         }
                     }
-                    if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "v" || ev.text == "V")) {
-                        Logic.paste-rich();
-                        return accept;
-                    }
-                    reject
                 }
-                input := ComposerField {
-                    placeholder: State.active-dm >= 0
-                        ? Tr.chat-placeholder-dm + " " + State.conv-name
-                        : "";
-                    text <=> State.draft;
-                    edited => { Logic.draft-edited(); }
-                    context(x, y) => {
-                        Logic.composer-context(x, y, input.cursor-offset, input.anchor-offset);
-                    }
-                }
-            }
-            // Narrow: only once the limit is near — on a phone the
-            // field needs the room more.
-            if !root.narrow || State.draft.character-count > State.max-chars - 50 : Text {
-                width: 52px;
-                text: "\{State.draft.character-count}/\{State.max-chars}";
-                color: State.draft.character-count > State.max-chars - 20
-                    ? Theme.warning : Theme.text-muted;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-            }
-            send-btn := Rectangle {
-                width: 44px;
-                height: 40px;
-                border-radius: Theme.radius-md;
-                background: st.has-hover ? Theme.accent-hover : Theme.accent;
-                animate background { duration: 150ms; }
-                IconDisplay {
-                    icon: IconSet.Send;
-                    size: 18px;
-                    stroke: Theme.on-accent;
-                }
-                st := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        input.commit-composition();
-                        Logic.send-message();
-                    }
-                }
-            }
-        }
-    }
 
-    // ── Unseen messages, and the way to them ───────────────────────
-    // Scrolled up while messages arrived: how many, centered at the
-    // jump button's height, just above the composer (the host counts them, `State.chat-new-*`;
-    // being back at the bottom zeroes it). Either goes to the newest.
-    if State.chat-new-count > 0 && !root.stick-to-bottom : Rectangle {
-        height: 28px;
-        width: new-row.preferred-width + 2 * Theme.gap-md;
-        x: col.x + list-box.x + (list-box.width - self.width) / 2;
-        y: col.y + list-box.y + list-box.height - Theme.gap-xs - 18px - self.height / 2;
-        border-radius: 14px;
-        background: nt.has-hover ? Theme.accent.brighter(10%) : Theme.accent;
-        drop-shadow-blur: 6px;
-        drop-shadow-color: #00000055;
-        animate background { duration: 150ms; }
-        new-row := HorizontalLayout {
-            alignment: center;
-            spacing: Theme.gap-xs;
-            Rectangle {
-                width: 14px;
-                IconDisplay {
-                    icon: IconSet.ArrowDown;
-                    size: 14px;
-                    stroke: Theme.on-accent;
-                }
-            }
-            Text {
-                text: State.chat-new-label;
-                color: Theme.on-accent;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-        }
-        nt := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.pin-to-bottom(); }
-        }
-    }
-
-    if !root.stick-to-bottom : jump-btn := Rectangle {
-        width: 36px;
-        height: 36px;
-        border-radius: 18px;
-        // Over the list's last few px, just above the composer. The
-        // list's own x/y are inside its frame: the frame places it.
-        x: col.x + list-box.x + list-box.width - self.width - Theme.gap-sm;
-        y: col.y + list-box.y + list-box.height - self.height - Theme.gap-xs;
-        background: jt.has-hover ? Theme.subtle : Theme.bg-tertiary;
-        border-width: 1px;
-        border-color: Theme.border;
-        animate background { duration: 150ms; }
-        IconDisplay {
-            icon: IconSet.ChevronDown;
-            size: 18px;
-            stroke: Theme.text-secondary;
-        }
-        jt := TouchArea {
-            mouse-cursor: pointer;
-            // Stuck from here on, and followed until the end stops
-            // moving: one scroll-to-end lands on an estimate.
-            clicked => { root.pin-to-bottom(); }
-        }
-    }
-
-    // ── Emoji palette (in-window popover) ──────────────────────────
-    emoji-pop := PopupWindow {
-        // A release inside closed a popup that closes on any click,
-        // after a pan too: on touch the palette shut as a finger
-        // scrolled it (P1-26). A pick closes it below.
-        close-policy: close-on-click-outside;
-        x: Theme.gap-md;
-        y: root.height - 400px;
-        width: Math.min(392px, root.width - 2 * Theme.gap-md);
-        height: 340px;
-        // Shortcode of the hovered cell, shown in the footer bar
-        // (Slack-style): ":heart:" while the heart is under the mouse.
-        property <string> hovered-code;
-        Rectangle {
-            background: Theme.bg-tertiary;
-            border-radius: Theme.radius-lg;
-            border-width: 1px;
-            border-color: Theme.border;
-            clip: true;
-            // A ListView, so only the rows in view exist: as one
-            // layout the palette built all 344 cells — about a thousand
-            // items — every time it opened (review P3-38).
-            emoji-list := ListView {
-                // As many 40 px cells as the width holds (8 at the full
-                // 392 px), gap-xs between: a fixed 8 lost its last
-                // column under 388 px, a phone's width (review 2026-10,
-                // P2-21). A finger pans it (ANDROID-SPEC.md D27).
-                property <int> cols: Math.max(1, Math.floor((self.width + Theme.gap-xs) / (40px + Theme.gap-xs)));
-                mouse-drag-pan-enabled: State.touch-host;
-                x: Theme.gap-sm; y: Theme.gap-sm;
-                width: parent.width - 2 * Theme.gap-sm;
-                height: parent.height - 2 * Theme.gap-sm - 26px;
-                for r in Math.ceil(State.emoji.length / self.cols) : Rectangle {
-                    // The row and the gap under it: a ListView has no
-                    // spacing of its own.
-                    height: 40px + Theme.gap-xs;
-                    HorizontalLayout {
-                        y: 0px;
-                        height: 40px;
-                        alignment: start;
-                        spacing: Theme.gap-xs;
-                        for c in emoji-list.cols : Rectangle {
-                            width: 40px;
-                            property <int> idx: r * emoji-list.cols + c;
-                            border-radius: Theme.radius-sm;
-                            background: et.has-hover ? Theme.hover : transparent;
-                            if idx < State.emoji.length : Text {
-                                text: State.emoji[idx].glyph;
-                                font-size: 24px;
-                                // Ask the platform's color-emoji face
-                                // directly: generic fallback mishandles
-                                // VS16 sequences on the Skia raster
-                                // path (the palette's tofu boxes).
-                                font-family: Platform.os == OperatingSystemType.macos
-                                    || Platform.os == OperatingSystemType.ios
-                                    ? "Apple Color Emoji"
-                                    : Platform.os == OperatingSystemType.windows
-                                        ? "Segoe UI Emoji"
-                                        : "Noto Color Emoji";
+                history := RovingList {
+                    vertical-stretch: 1;
+                    count: State.chat.length;
+                    current <=> State.chat-ring;
+                    // A space is typed, like any letter.
+                    space-acts: false;
+                    name: Tr.messages;
+                    skips(i) => { State.chat[i].kind == 4 }
+                    entered => {
+                        if (root.stick-to-bottom || self.current < 0) {
+                            self.current = self.count - 1;
+                        } else {
+                            // Scrolled up: the ring goes to what is in
+                            // view, not the view to the ring.
+                            root.probe-y = list.visible-height - Theme.gap-xl;
+                            root.look(Probe.place);
+                        }
+                    }
+                    reveal(i) => {
+                        if (root.probe == 0 || root.probe-for != Probe.place) { root.show-row(i); }
+                    }
+                    activated(i) => { self.menu(i); }
+                    menu(i) => {
+                        root.probe-met = false;
+                        root.probe-again = true;
+                        root.look(Probe.menu);
+                    }
+                    key(ev) => {
+                        if (ev.text == Key.PageUp || ev.text == Key.PageDown) {
+                            FocusRing.keyboard();
+                            if (!self.has-focus) { self.focus(); }
+                            root.page(ev.text == Key.PageUp);
+                            return accept;
+                        }
+                        // As a tree's branch: right opens, left closes.
+                        if (self.has-focus && (ev.text == Key.RightArrow || ev.text == Key.LeftArrow)) {
+                            if (State.chat[self.current].expanded == (ev.text == Key.LeftArrow)) {
+                                State.fold-row = State.chat[self.current].row-id;
                             }
-                            et := TouchArea {
-                                mouse-cursor: pointer;
-                                changed has-hover => {
-                                    if (self.has-hover && idx < State.emoji.length) {
-                                        emoji-pop.hovered-code = ":\{State.emoji[idx].code}:";
-                                    } else if (!self.has-hover && idx < State.emoji.length
-                                        && emoji-pop.hovered-code == ":\{State.emoji[idx].code}:") {
-                                        emoji-pop.hovered-code = "";
+                            return accept;
+                        }
+                        if (self.has-focus && ev.text == Key.Escape) {
+                            composer.focus-input();
+                            root.back-to-history = false;
+                            return accept;
+                        }
+                        if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
+                            && ev.text != "" && Logic.type-through(ev.text)) {
+                            return accept;
+                        }
+                        reject
+                    }
+                    focus-lost(reason) => {
+                        // Taken by what a key opened: it comes back.
+                        root.back-to-history = reason == FocusReason.programmatic && FocusRing.shown;
+                    }
+
+                    // The history, and over an empty one a word on what
+                    // this place is and what to do.
+                    list-box := Rectangle {
+                        // The general chat's replay after a connect lands out of
+                        // sight, then shows at once, at its newest message.
+                        property <bool> settling: State.chat-settling && State.active-dm < 0 && !State.activity-open;
+                    list := ListView {
+                        // The list is the `RovingList` around it.
+                        accessible-role: none;
+                        width: 100%;
+                        height: 100%;
+                        opacity: list-box.settling ? 0 : 1;
+                        animate opacity { duration: Theme.quick; }
+                        // Rows wrap to the pane, never widen it: a bubble
+                        // measures its text's natural width, and that width
+                        // must not become the list's (a horizontal scrollbar).
+                        content-width: self.visible-width;
+                        // The app compiles with Slint's default widget style, fluent, on
+                        // every target — and fluent's ScrollView never pans on a drag
+                        // (a mouse drag selects). A finger has nothing else to scroll
+                        // with, so a touch host turns panning on (ANDROID-SPEC.md D27).
+                        mouse-drag-pan-enabled: State.touch-host;
+                        // Stick and let go: see the notes at the top of
+                        // ChatPane. `gap` is how far the viewport's bottom is
+                        // from the end of the content (0 at the bottom; real
+                        // pixels near it, where the last rows are laid out).
+                        private property <length> last-content-y;
+                        pure function gap() -> length {
+                            self.content-height - self.visible-height + self.content-y
+                        }
+                        // The stock scrollbar moves the list on a wheel or its
+                        // arrows without reporting `scrolled`; ours (below)
+                        // does.
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        // Judged here and not only when `changed` runs: the list may
+                        // re-estimate in between, by more than a wheel step.
+                        scrolled => {
+                            root.reader-moves();
+                            self.judge();
+                        }
+                        function judge() {
+                            if (self.gap() <= 2px) {
+                                root.hold-bottom();
+                            } else if (root.user-scrolling) {
+                                if (self.content-y > self.last-content-y + 0.25px) {
+                                    root.let-go();
+                                } else if (self.content-y < self.last-content-y - 0.25px
+                                    && self.gap() <= 48px) {
+                                    // Wheeled down to within a step of the end:
+                                    // the last rows' estimate can leave it a few
+                                    // px short. Hold; the follow closes the gap.
+                                    root.hold-bottom();
+                                }
+                            }
+                            // Anything else is the list re-estimating, or our
+                            // own follow: never a reason to let go.
+                            self.last-content-y = self.content-y;
+                        }
+                        changed content-y => { self.judge(); }
+                        changed content-height => {
+                            if (root.stick-to-bottom && !root.user-scrolling) { root.follow-pending = true; }
+                        }
+                        changed visible-height => {
+                            if (root.stick-to-bottom && !root.user-scrolling) {
+                                root.scroll-to-end();
+                                root.follow-pending = true;
+                            }
+                        }
+                        for row[i] in State.chat : slot := Rectangle {
+                            // One delegate per row, hosting only the matching kind.
+                            // `if`, not `visible`: an invisible instance still
+                            // hands the ListView its minimum width, and a day
+                            // marker's pill sized to a message body was a
+                            // horizontal scrollbar. ListView virtualizes, so only
+                            // on-screen rows exist.
+                            height: cell.preferred-height;
+                            // Dragging across messages picks them (ChatSelect):
+                            // the row under the pressed pointer is its end.
+                            property <bool> under: ChatSelect.pressed
+                                && ChatSelect.pointer-x >= self.absolute-position.x
+                                && ChatSelect.pointer-x < self.absolute-position.x + self.width
+                                && ChatSelect.pointer-y >= self.absolute-position.y
+                                && ChatSelect.pointer-y < self.absolute-position.y + self.height;
+                            changed under => {
+                                if (self.under) {
+                                    if (ChatSelect.anchor < 0) {
+                                        ChatSelect.anchor = i;
+                                    }
+                                    ChatSelect.focus = i;
+                                    if (i != ChatSelect.anchor) {
+                                        ChatSelect.active = true;
                                     }
                                 }
-                                clicked => {
-                                    if (idx < State.emoji.length) {
-                                        Logic.emoji-picked(State.emoji[idx].glyph);
-                                        emoji-pop.close();
+                            }
+                            // Picked: a message or code block between the ends.
+                            property <bool> picked: ChatSelect.active && (row.kind == 0 || row.kind == 3)
+                                && !row.deleted
+                                && i >= Math.min(ChatSelect.anchor, ChatSelect.focus)
+                                && i <= Math.max(ChatSelect.anchor, ChatSelect.focus);
+                            background: self.picked ? Theme.highlight.with-alpha(0.22) : transparent;
+                                // The row the ring is on, and the one a page
+                                // brought under the probe.
+                                property <bool> ringed: history.active && history.current == i;
+                                property <bool> placed: root.probe == 2 && root.probe-for == Probe.place
+                                    && self.absolute-position.y <= list.absolute-position.y + root.probe-y
+                                    && self.absolute-position.y + self.height > list.absolute-position.y + root.probe-y;
+                                changed placed => {
+                                    if (self.placed) { history.current = i; }
+                                }
+                                property <bool> menu-asked: root.probe == 2 && root.probe-for == Probe.menu
+                                    && history.current == i
+                                    && self.absolute-position.y < list.absolute-position.y + list.visible-height
+                                    && self.absolute-position.y + self.height > list.absolute-position.y;
+                                changed menu-asked => {
+                                    if (self.menu-asked) { root.probe-met = true; }
+                                }
+                                function fold(on: bool, by: length) {
+                                    root.fold-row(self.absolute-position.y - list.absolute-position.y, on, by);
+                                    row.expanded = on;
+                                }
+                                cell := VerticalLayout {
+                                    if row.kind == 0 : MessageRow {
+                                        data: row;
+                                        ringed: slot.ringed;
+                                        menu-asked: slot.menu-asked;
+                                        twelve: message-ruler.preferred-height;
+                                        fold(on, by) => { slot.fold(on, by); }
+                                        select-mode: State.selecting-row == row.row-id;
+                                    }
+                                    if row.kind == 1 : SystemRow { data: row; ringed: slot.ringed; }
+                                    if row.kind == 2 : ImageRow { data: row; ringed: slot.ringed; menu-asked: slot.menu-asked; }
+                                    if row.kind == 3 : CodeRow {
+                                        data: row;
+                                        ringed: slot.ringed;
+                                        menu-asked: slot.menu-asked;
+                                        twelve: code-ruler.preferred-height;
+                                        fold(on, by) => { slot.fold(on, by); }
+                                    }
+                                    if row.kind == 4 : DayMarkerRow { data: row; }
+                                    if row.kind == 5 : FileRow { data: row; ringed: slot.ringed; menu-asked: slot.menu-asked; }
+                                }
+                            }
+                        }
+                        // The list's scrollbar, in place of the ListView's own:
+                        // the stock one's look (a thin thumb that widens under the
+                        // pointer), but every move it makes is the reader's. A
+                        // wheel over it is not taken here: it falls through to the
+                        // list, which scrolls and says so.
+                        if !list-box.settling && list.content-height > list.visible-height + 1px : bar := Rectangle {
+                            x: list.x + list.width - self.width;
+                            y: list.y;
+                            width: 14px;
+                            height: list.height;
+                            property <length> range: list.content-height - list.visible-height;
+                            property <length> track: self.height - 8px;
+                            property <length> thumb-h: Math.min(self.track,
+                                Math.max(24px, self.track * (list.visible-height / list.content-height)));
+                            property <bool> hot: bar-touch.has-hover || bar-touch.pressed;
+                            Rectangle {
+                                width: bar.hot ? 6px : 3px;
+                                height: bar.thumb-h;
+                                x: parent.width - self.width - 4px;
+                                y: 4px + (bar.track - self.height)
+                                    * Math.clamp(-list.content-y / Math.max(1px, bar.range), 0, 1);
+                                border-radius: self.width / 2;
+                                background: bar.hot ? Theme.text-faint : Theme.rule;
+                                animate width { duration: Theme.quick; easing: ease-out; }
+                                animate background { duration: Theme.quick; easing: ease-out; }
+                            }
+                            bar-touch := TouchArea {
+                                // Too thin for a finger, which drags the
+                                // list itself.
+                                enabled: !Theme.touch;
+                                mouse-cursor: default;
+                                // Where the drag started, re-based when the range
+                                // moves under it (the list re-estimating as rows
+                                // are laid out), like the stock one.
+                                property <length> start-y;
+                                property <length> start-value;
+                                property <length> start-range;
+                                function rebase() {
+                                    self.start-y = self.mouse-y;
+                                    self.start-value = -list.content-y;
+                                    self.start-range = bar.range;
+                                }
+                                pointer-event(e) => {
+                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                        self.rebase();
+                                    }
+                                }
+                                moved => {
+                                    if (self.pressed) {
+                                        if (self.start-range != bar.range) { self.rebase(); }
+                                        root.reader-moves();
+                                        list.content-y = -Math.clamp(self.start-value
+                                            + (self.mouse-y - self.start-y)
+                                                * (bar.range / Math.max(1px, bar.track - bar.thumb-h)),
+                                            0px, bar.range);
                                     }
                                 }
                             }
                         }
+                        if list-box.settling : VerticalLayout {
+                            alignment: center;
+                            spacing: Theme.gap-sm;
+                            HorizontalLayout {
+                                alignment: center;
+                                Spinner { size: 24px; }
+                            }
+                            Text {
+                                text: Tr.loading;
+                                color: Theme.text-faint;
+                                font-size: Theme.small;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        if State.chat.length == 0 && !list-box.settling
+                            && (State.activity-open || (!State.history-more && !State.history-loading)) : VerticalLayout {
+                            alignment: center;
+                            padding: Theme.gap-xl;
+                            spacing: Theme.gap-xs;
+                            Text {
+                                text: State.activity-open ? Tr.activity-empty-title : Tr.chat-empty-title;
+                                color: Theme.strong;
+                                font-size: Theme.large;
+                                font-weight: Theme.semibold;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: State.activity-open ? Tr.activity-empty
+                                    : State.active-dm >= 0 ? Tr.chat-empty-dm : Tr.chat-empty-general;
+                                color: Theme.text-dim;
+                                font-size: Theme.body;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // ── The way to the newest ──────────────────
+                        // Scrolled up while messages arrived: how many
+                        // (the host counts them, `State.chat-new-*`;
+                        // being back at the bottom zeroes it), beside
+                        // the jump button.
+                        if State.chat-new-count > 0 && !root.stick-to-bottom : Btn {
+                            width: self.min-width;
+                            y: parent.height - self.height - Theme.gap-sm;
+                            kind: BtnKind.primary;
+                            small: true;
+                            has-icon: true;
+                            icon: IconSet.ArrowDown;
+                            text: State.chat-new-label;
+                            clicked => { root.to-newest(); }
+                        }
+                        if !root.stick-to-bottom : ToolIcon {
+                            x: parent.width - self.width - Theme.gap-lg;
+                            y: parent.height - self.height - Theme.gap-xs;
+                            icon: IconSet.ChevronDown;
+                            name: Tr.chat-newest;
+                            faced: true;
+                            // Stuck from here on, and followed until the
+                            // end stops moving: one scroll-to-end lands
+                            // on an estimate.
+                            clicked => { root.to-newest(); }
+                        }
                     }
                 }
-            }
-            // Footer bar: hovered shortcode.
-            Rectangle {
-                x: 1px;
-                y: parent.height - 25px;
-                width: parent.width - 2px;
-                height: 24px;
-                background: Theme.surface;
-                Text {
-                    x: Theme.gap-sm;
-                    height: 100%;
-                    vertical-alignment: center;
-                    text: emoji-pop.hovered-code;
-                    color: Theme.text-muted;
-                    font-size: Theme.font-sm;
+
+                composer := Composer {
+                    worded: root.width > 460px * Theme.scale;
                 }
             }
         }

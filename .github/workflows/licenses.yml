@@ -1,5 +1,6 @@
 # Generates the third-party license files for the commit being built.
-# Called by the release and website workflows, which build with this artifact.
+# Called once by the release train, and by the website and the builds when
+# they run on their own; all of them build with this artifact.
 name: licenses
 
 on:
@@ -25,7 +26,7 @@ jobs:
 
       # The notices depend on these files and nothing else: the crates
       # (Cargo.lock, the workspace's Cargo.toml), which license to take
-      # (about.toml), the script and its templates, the native license
+      # (about.toml), the script, the desktop build's pins (release.yml), the native license
       # texts and ours, our own crate names (left out of the list) and
       # the patched third_party crates with their license files. While they are
       # unchanged, the last run's output is reused and the steps below
@@ -40,7 +41,7 @@ jobs:
           path: |
             crates/frontend/licenses.json
             web/licenses.html
-          key: licenses-v1-cargo-about-0.9.2-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'about.toml', 'scripts/licenses.py', 'licenses/**', 'LICENSE', 'crates/*/Cargo.toml', 'third_party/*/Cargo.toml', 'third_party/*/LICENSE*') }}
+          key: licenses-v1-cargo-about-0.9.2-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'about.toml', 'scripts/licenses.py', '.github/workflows/release.yml', 'licenses/**', 'LICENSE', 'crates/*/Cargo.toml', 'third_party/*/Cargo.toml', 'third_party/*/LICENSE*') }}
 
       - name: Install Rust toolchain
         if: steps.cached.outputs.cache-hit != 'true'
@@ -58,8 +59,6 @@ jobs:
         if: steps.cached.outputs.cache-hit != 'true'
         run: python3 scripts/licenses.py
 
-      # Every release calls this from several workflows at once; the
-      # first to finish saves, and the others' save only warns.
       - name: Save the notices for these inputs
         if: steps.cached.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6

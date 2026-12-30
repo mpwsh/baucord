@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,7 +30,9 @@ use crate::policy::{
 pub const GENERAL_CONV: u64 = 1;
 
 /// Forward-only migrations; index + 1 is the schema version they
-/// produce. A database newer than this list refuses to open.
+/// produce. A database newer than this list refuses to open. A file
+/// any build has run is never edited: that build's databases are past
+/// it. What it missed is a new one.
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_foundation.sql"),
     include_str!("migrations/0002_message_edits.sql"),
@@ -41,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_drop_unused.sql"),
     include_str!("migrations/0008_recordings.sql"),
     include_str!("migrations/0009_transcripts.sql"),
+    include_str!("migrations/0010_repairs.sql"),
 ];
 
 /// The schema version this build produces.
@@ -92,8 +95,7 @@ pub struct Pruned {
     pub released: Vec<([u8; 32], u32)>,
     /// Files deleted. The tick keeps an unreferenced file's metadata
     /// to answer a re-announce with "already here", which for a
-    /// deleted file left the poster's picture missing for good (review
-    /// P0-4): it forgets these.
+    /// deleted file left the poster's picture missing for good: it forgets these.
     pub files: Vec<[u8; 32]>,
 }
 
@@ -164,11 +166,9 @@ struct WalTidy {
 
 impl Drop for WalTidy {
     fn drop(&mut self) {
-        let mut wal = self.db_path.clone().into_os_string();
-        wal.push("-wal");
         // A running server's log usually holds frames; an empty one is
         // what a read-only open of a closed database creates.
-        if !fs::metadata(&wal).is_ok_and(|m| m.len() == 0) {
+        if !fs::metadata(sidecar(&self.db_path, "-wal")).is_ok_and(|m| m.len() == 0) {
             return;
         }
         if let Ok(conn) = Connection::open(&self.db_path) {
@@ -198,25 +198,16 @@ impl Sqlite {
         {
             fs::create_dir_all(dir).map_err(|e| PersistError::Io(dir.to_path_buf(), e))?;
         }
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        // WAL so the CLI (and a backup) can read while the server
-        // writes; NORMAL loses at most the last transactions on power
-        // loss, never consistency — the right trade for chat history.
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
+        let mut conn = connect(path)?;
         migrate(&mut conn)?;
         sync_builtin_roles(&conn)?;
         // The statements that run for every message, sample, login and
-        // audit line are prepared once and kept (review P3-9); room
+        // audit line are prepared once and kept; room
         // for all of them, with some to spare.
         conn.set_prepared_statement_cache_capacity(32);
         // The counter row, not MAX(msg_id) of what is still stored: the
         // retention prune can empty the table, and ids must never be
-        // handed out twice (review P3-12). The messages are consulted
+        // handed out twice. The messages are consulted
         // too, should the two ever disagree.
         let watermark: i64 = conn.query_row(
             "SELECT MAX(
@@ -249,57 +240,46 @@ impl Sqlite {
         ))
     }
 
+    /// Open an existing database for one of the CLI's writes: no
+    /// migration, no built-in role sync. The file may be a running
+    /// server's, and that server may be older than this build (an
+    /// update that swapped the program under it): migrated here, its
+    /// next start refuses it. An older schema is refused instead.
+    ///
+    /// # Errors
+    /// `SQLite` failure, or a database this build's server has not
+    /// migrated, or a newer one.
+    fn open_current(path: &Path) -> Result<Self, PersistError> {
+        // Through a read-only look, so that a refusal writes nothing.
+        if read_only_at_this_schema(path)?.is_none() {
+            return Ok(Self::open(path)?.0);
+        }
+        let conn = connect(path)?;
+        let data_version = read_data_version(&conn)?;
+        Ok(Self {
+            conn,
+            data_version,
+            blobs: blobs_dir(path),
+            spool: spool_dir(&blobs_dir(path)),
+            read_only: false,
+            _tidy: None,
+        })
+    }
+
     /// Open an existing database for reading only: no migration, no
     /// built-in role sync, no checkpoint on close. The CLI's listings
     /// use it, so a running server's `data_version` poll sees nothing:
     /// `server user list` used to reload every table and message every
-    /// client (review P1-22). A database older than this build is opened
-    /// with [`Sqlite::open`], which migrates it, as the CLI always did.
+    /// client. A database older than this build is
+    /// refused, as in [`Sqlite::open_current`].
     ///
     /// # Errors
-    /// `SQLite` failure, or a database newer than this build.
+    /// `SQLite` failure, or a database this build's server has not
+    /// migrated, or a newer one.
     pub fn open_read_only(path: &Path) -> Result<Self, PersistError> {
-        // Before `conn`: locals drop in reverse, so it runs after the
-        // connection closed on every early return too.
-        let tidy = WalTidy {
-            db_path: path.to_path_buf(),
-        };
-        let conn = connect_read_only(path)?;
-        // No table reads as version 0: an empty file, which the writing
-        // open turns into a database.
-        let has_version: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
-            [],
-            |row| row.get(0),
-        )?;
-        let version: u32 = if has_version == 0 {
-            0
-        } else {
-            conn.query_row("SELECT version FROM schema_version", [], |row| row.get(0))
-                .optional()?
-                .unwrap_or(0)
-        };
-        if version > SCHEMA_VERSION {
-            return Err(PersistError::Downgrade {
-                found: version,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        // An older schema is the server's to migrate, not a listing's:
-        // a 1.7.0 `server user list` migrated a database a 1.5.2 server
-        // was still running on, which then refused it at its next start
-        // (P2, DB-12). An empty file is still made a database.
-        if version > 0 && version < SCHEMA_VERSION {
-            return Err(PersistError::Outdated {
-                found: version,
-                wanted: SCHEMA_VERSION,
-            });
-        }
-        if version < SCHEMA_VERSION {
-            drop(conn);
-            drop(tidy);
+        let Some((conn, tidy)) = read_only_at_this_schema(path)? else {
             return Ok(Self::open(path)?.0);
-        }
+        };
         let data_version = read_data_version(&conn)?;
         Ok(Self {
             conn,
@@ -411,7 +391,7 @@ impl Sqlite {
     /// retention for good; too low lets one in use be deleted. Only
     /// for a database nothing else is writing to — at startup, before
     /// the policy is loaded — since the tick holds the counts in memory
-    /// from then on (review P2-11).
+    /// from then on.
     ///
     /// # Errors
     /// `SQLite` failure.
@@ -895,7 +875,7 @@ impl Sqlite {
             pruned.history_cutoff = Some(cutoff);
             // The messages take their file references with them, in
             // the one transaction: nothing else ever released them, so
-            // a file posted once was kept for good (review P2-11). A
+            // a file posted once was kept for good. A
             // deleted message gave its reference up when it was deleted.
             let tx = self.scope()?;
             {
@@ -952,7 +932,7 @@ impl Sqlite {
             // The tick takes the recordings' references off its counts
             // too: they were left on, and every pruned WAV and
             // transcript was a false "pruned while 1 post(s) took it up
-            // again" warning (P2-11).
+            // again" warning.
             let (released, gone) = self.prune_recordings(cut)?;
             pruned.removed += gone.len() as u64;
             pruned.released.extend(released.into_iter().map(|b| (b, 1)));
@@ -1503,7 +1483,7 @@ impl Sqlite {
     /// NULL) and the channels gated on it open up. Without that the
     /// delete failed on the foreign keys whenever any invite — revoked
     /// and expired ones too — or channel named the role, and the role
-    /// came back with every holder at the next load (review P0-3).
+    /// came back with every holder at the next load.
     ///
     /// # Errors
     /// `SQLite` failure.
@@ -1776,7 +1756,7 @@ impl Sqlite {
         // by content, so their own uploads count like anyone's. A
         // deleted post is not counted: it gave its reference up when it
         // was deleted, and counting it took a second one off a file
-        // someone else may still be showing (review P2-11).
+        // someone else may still be showing.
         let mut released: HashMap<[u8; 32], u32> = HashMap::new();
         {
             let mut stmt = tx.prepare(&format!(
@@ -1856,7 +1836,7 @@ impl Sqlite {
             "UPDATE audit SET actor_user_id = NULL WHERE actor_user_id = ?1",
             params![user_id],
         )?;
-        // The recordings they were in (P1-14): their id and name come
+        // The recordings they were in: their id and name come
         // off the ones they started or stopped, and one nobody else may
         // fetch any more goes now, with its files, not at retention.
         let theirs: Vec<i64> = {
@@ -1940,7 +1920,7 @@ impl Sqlite {
     /// own (a restore from a plain file copy then has nothing to
     /// recover). A read-only connection cannot, and must not: the
     /// truncate restarts the log, which a running server's
-    /// `data_version` counts as a change (review P1-22).
+    /// `data_version` counts as a change.
     pub fn close(self) {
         if !self.read_only
             && let Err(e) = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -1959,7 +1939,32 @@ fn is_memory_path(path: &Path) -> bool {
     path.to_str() == Some(":memory:")
 }
 
-/// A connection that cannot write: the CLI's listings (review P1-22).
+/// The file beside a database that is its whole name and `suffix`:
+/// `chat.sqlite-wal` for `chat.sqlite`. `SQLite` appends `-wal` and
+/// `-shm` to the name whatever its extension.
+fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A connection that reads and writes, as the server and the CLI's
+/// writes use it.
+fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    // WAL so the CLI (and a backup) can read while the server
+    // writes; NORMAL loses at most the last transactions on power
+    // loss, never consistency — the right trade for chat history.
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(conn)
+}
+
+/// A connection that cannot write: the CLI's listings.
 fn connect_read_only(path: &Path) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open_with_flags(
         path,
@@ -1969,6 +1974,49 @@ fn connect_read_only(path: &Path) -> Result<Connection, rusqlite::Error> {
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
+}
+
+/// A read-only connection to a database at exactly this build's schema,
+/// and what tidies up after it: keep it until the connection is closed.
+/// `None` for an empty file, which [`Sqlite::open`] makes a database.
+///
+/// # Errors
+/// `SQLite` failure, or a schema older or newer than this build's.
+fn read_only_at_this_schema(path: &Path) -> Result<Option<(Connection, WalTidy)>, PersistError> {
+    // Before `conn`: locals drop in reverse, so it runs after the
+    // connection is closed.
+    let tidy = WalTidy {
+        db_path: path.to_path_buf(),
+    };
+    let conn = connect_read_only(path)?;
+    // No table reads as version 0: an empty file.
+    let has_version: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+        [],
+        |row| row.get(0),
+    )?;
+    let version: u32 = if has_version == 0 {
+        0
+    } else {
+        conn.query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0)
+    };
+    match version {
+        0 => Ok(None),
+        SCHEMA_VERSION => Ok(Some((conn, tidy))),
+        // An older schema is the server's to migrate, not the CLI's: a
+        // 1.7.0 `server user list` migrated a database a 1.5.2 server
+        // was still running on, which then refused it at its next start.
+        found if found < SCHEMA_VERSION => Err(PersistError::Outdated {
+            found,
+            wanted: SCHEMA_VERSION,
+        }),
+        found => Err(PersistError::Downgrade {
+            found,
+            supported: SCHEMA_VERSION,
+        }),
+    }
 }
 
 fn read_data_version(conn: &Connection) -> Result<i64, rusqlite::Error> {
@@ -2013,7 +2061,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PersistError> {
 /// whole and consistent, to `<file>.schema-<version>` first: going back
 /// to the last release is then putting that file back. A desktop's
 /// Update replaces the companion server, whose next start migrates,
-/// with nobody watching (P1-21). A copy that cannot be written (a full
+/// with nobody watching. A copy that cannot be written (a full
 /// disk) is said in the log and the start goes on: refusing to start
 /// would take the server down for a copy only a downgrade needs. An
 /// existing copy is kept, not overwritten.
@@ -2044,7 +2092,7 @@ fn keep_a_copy_before_migrating(conn: &Connection, version: u32) {
 /// database without a migration; custom roles are untouched. A row
 /// that already matches is left alone: an unchanged row rewritten is
 /// still a commit, which a running server's `data_version` poll took for
-/// a CLI change on every CLI open (review P1-22).
+/// a CLI change on every CLI open.
 fn sync_builtin_roles(conn: &Connection) -> Result<(), rusqlite::Error> {
     let mut stmt = conn.prepare(
         "INSERT INTO roles (role_id, name, permissions, rank, builtin)
@@ -2123,7 +2171,7 @@ fn plain_relative(rest: &str) -> Option<&Path> {
 /// `server restore`: unpack a `server backup` archive over the data
 /// directory — the database and the blobs. Refuses while the server
 /// holds the database (the `-wal` file exists) unless forced. The
-/// current database, if any, is kept beside as `baucord.db.before-restore`.
+/// current database, if any, is kept beside as `<file>.before-restore`.
 ///
 /// # Errors
 /// The archive is missing or not a backup, the server is running, or
@@ -2137,8 +2185,7 @@ pub fn restore_from_tar(
         return Err(PersistError::Missing(archive.to_path_buf()));
     }
     let io_err = |e: std::io::Error| PersistError::Io(db_path.to_path_buf(), e);
-    let wal = db_path.with_extension("db-wal");
-    if wal.exists() && !force {
+    if sidecar(db_path, "-wal").exists() && !force {
         return Err(PersistError::Locked(db_path.to_path_buf()));
     }
     let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
@@ -2194,12 +2241,12 @@ pub fn restore_from_tar(
     }
     // Swap in: the old database is kept beside, blobs replaced whole.
     if db_path.is_file() {
-        let kept = db_path.with_extension("db.before-restore");
+        let kept = sidecar(db_path, ".before-restore");
         fs::rename(db_path, &kept).map_err(io_err)?;
         report.kept = Some(kept);
     }
-    for suffix in ["db-wal", "db-shm"] {
-        let _ = fs::remove_file(db_path.with_extension(suffix));
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(sidecar(db_path, suffix));
     }
     fs::rename(staging.join("baucord.db"), db_path).map_err(io_err)?;
     let blobs = blobs_dir(db_path);
@@ -2226,7 +2273,7 @@ pub struct RestoreReport {
 }
 
 /// `server db prune`: the hourly retention pass, now. Refuses while
-/// the server holds the database.
+/// the server holds the database, so this one may migrate it first.
 ///
 /// # Errors
 /// No database, the server is running, or a `SQLite` failure.
@@ -2234,7 +2281,7 @@ pub fn cli_prune(db_path: &Path, retention: Retention) -> Result<u64, PersistErr
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    if db_path.with_extension("db-wal").exists() {
+    if sidecar(db_path, "-wal").exists() {
         return Err(PersistError::Locked(db_path.to_path_buf()));
     }
     let (db, _) = Sqlite::open(db_path)?;
@@ -2260,51 +2307,134 @@ pub fn backup_to_tar(db_path: &Path, out: &Path) -> Result<BackupReport, Persist
     let _ = fs::remove_file(&snapshot);
     // One read transaction, whole: the online backup API copies in
     // steps and starts over whenever another connection commits, which
-    // a running server does every few seconds (P2-10).
-    src.execute(
+    // a running server does every few seconds.
+    let copied = src.execute(
         "VACUUM INTO ?1",
         params![snapshot.to_string_lossy().into_owned()],
-    )?;
+    );
     drop(src);
 
-    let result = write_archive(db_path, &snapshot, out);
+    let result = copied
+        .map_err(PersistError::from)
+        .and_then(|_| write_archive(db_path, &snapshot, out));
     // Best effort: the snapshot is scratch either way.
     let _ = fs::remove_file(&snapshot);
     result
 }
 
+/// The archive itself. On an error `out` is removed: half an archive
+/// must not pass for a backup.
 fn write_archive(
     db_path: &Path,
     snapshot: &Path,
     out: &Path,
 ) -> Result<BackupReport, PersistError> {
-    let archive_err = |e: std::io::Error| PersistError::Archive(out.to_path_buf(), e);
+    let archive_err = |e: io::Error| PersistError::Archive(out.to_path_buf(), e);
     let file = File::create(out).map_err(archive_err)?;
+    fill_archive(file, db_path, snapshot).map_err(|e| {
+        // Only a file made here: `/dev/stdout` is a link, and stays.
+        if fs::symlink_metadata(out).is_ok_and(|m| m.is_file()) {
+            let _ = fs::remove_file(out);
+        }
+        archive_err(e)
+    })
+}
+
+fn fill_archive(file: File, db_path: &Path, snapshot: &Path) -> io::Result<BackupReport> {
     let mut tar = tar::Builder::new(file);
-    tar.append_path_with_name(snapshot, "baucord.db")
-        .map_err(archive_err)?;
+    tar.append_path_with_name(snapshot, "baucord.db")?;
     let blobs = blobs_dir(db_path);
-    let blob_files = if blobs.is_dir() {
-        tar.append_dir_all("blobs", &blobs).map_err(archive_err)?;
-        fs::read_dir(&blobs).map_or(0, |entries| entries.filter_map(Result::ok).count())
-    } else {
-        0
-    };
     // Recordings still being written (or parked by a stop): the next
-    // start finishes them from these. The readme said they were in the
-    // backup, and they were not (P2-9).
-    let spool = spool_dir(&blobs);
-    if spool.is_dir() {
-        tar.append_dir_all("recordings", &spool)
-            .map_err(archive_err)?;
-    }
-    let file = tar.into_inner().map_err(archive_err)?;
-    file.sync_all().map_err(archive_err)?;
+    // start finishes them from these. Before the blobs, because a
+    // recording that ends meanwhile moves there: the other order could
+    // miss it in both.
+    append_tree(
+        &mut tar,
+        &spool_dir(&blobs),
+        Path::new("recordings"),
+        |_| true,
+    )?;
+    // A `.part` here is an upload half written, which no row names. In
+    // the spool every file is one, and wanted.
+    let blob_files = append_tree(&mut tar, &blobs, Path::new("blobs"), |path| {
+        path.extension().is_none_or(|e| e != "part")
+    })?;
+    tar.into_inner()?.sync_all()?;
     let db_bytes = fs::metadata(snapshot).map_or(0, |m| m.len());
     Ok(BackupReport {
         db_bytes,
         blob_files,
     })
+}
+
+/// Append the files under `dir`, at any depth, as `name/…`, and say how
+/// many. A running server writes and removes files here meanwhile: one
+/// that is gone by its turn is passed over, and so is a missing `dir`.
+fn append_tree(
+    tar: &mut tar::Builder<File>,
+    dir: &Path,
+    name: &Path,
+    wanted: fn(&Path) -> bool,
+) -> io::Result<usize> {
+    let mut files = 0;
+    let mut folders = vec![(dir.to_path_buf(), name.to_path_buf())];
+    while let Some((dir, name)) = folders.pop() {
+        let Some(entries) = unless_gone(fs::read_dir(&dir))? else {
+            continue;
+        };
+        if unless_gone(tar.append_dir(&name, &dir))?.is_none() {
+            continue;
+        }
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let name = name.join(entry.file_name());
+            // Through links, as an operator may have moved a folder to
+            // another disk.
+            let Some(meta) = unless_gone(fs::metadata(&path))? else {
+                continue;
+            };
+            if meta.is_dir() {
+                folders.push((path, name));
+            } else if meta.is_file()
+                && wanted(&path)
+                && let Some(file) = unless_gone(File::open(&path))?
+            {
+                let meta = file.metadata()?;
+                append_exact(tar, &name, &meta, file)?;
+                files += 1;
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Append `data` as exactly the length its header says, whatever the
+/// file does meanwhile: cut where it grew (a recording being written),
+/// filled with zeros where it shrank. One byte more or less and every
+/// entry after it is unreadable, and `restore` refuses the archive.
+fn append_exact(
+    tar: &mut tar::Builder<File>,
+    name: &Path,
+    meta: &fs::Metadata,
+    data: impl Read,
+) -> io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(meta);
+    tar.append_data(
+        &mut header,
+        name,
+        data.chain(io::repeat(0)).take(meta.len()),
+    )
+}
+
+/// `None` for something removed before it could be read.
+fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Where blobs live: `blobs/` next to the database file (spec §1).
@@ -2336,7 +2466,7 @@ pub fn cli_create_invite(
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let known_role: Option<i64> = db
         .conn
         .query_row(
@@ -2477,7 +2607,7 @@ pub fn cli_set_roles(
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     for role in roles {
         if !policy.roles.contains_key(role) {
@@ -2585,13 +2715,13 @@ pub fn cli_role_create(
     }
     check_custom_role(name, permissions, icon)?;
     let rank = protocol::permissions::derived_rank(permissions);
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     if policy.roles.values().any(|r| r.name == name) {
         db.close();
         return Err(PersistError::RoleNameTaken(name.to_string()));
     }
-    // The panel's cap, kept here too (review 2026-10, P3-65).
+    // The panel's cap, kept here too.
     if policy.roles.len() >= crate::policy::MAX_ROLES {
         db.close();
         return Err(PersistError::TooManyRoles(crate::policy::MAX_ROLES));
@@ -2620,7 +2750,7 @@ pub fn cli_role_edit(db_path: &Path, who: &str, edit: &RoleEdit) -> Result<u32, 
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     let id = find_role(&policy, who)?;
     let current = &policy.roles[&id];
@@ -2661,7 +2791,7 @@ pub fn cli_role_delete(db_path: &Path, who: &str) -> Result<(u32, String), Persi
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     let id = find_role(&policy, who)?;
     let role = &policy.roles[&id];
@@ -2691,7 +2821,7 @@ pub fn cli_kick(db_path: &Path, user_id: &[u8; 32], reason: &str) -> Result<(), 
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     db.delete_user_keys(user_id)?;
     if let Some(u) = policy.users.get(user_id) {
@@ -2719,7 +2849,7 @@ pub fn cli_purge(db_path: &Path, user_id: &[u8; 32]) -> Result<(), PersistError>
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     // Other people's files only their conversations with this user
     // pointed at go too (the running server does the same on its
     // `Notice::RefsReleased`).
@@ -2810,15 +2940,14 @@ pub fn cli_restrict(db_path: &Path, mut restriction: Restriction) -> Result<u64,
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    // The panel's cap on the reason, kept here too (review 2026-10,
-    // P3-65): it rides in every restriction list.
+    // The panel's cap on the reason, kept here too: it rides in every restriction list.
     if restriction.reason.len() > protocol::MAX_ADMIN_REASON_BYTES {
         restriction.reason = protocol::truncate_on_char_boundary(
             &restriction.reason,
             protocol::MAX_ADMIN_REASON_BYTES,
         );
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     restriction.id = policy.next_restriction_id;
     restriction.created_at = super::wall_now();
@@ -2850,7 +2979,7 @@ pub fn cli_lift_restriction(db_path: &Path, id: u64) -> Result<bool, PersistErro
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let changed = db.conn.execute(
         "DELETE FROM restrictions WHERE id = ?1",
         params![ordered(id)],
@@ -2880,7 +3009,7 @@ pub fn cli_set_key(
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let policy = db.load_policy()?;
     let now = super::wall_now();
     let existing = policy.keys.get(key_hash).cloned();
@@ -2943,7 +3072,7 @@ pub fn cli_revoke_invite(db_path: &Path, code: &str) -> Result<bool, PersistErro
     if !db_path.is_file() {
         return Err(PersistError::Missing(db_path.to_path_buf()));
     }
-    let (db, _) = Sqlite::open(db_path)?;
+    let db = Sqlite::open_current(db_path)?;
     let now = super::wall_now();
     let changed = db.conn.execute(
         "UPDATE invites SET revoked_at = ?2 WHERE code = ?1 AND revoked_at IS NULL",
@@ -3008,7 +3137,7 @@ pub fn check(db_path: &Path) -> Result<CheckReport, PersistError> {
 }
 
 /// Files in `blobs/` no row names: what a crash between the file and
-/// its row leaves, which nothing else ever finds (P3-9). Listed, not
+/// its row leaves, which nothing else ever finds. Listed, not
 /// removed: the admin decides.
 fn unlisted_blob_files(conn: &Connection, blobs: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(blobs) else {
@@ -3051,7 +3180,7 @@ pub struct CheckReport {
     /// Rows per table; `-1` where the table does not exist.
     pub counts: Vec<(&'static str, i64)>,
     pub file_bytes: u64,
-    /// Files in `blobs/` that no row names (P3-9).
+    /// Files in `blobs/` that no row names.
     pub unlisted: Vec<String>,
 }
 
@@ -3156,7 +3285,7 @@ impl Sqlite {
             ],
         )?;
         // The highest id ever used, kept apart from the rows retention
-        // removes: an emptied table started again at 1 (P3-8).
+        // removes: an emptied table started again at 1.
         self.conn.execute(
             "INSERT INTO counters (name, value) VALUES ('rec_id', ?1)
              ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)",
@@ -3278,7 +3407,7 @@ impl Sqlite {
         )?;
         // The last person who could fetch it let it go: it goes now,
         // with its files, not at retention, nor never at `retain_days:
-        // 0` (P2-12). The tick forgets it on the same rule.
+        // 0`. The tick forgets it on the same rule.
         let unreachable: bool = self
             .conn
             .query_row(
@@ -3730,6 +3859,152 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A stopped database with an empty `blobs/` and `recordings/`
+    /// beside it, and a snapshot of it: `(dir, db, snapshot)`.
+    fn data_dir(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (dir, _) = scratch_db(tag);
+        let db_path = dir.join("data").join("baucord.db");
+        let (db, _) = Sqlite::open(&db_path).expect("open");
+        db.close();
+        let blobs = blobs_dir(&db_path);
+        fs::create_dir_all(&blobs).expect("blobs");
+        fs::create_dir_all(spool_dir(&blobs)).expect("spool");
+        let snapshot = dir.join("snapshot.db");
+        fs::copy(&db_path, &snapshot).expect("snapshot");
+        (dir, db_path, snapshot)
+    }
+
+    #[test]
+    fn a_backup_taken_while_a_recording_grows_restores() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (dir, db_path, snapshot) = data_dir("growing");
+        let blobs = blobs_dir(&db_path);
+        fs::write(blobs.join("aa"), b"file").expect("blob");
+        let part = spool_dir(&blobs).join("7.wav.part");
+        // Long enough to copy that the appends land in the middle.
+        let start = 16 * 1024 * 1024;
+        fs::write(&part, vec![1u8; start]).expect("spool");
+
+        let archive = dir.join("backup.tar");
+        let done = AtomicBool::new(false);
+        let appended = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut spool = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&part)
+                    .expect("append");
+                spool.write_all(&[2u8; 4096]).expect("first append");
+                appended.wait();
+                // Bounded, so that a copy to the end of the file ends.
+                for _ in 0..16_384 {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    spool.write_all(&[2u8; 4096]).expect("append");
+                }
+            });
+            appended.wait();
+            let written = write_archive(&db_path, &snapshot, &archive);
+            done.store(true, Ordering::Relaxed);
+            written.expect("backup");
+        });
+
+        fs::remove_dir_all(dir.join("data")).expect("lose it");
+        let restored = restore_from_tar(&db_path, &archive, false).expect("restore");
+        assert!(restored.database);
+        assert_eq!(restored.blobs, 1, "what follows the spool is readable");
+        assert_eq!(fs::read(blobs.join("aa")).expect("blob back"), b"file");
+        let spool = fs::read(&part).expect("spool back");
+        assert!(spool.len() > start);
+        assert!(spool[..start].iter().all(|b| *b == 1));
+        assert!(spool[start..].iter().all(|b| *b == 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_during_a_backup_is_filled_to_its_header() {
+        let (dir, _) = scratch_db("shrinking");
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("file");
+        fs::write(&path, [1u8; 5_000]).expect("file");
+        let file = File::open(&path).expect("open");
+        let meta = file.metadata().expect("metadata");
+        fs::write(&path, [1u8; 10]).expect("shrink");
+
+        let archive = dir.join("a.tar");
+        let mut tar = tar::Builder::new(File::create(&archive).expect("create"));
+        append_exact(&mut tar, Path::new("first"), &meta, file).expect("append");
+        let after = File::open(&path).expect("open");
+        let meta = after.metadata().expect("metadata");
+        append_exact(&mut tar, Path::new("second"), &meta, after).expect("append");
+        tar.into_inner().expect("finish");
+
+        let mut read = tar::Archive::new(File::open(&archive).expect("open"));
+        let entries: Vec<(String, Vec<u8>)> = read
+            .entries()
+            .expect("entries")
+            .map(|entry| {
+                let mut entry = entry.expect("a readable header");
+                let name = entry.path().expect("name").display().to_string();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).expect("bytes");
+                (name, bytes)
+            })
+            .collect();
+        let mut filled = vec![1u8; 10];
+        filled.resize(5_000, 0);
+        assert_eq!(
+            entries,
+            [
+                ("first".to_string(), filled),
+                ("second".to_string(), vec![1u8; 10])
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_takes_nested_folders_and_leaves_half_written_blobs() {
+        let (dir, db_path, snapshot) = data_dir("nested");
+        let blobs = blobs_dir(&db_path);
+        fs::create_dir_all(blobs.join("ab").join("cd")).expect("nested");
+        fs::write(blobs.join("aa"), b"one").expect("blob");
+        fs::write(blobs.join("ab").join("cd").join("ee"), b"two").expect("nested blob");
+        fs::write(blobs.join("ab").join("ff.part"), b"half").expect("half a blob");
+        let part = spool_dir(&blobs).join("7.wav.part");
+        fs::write(&part, b"RIFF").expect("spool");
+
+        let archive = dir.join("backup.tar");
+        let report = write_archive(&db_path, &snapshot, &archive).expect("backup");
+        assert_eq!(report.blob_files, 2);
+        fs::remove_dir_all(dir.join("data")).expect("lose it");
+        restore_from_tar(&db_path, &archive, false).expect("restore");
+        assert_eq!(fs::read(blobs.join("aa")).expect("blob"), b"one");
+        assert_eq!(
+            fs::read(blobs.join("ab").join("cd").join("ee")).expect("nested blob"),
+            b"two"
+        );
+        assert!(!blobs.join("ab").join("ff.part").exists());
+        assert_eq!(fs::read(&part).expect("a spool is kept"), b"RIFF");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_that_fails_leaves_no_archive() {
+        let (dir, db_path, snapshot) = data_dir("failing");
+        fs::remove_file(&snapshot).expect("no snapshot to read");
+        let archive = dir.join("backup.tar");
+        assert!(matches!(
+            write_archive(&db_path, &snapshot, &archive),
+            Err(PersistError::Archive(..))
+        ));
+        assert!(!archive.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn built_ins() -> Vec<(i64, String, bool, String)> {
         ["guest", "member", "organizer", "admin"]
             .iter()
@@ -3751,7 +4026,7 @@ mod tests {
 
     /// Migration 8 seeds `recorder` without an id. On a new database it
     /// took id 1, the guest's, and the built-in was written over it: no
-    /// such role, and every guest wearing its mic. Migration 9 puts it
+    /// such role, and every guest wearing its mic. Migration 10 puts it
     /// right from every history.
     #[test]
     fn the_recorder_role_exists_on_a_new_database_and_the_guest_wears_no_glyph() {
@@ -3767,7 +4042,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_9_repairs_the_recorder_role_of_a_database_1_5_made() {
+    fn migration_10_repairs_the_recorder_role_of_a_database_1_5_made() {
         // As 1.5.x left a new database: the guest with the recorder's
         // glyph, and no recorder.
         let mut made_by_1_5 = database_at(8);
@@ -3789,7 +4064,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_9_leaves_an_upgraded_database_as_its_admin_has_it() {
+    fn migration_10_leaves_an_upgraded_database_as_its_admin_has_it() {
         // Upgraded from before 1.5: the role came in at the first
         // custom id, and stays.
         let mut upgraded = database_at(7);
@@ -3807,13 +4082,67 @@ mod tests {
         assert_eq!(roles_in(&deleted), built_ins());
     }
 
+    /// The schema as `(name, SQL)`, and the roles as [`roles_in`] has them.
+    type Shape = (Vec<(String, String)>, Vec<(i64, String, bool, String)>);
+
+    /// Every table, index and column as declared, and every role.
+    fn shape(conn: &Connection) -> Shape {
+        let schema = conn
+            .prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        (schema, roles_in(conn))
+    }
+
+    /// A new database, one a 1.5.x server made, and one from a build
+    /// that stopped at schema 9, whether its migration 9 still held the
+    /// repairs or not.
+    #[test]
+    fn every_history_ends_in_the_same_schema_and_roles() {
+        let fresh = memory();
+        let expected = shape(&fresh.conn);
+        assert_eq!(expected.1, with_recorder_at(5));
+        assert!(expected.0.iter().any(|(name, _)| name == "users_avatar"));
+
+        let mut from_1_5 = database_at(8);
+        let mut from_9 = database_at(9);
+        assert!(shape(&from_9)
+            .0
+            .iter()
+            .any(|(name, _)| name == "recording_files"));
+        assert!(!shape(&from_9)
+            .0
+            .iter()
+            .any(|(name, _)| name == "users_avatar"));
+        let mut from_9_repaired = database_at(9);
+        from_9_repaired
+            .execute_batch(MIGRATIONS[9])
+            .expect("the repairs, as migration 9 once ran them");
+        for (from, conn) in [
+            ("schema 8", &mut from_1_5),
+            ("schema 9", &mut from_9),
+            ("schema 9 with the repairs", &mut from_9_repaired),
+        ] {
+            migrate(conn).expect("migrate");
+            sync_builtin_roles(conn).expect("built-ins");
+            assert_eq!(shape(conn), expected, "from {from}");
+            let version: u32 = conn
+                .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+                .expect("version");
+            assert_eq!(version, SCHEMA_VERSION, "from {from}");
+        }
+    }
+
     #[test]
     fn open_creates_schema_and_starts_ids_at_one() {
         let (_, next) = Sqlite::open(Path::new(":memory:")).expect("open");
         assert_eq!(next, 1);
     }
 
-    /// Ids are never handed out twice (review P3-12): with every
+    /// Ids are never handed out twice: with every
     /// message pruned, a restart used to begin again at 1, under the
     /// read marks left from before.
     #[test]
@@ -4440,16 +4769,10 @@ mod tests {
         (dir, path)
     }
 
-    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
-    }
-
     #[test]
     fn a_second_open_with_nothing_to_sync_is_not_an_external_change() {
         // Every CLI open re-synced the built-in roles, and the rewrite of
-        // unchanged rows made the server reload everything (review P1-22).
+        // unchanged rows made the server reload everything.
         let (dir, path) = scratch_db("sync");
         let (mut server, _) = Sqlite::open(&path).expect("server");
         let _ = server.changed_externally().expect("poll");
@@ -4532,6 +4855,120 @@ mod tests {
             },
         )
         .expect("prune runs on a stopped server");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `persistence.path` may name the file anything.
+    #[test]
+    fn a_running_server_is_noticed_whatever_its_database_is_called() {
+        let (dir, _) = scratch_db("named");
+        let path = dir.join("chat.sqlite");
+        let keep_all = Retention {
+            history_days: 0,
+            telemetry_days: 0,
+            file_days: 0,
+            recording_days: 0,
+        };
+        let (server, _) = Sqlite::open(&path).expect("server");
+        let archive = dir.join("backup.tar");
+        backup_to_tar(&path, &archive).expect("backup");
+        assert!(matches!(
+            restore_from_tar(&path, &archive, false),
+            Err(PersistError::Locked(_))
+        ));
+        assert!(matches!(
+            cli_prune(&path, keep_all),
+            Err(PersistError::Locked(_))
+        ));
+        server.close();
+        cli_load_policy(&path).expect("user list");
+        assert!(
+            !sidecar(&path, "-wal").exists(),
+            "a listing leaves no log behind"
+        );
+        cli_prune(&path, keep_all).expect("prune runs on a stopped server");
+
+        // What a crashed server left must not be replayed into the
+        // restored file.
+        fs::write(sidecar(&path, "-wal"), b"an old log").expect("wal");
+        fs::write(sidecar(&path, "-shm"), b"its index").expect("shm");
+        let report = restore_from_tar(&path, &archive, true).expect("restore");
+        assert!(!sidecar(&path, "-wal").exists());
+        assert!(!sidecar(&path, "-shm").exists());
+        assert_eq!(report.kept, Some(dir.join("chat.sqlite.before-restore")));
+        assert!(dir.join("chat.sqlite.before-restore").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An update can swap the program under a running server of the
+    /// version before; the CLI is then the new build on its database.
+    #[test]
+    fn a_cli_write_leaves_an_older_database_as_it_is() {
+        type Write = fn(&Path) -> Result<(), PersistError>;
+        let writes: [(&str, Write); 11] = [
+            ("invite create", |p| {
+                cli_create_invite(p, 1, None, None).map(|_| ())
+            }),
+            ("invite revoke", |p| cli_revoke_invite(p, "X").map(|_| ())),
+            ("user grant", |p| cli_set_roles(p, &[1; 32], &[1])),
+            ("user kick", |p| cli_kick(p, &[1; 32], "")),
+            ("user purge", |p| cli_purge(p, &[1; 32])),
+            ("role create", |p| {
+                cli_role_create(p, "dj", 0, "", 0).map(|_| ())
+            }),
+            ("role edit", |p| {
+                cli_role_edit(p, "dj", &RoleEdit::default()).map(|_| ())
+            }),
+            ("role delete", |p| cli_role_delete(p, "dj").map(|_| ())),
+            ("restriction add", |p| {
+                let mute = Restriction {
+                    id: 0,
+                    user_id: Some([1; 32]),
+                    key_hash: None,
+                    ip: None,
+                    kind: RestrictionKind::Voice,
+                    until: None,
+                    reason: String::new(),
+                    by: None,
+                    created_at: 0,
+                };
+                cli_restrict(p, mute).map(|_| ())
+            }),
+            ("restriction lift", |p| {
+                cli_lift_restriction(p, 1).map(|_| ())
+            }),
+            ("key link", |p| cli_set_key(p, &[1; 32], None).map(|_| ())),
+        ];
+        let (dir, path) = scratch_db("outdated");
+        fs::create_dir_all(&dir).expect("dir");
+        let server = Connection::open(&path).expect("open");
+        server
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE schema_version (version INTEGER NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (8);",
+            )
+            .expect("version table");
+        for sql in &MIGRATIONS[..8] {
+            server.execute_batch(sql).expect("migration");
+        }
+        for (name, write) in writes {
+            let refused = write(&path);
+            assert!(
+                matches!(refused, Err(PersistError::Outdated { found: 8, .. })),
+                "{name}: {refused:?}"
+            );
+        }
+        let version: u32 = server
+            .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 8);
+        assert!(!sidecar(&path, ".schema-8").exists());
+        drop(server);
+
+        // Once this build's server has migrated it, they work.
+        Sqlite::open(&path).expect("the server's start").0.close();
+        cli_create_invite(&path, 1, None, None).expect("invite create");
         let _ = fs::remove_dir_all(&dir);
     }
 

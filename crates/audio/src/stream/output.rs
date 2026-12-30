@@ -39,21 +39,19 @@
 //! phones' mix does — a prebuffer (60 ms on the desktop, the phones'
 //! 100 ms there: `Pacing::own_output`), a backlog drained by playing
 //! slightly faster, a trim past 400 ms. A worker used to sit between the two and
-//! wake every 5 ms for as long as a stream was watched, silence included
-//! (review P1-4), and on a device not at 48 kHz it held a backlog for
+//! wake every 5 ms for as long as a stream was watched, silence included, and on a device not at 48 kHz it held a backlog for
 //! good (PRODUCTION-PLAN.md CLI-14).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, SupportedStreamConfig};
 use dasp_sample::{FromSample, Sample as DaspSample, ToSample};
 use log::{error, info};
 use rtrb::{Consumer, Producer, RingBuffer};
-use rubato::{Async, FixedAsync, Resampler};
 
+use crate::resampler::{Chunk, Resampler};
 use crate::stream::pace::{PacedReader, Pacing};
 use crate::OPUS_SAMPLE_RATE;
 
@@ -95,7 +93,7 @@ pub struct StreamAudioOutput {
     /// headset): the stream is dead and the owner reopens it.
     failed: Arc<AtomicBool>,
     /// Errors the stream lived through (an xrun is one), counted on the
-    /// audio thread and logged once, when it closes (P2-48).
+    /// audio thread and logged once, when it closes.
     errors: Arc<AtomicU64>,
 }
 
@@ -261,7 +259,7 @@ impl StreamAudioOutput {
                 // (`stream::decoder`).
                 // Said once, the moment it dies; anything else (an xrun
                 // is one) is counted, not logged from the audio thread
-                // for every occurrence (P2-48).
+                // for every occurrence.
                 if matches!(
                     err.kind(),
                     cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
@@ -299,7 +297,12 @@ fn write_frames<T>(stereo: &[f32], gain: f32, out: &mut [T], ch: usize)
 where
     T: DaspSample + FromSample<f32>,
 {
-    for (pair, frame) in stereo.chunks_exact(CHANNELS).zip(out.chunks_exact_mut(ch)) {
+    for (pair, frame) in stereo
+        .as_chunks::<CHANNELS>()
+        .0
+        .iter()
+        .zip(out.chunks_exact_mut(ch))
+    {
         let left = (pair[0] * gain).clamp(-0.99, 0.99);
         let right = (pair[1] * gain).clamp(-0.99, 0.99);
         match frame {
@@ -326,17 +329,9 @@ struct Writer {
     /// Ring size, in samples.
     capacity: usize,
     device_rate: u32,
-    resample: Option<Resample>,
-}
-
-/// 48 kHz → the device's rate, fed one decoded frame at a time.
-struct Resample {
-    resampler: Async<f32>,
-    /// Left and right waiting for a whole chunk (less than one).
-    input: Vec<Vec<f32>>,
-    output: Vec<Vec<f32>>,
-    /// The output interleaved again, for the ring.
-    interleaved: Vec<f32>,
+    /// 48 kHz → the device's rate, fed one decoded frame at a time, and
+    /// what it last gave.
+    resample: Option<(Resampler<CHANNELS>, Vec<f32>)>,
 }
 
 impl Writer {
@@ -346,24 +341,10 @@ impl Writer {
         let resample = if device_rate == OPUS_SAMPLE_RATE {
             None
         } else {
-            let resampler = Async::<f32>::new_sinc(
-                f64::from(device_rate) / f64::from(OPUS_SAMPLE_RATE),
-                1.0,
-                &crate::resampler::sinc_params(),
-                RESAMPLE_CHUNK,
-                CHANNELS,
-                FixedAsync::Input,
-            )?;
-            let out_max = resampler.output_frames_max();
-            info!("Stream audio resampler: 48kHz → {device_rate}Hz");
-            Some(Resample {
-                resampler,
-                input: (0..CHANNELS)
-                    .map(|_| Vec::with_capacity(2 * RESAMPLE_CHUNK))
-                    .collect(),
-                output: vec![vec![0.0; out_max]; CHANNELS],
-                interleaved: Vec::with_capacity(out_max * CHANNELS),
-            })
+            let resampler =
+                Resampler::new(OPUS_SAMPLE_RATE, device_rate, Chunk::Input(RESAMPLE_CHUNK))?;
+            let out = Vec::with_capacity(2 * resampler.output_frames_max() * CHANNELS);
+            Some((resampler, out))
         };
         Ok((
             Self {
@@ -377,63 +358,27 @@ impl Writer {
     }
 
     fn push(&mut self, stereo: &[f32]) {
-        let Some(rs) = self.resample.as_mut() else {
+        let Some((resampler, resampled)) = self.resample.as_mut() else {
             push_frames(&mut self.producer, stereo);
             return;
         };
-        for pair in stereo.chunks_exact(CHANNELS) {
-            rs.input[0].push(pair[0]);
-            rs.input[1].push(pair[1]);
+        resampled.clear();
+        if let Err(e) = resampler.push(stereo, resampled) {
+            error!("Stream audio resampler: {e}");
         }
-        while rs.input[0].len() >= rs.resampler.input_frames_next() {
-            match rs.chunk() {
-                Ok(()) => push_frames(&mut self.producer, &rs.interleaved),
-                Err(e) => {
-                    error!("Stream audio resampler: {e}");
-                    for side in &mut rs.input {
-                        side.clear();
-                    }
-                    break;
-                }
-            }
-        }
+        push_frames(&mut self.producer, resampled);
     }
 
     /// The ring's fill, plus what waits for the resampler, in ms.
     fn queued_ms(&self) -> u32 {
         let ring = (self.capacity - self.producer.slots()) / CHANNELS;
-        let pending = self.resample.as_ref().map_or(0, |rs| rs.input[0].len());
+        let pending = self
+            .resample
+            .as_ref()
+            .map_or(0, |(resampler, _)| resampler.pending_frames());
         let ms = ring as u64 * 1000 / u64::from(self.device_rate.max(1))
             + pending as u64 * 1000 / u64::from(OPUS_SAMPLE_RATE);
         u32::try_from(ms).unwrap_or(u32::MAX)
-    }
-}
-
-impl Resample {
-    /// Resample the next input chunk into `interleaved`.
-    fn chunk(&mut self) -> Result<(), String> {
-        let needed = self.resampler.input_frames_next();
-        let expected = self.resampler.output_frames_next();
-        let input = SequentialSliceOfVecs::new(&self.input, CHANNELS, needed)
-            .map_err(|e| format!("input: {e}"))?;
-        let mut output = SequentialSliceOfVecs::new_mut(&mut self.output, CHANNELS, expected)
-            .map_err(|e| format!("output: {e}"))?;
-        let (used, produced) = self
-            .resampler
-            .process_into_buffer(&input, &mut output, None)
-            .map_err(|e| e.to_string())?;
-        for side in &mut self.input {
-            side.drain(..used.min(side.len()));
-        }
-        self.interleaved.clear();
-        for (l, r) in self.output[0][..produced]
-            .iter()
-            .zip(&self.output[1][..produced])
-        {
-            self.interleaved.push(*l);
-            self.interleaved.push(*r);
-        }
-        Ok(())
     }
 }
 
@@ -479,7 +424,7 @@ mod tests {
         let frames = consumer.slots() / CHANNELS;
         assert!((17_500..=17_700).contains(&frames), "{frames} frames");
         assert_eq!(consumer.slots() % CHANNELS, 0, "whole frames only");
-        let pending = writer.resample.as_ref().unwrap().input[0].len();
+        let pending = writer.resample.as_ref().unwrap().0.pending_frames();
         assert!(pending < RESAMPLE_CHUNK, "{pending} frames held back");
         assert!((390..=410).contains(&writer.queued_ms()));
     }

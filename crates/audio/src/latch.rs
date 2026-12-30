@@ -7,18 +7,16 @@
 //! state of a worker between callbacks), locks a `std::sync::Mutex` to
 //! find and wake it. A real-time thread taking a lock a normal thread
 //! may hold is the priority inversion the rest of the callback goes out
-//! of its way to avoid (review P2-33).
-//!
+//! of its way to avoid.
 //! Here ringing is an atomic swap and, only when that changes the flag,
 //! a [`Thread::unpark`] — a futex wake or a semaphore signal, no lock on
 //! any platform we build for. Any number of [`Ring`]s (the callback,
 //! and the owner's stop), one [`Wait`] on one thread.
-//!
 //! A waiter with nothing to do may rest ([`Wait::set_resting`]): a
 //! [`Ring::gated`] ring — the device callback's — then rings nothing,
 //! and the waiter is woken by the others, which ring only while it
 //! rests ([`Ring::ring_if_resting`]). The playback worker mixed silence
-//! a hundred times a second for a room where nobody spoke (P2-44).
+//! a hundred times a second for a room where nobody spoke.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};

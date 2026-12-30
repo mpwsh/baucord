@@ -47,7 +47,7 @@ use cpal::{BufferSize, SupportedBufferSize};
 /// matching `timeEndPeriod` in `Drop`, so each holder scopes its own:
 /// the voice engine in a room, the screen threads while a stream is
 /// shared or watched — whoever paces something by short timed waits.
-/// Nobody holds it while the app only sits connected (review P2-35).
+/// Nobody holds it while the app only sits connected.
 pub struct TimerResolutionGuard {
     #[cfg_attr(not(windows), allow(dead_code))]
     active: bool,
@@ -213,7 +213,7 @@ pub fn promote_current_thread(_buffer_frames: u32, _sample_rate: u32) -> Option<
 
 /// No-op on platforms without a real-time path. iOS has one since
 /// 1.7.0: its workers were the only ones left at default priority, the
-/// audio session raising only the device's own thread (P2-26).
+/// audio session raising only the device's own thread.
 #[cfg(not(any(
     windows,
     target_os = "macos",
@@ -300,7 +300,7 @@ pub fn request_low_latency_buffer(supported: &SupportedBufferSize, sample_rate: 
 /// A buffer for an output that only keeps an app alive and plays a
 /// chime (the iPhone's lobby, D51): 4096 frames, about 85 ms, inside
 /// what the device allows — not 10 ms, about 100 callbacks a second for
-/// hours in the background (review 2026-10, P1-7).
+/// hours in the background.
 pub fn request_quiet_buffer(supported: &SupportedBufferSize) -> BufferSize {
     match supported {
         SupportedBufferSize::Range { min, max } => BufferSize::Fixed(4096u32.clamp(*min, *max)),

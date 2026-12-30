@@ -1,5 +1,5 @@
 //! The network thread sleeps on a quiet connection and still hears a
-//! datagram at once (IOS-SPEC.md §14 D41), on every platform: Windows
+//! datagram at once (IOS-SPEC.md D41), on every platform: Windows
 //! has its own socket wait since review P1-1.
 //!
 //! A bare QUIC endpoint on loopback stands in for the server: enough
@@ -49,7 +49,7 @@ fn serve(stop: &AtomicBool, shared: &Mutex<Shared>, udp: &mut UdpIo, driver: &mu
             // Admit it, as a server does: what the client runs once
             // admitted (link stats, telemetry, reports) is what an idle
             // session costs. A connection still at its Hello did not
-            // show it (review 2026-10, P3-46).
+            // show it.
             if s.hello_bytes > 0 && !s.welcomed {
                 s.welcomed = true;
                 let welcome = protocol::ServerMessage::Welcome {
@@ -105,8 +105,7 @@ fn a_quiet_connection_sleeps_and_still_hears_a_datagram_at_once() {
         screen_tx,
         Arc::new(|| {}),
     );
-    // A headless engine, linked the way the voice thread links one
-    // (review P1-5): received voice goes straight into it.
+    // A headless engine, linked the way the voice thread links one: received voice goes straight into it.
     let engine = VoiceChat::new(VoiceChatConfig::default());
     let received = Arc::clone(engine.stats());
     net.tx
@@ -140,14 +139,13 @@ fn a_quiet_connection_sleeps_and_still_hears_a_datagram_at_once() {
     thread::sleep(Duration::from_secs(2));
 
     // ── Asleep: a quiet connection wakes only when something is due —
-    // the 5 s keep-alive and its ack, the 2 s link stats (review P1-2);
-    // the inbound watcher no longer looks twice a second (review
-    // 2026-10, P2-40). The 100 ms
+    // the 5 s keep-alive and its ack, the 2 s link stats;
+    // the inbound watcher no longer looks twice a second. The 100 ms
     // quiet tick made it about twelve; polling the socket, as Windows
     // did until review P1-1, a thousand.
     // Measured over the idle steady state, long enough to hold the 5 s
     // keep-alive and the 10 s telemetry: one second, unadmitted, saw
-    // neither (review 2026-10, P3-46).
+    // neither.
     let window = Duration::from_secs(12);
     let (passes_before, watcher_before) = (network::loop_passes(), network::watcher_wakes());
     thread::sleep(window);

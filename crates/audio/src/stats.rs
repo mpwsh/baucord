@@ -77,8 +77,7 @@ pub struct AudioStats {
     /// tried again soon. Taken by `VoiceChat::service`.
     pub device_arrived: AtomicBool,
     /// Rung by [`Self::flag`] with each of the four above: the engine's
-    /// owner waits on it instead of looking at them every second
-    /// (review 2026-10, P2-41). One token; rings it has not seen are one.
+    /// owner waits on it instead of looking at them every second. One token; rings it has not seen are one.
     trouble: (
         crossbeam_channel::Sender<()>,
         crossbeam_channel::Receiver<()>,
@@ -287,7 +286,7 @@ impl AudioStats {
     /// ([`Self::uplink_loss_updated_ms`]); `None` when it never has.
     /// The stamp is on this struct's own clock, so the age has to be
     /// taken here: the telemetry line subtracted it from Unix time, got
-    /// decades, and always said "(idle)" (review P2-19).
+    /// decades, and always said "(idle)".
     #[must_use]
     pub fn uplink_report_age_ms(&self) -> Option<u64> {
         let updated_ms = self.uplink_loss_updated_ms.load(Ordering::Relaxed);
@@ -394,8 +393,7 @@ mod tests {
 
     use super::AudioStats;
 
-    /// The report's age is measured on the stats' own clock (review
-    /// P2-19): unknown until the relay has reported, small right after.
+    /// The report's age is measured on the stats' own clock: unknown until the relay has reported, small right after.
     #[test]
     fn uplink_report_age_is_none_until_reported_then_small() {
         let stats = AudioStats::new();

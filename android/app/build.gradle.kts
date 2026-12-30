@@ -4,7 +4,7 @@
 // own preDebugBuild / preReleaseBuild. The only Java is
 // src/main/java/dev/baucord/ (the Activity and the voice service, D30,
 // D34); the launcher icon is rendered from the repo's
-// assets/icons/icon.png by the task at the bottom (D36).
+// assets/icons/icon-dog.png by the task at the bottom (D36).
 
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
@@ -21,21 +21,21 @@ plugins {
 // AGP's abiFilters so the APK only declares what it carries. Unset, a
 // release build is for phones (arm64-v8a) and any other build also runs
 // on the emulator (x86_64): a release built at a desk used to carry the
-// emulator's library too, which nobody installs (review P3-46).
+// emulator's library too, which nobody installs.
 val releaseRequested: Boolean =
     gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
 val cargoTargets: String = (project.findProperty("cargoTargets") as String?)
     ?.takeIf { it.isNotBlank() }
     ?: if (releaseRequested) "arm64-v8a" else "arm64-v8a,x86_64"
 // Cargo features for the `android` crate. Empty = the real client;
-// "hello" = M0's toolchain smoke test (spec §12).
+// "hello" = M0's toolchain smoke test (ANDROID-SPEC.md D10).
 val cargoFeatures: String = (project.findProperty("cargoFeatures") as String?) ?: ""
 // Where cargo-ndk drops the libraries (ABI subdirectories inside).
 val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 // The Cargo workspace: the repo root, one level above android/.
 val workspaceDir = rootProject.layout.projectDirectory.dir("..")
 // The version every platform ships — the public crates move together
-// (SESSION-GUIDE.md §4) — as the workspace's Cargo.toml says it, under
+// (docs/rules/protocol.md) — as the workspace's Cargo.toml says it, under
 // `[workspace.package]` (its only line that starts so). Read
 // through `providers` so Gradle tracks the file as a configuration
 // input. Not named `versionName`/`version`, which a script val would
@@ -227,7 +227,7 @@ fun cargoNdkArgs(release: Boolean): List<String> {
         "-p", "android",
     )
     // A release build takes Cargo.lock as written, like the desktop's
-    // and the server's (review 2026-10, P2-29); a debug build may still
+    // and the server's; a debug build may still
     // update it after a manifest edit.
     if (release) args += listOf("--release", "--locked")
     if (cargoFeatures.isNotBlank()) {
@@ -260,7 +260,7 @@ val cargoNdkRelease by tasks.registering(Exec::class) {
 tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(cargoNdkDebug) }
 tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(cargoNdkRelease) }
 
-// ── Launcher icon: the repo's assets/icons/icon.png (ANDROID-SPEC.md D36) ─
+// ── Launcher icon: the repo's assets/icons/icon-dog.png (ANDROID-SPEC.md D36) ─
 // Rendered at build time into generated mipmaps, so the phone shows the
 // desktop's icon and follows it when it changes. Every supported phone
 // (API 26+) uses the adaptive icon (res/mipmap-anydpi-v26), whose
@@ -369,8 +369,8 @@ androidComponents {
             "baucord${variant.name.replaceFirstChar { it.uppercase() }}LauncherIcon",
         ) {
             group = "build"
-            description = "assets/icons/icon.png → generated mipmap-*/ic_launcher_foreground.png"
-            source.set(workspaceDir.file("assets/icons/icon.png"))
+            description = "assets/icons/icon-dog.png → generated mipmap-*/ic_launcher_foreground.png"
+            source.set(workspaceDir.file("assets/icons/icon-dog.png"))
         }
         variant.sources.res?.addGeneratedSourceDirectory(icon, LauncherIconTask::outputDir)
     }

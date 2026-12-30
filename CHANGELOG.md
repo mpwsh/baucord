@@ -4,69 +4,120 @@ What changed from one release to the next, for the people who run a
 baucord server and the people who use the apps. Releases before this
 file are summed up in SESSION-GUIDE.md §3 ("Shipped").
 
-## 1.7.0 (unreleased)
+## 2.0.0 (unreleased)
 
-No 1.6.0 was released: what was being readied as 1.6.0 ships as
-1.7.0.
+No 1.6.0 or 1.7.0 was released: what was being readied under those
+numbers ships here.
 
-Transcripts of recordings. The database moves to schema 9, one way:
-back it up before you update the server (`server backup FILE.tar`).
+**Before you update.** The server and the apps update together: a 2.0.0
+server asks apps older than 1.5 to update, and a 2.0.0 app does not
+connect to a server older than 1.5. The database moves to schema 10, one
+way. The server copies it first (`baucord.db.schema-<n>` beside it), and
+a backup of your own never hurts (`server backup FILE.tar`). A database
+from any 1.x version opens.
 
+### New
+
+- **A new look, one window.** The app draws its own title bar and the
+  view's header is in it, so the window gets that height back. Places on
+  the rail at the left, the channel list always beside them, the call in
+  a card under it: microphone, sound, camera, share and leave where you
+  are, whatever you are looking at. The typeface is Open Sans. On Linux,
+  `BAUCORD_SYSTEM_TITLEBAR=1` brings the system's title bar back.
+- **Settings → Appearance.** Graphite or Black, a highlight colour
+  (Cobalt to begin with), and the text size.
+- **Channel view** fills the window with equal squares, as many as fit.
+  In a bigger call the ones shown are the last who spoke, and a small "+2
+  more" counts the rest. Tiles stay where they are: someone hidden who
+  speaks takes the place of whoever has been quiet the longest. A click
+  on the tile of someone sharing opens their stream.
+- **Settings apply as you change them**, with Undo. There is no Save.
+- **The keyboard reaches everything on the desktop.** Tab goes through
+  what can be pressed, F6 from one part of the window to the next, the
+  arrow keys inside a list, Escape closes what is on top. The ring shows
+  where you are when you use the keyboard.
+- **Phones.** A plain bar with four places, the call as a card, forms
+  that slide up with their button at the top, bigger rows and controls,
+  and Back that goes back on every page.
+- **Your phone's camera**, front or back, in a call. It pauses while the
+  app is off screen.
+- **Recordings are of the people who were there.** Whoever is in the
+  channel when Record is pressed is recorded, sees REC, and gets the
+  file. Someone who joins later is not recorded, does not get it, and has
+  a "not recorded" mark that the recorded people see.
 - **Transcripts of recordings** (`recording.transcribe` on the server,
   off by default). Each recording also gets a transcript: what each
   person said and when, as turns, with who talked over whom and for how
-  long. It is made from each speaker's own audio (the recorder already
-  decodes them apart), so crosstalk never garbles it and every line has
-  the right name. Speech to text runs on the server with Parakeet
-  through ramble-core; nothing leaves the server. The people recorded
-  get it from Server, under the recording's card: the text (one line
-  per turn, "(over …)" where someone talked over someone), the JSON
-  (every word's time, for programs and AI tools) and WebVTT captions to
-  play with the WAV — only they can download it, and it is deleted with
-  the recording. Never incomplete: a busy server makes transcripts
-  later, not shorter; a server stopped mid-recording has none for it.
-  The first transcribed recording downloads the speech model (about
-  670 MB) into `models/` in the data folder (`RAMBLE_MODELS_DIR`). New
-  wire message `RecordingTranscript` (feature bit `TRANSCRIPTS`); the
-  database moves to schema 9 (`recording_files`), one way — take a
-  backup first. Apps older than 1.7.0 get the recording without its
-  transcript. Servers built with
-  `--no-default-features` leave transcription out, as the server in
-  the desktop zips is (ONNX Runtime needs glibc 2.38, past the Linux
-  zip's 2.35 floor): transcripts come with the Docker image.
-- **The server image is Debian 13** (builder and distroless runtime),
-  for ONNX Runtime's glibc 2.38. Nothing to do on the host.
-- **Record from the call's controls.** A Record button sits after the
-  camera in Channel view's bar, and in the channel list's control bar
-  where the sidebar is wide enough, for whoever may record a channel
-  that may be recorded. It starts at once; while recording it is the
-  stop, which asks first, as the REC label's does.
-- **Channel view shows how the call is going.** A small isle left of
-  its bar (above it, centred, where it does not fit beside it) has the
-  link's health,
-  the audio and network latency, the app's CPU and memory, and while
-  you share, how many watch your stream: what the channel list's
-  status block and stream line say, which Channel view did not show.
+  long. It is made from each speaker's own audio, so crosstalk never
+  garbles it and every line has the right name. Speech to text runs on
+  the server with Parakeet through ramble-core; nothing leaves it. The
+  people recorded get it from Server, under the recording's card: the
+  text, the JSON (every word's time) and WebVTT captions to play with the
+  WAV. It is deleted with the recording. A busy server makes transcripts
+  later, not shorter; a server stopped mid-recording has none for it. The
+  first one downloads the speech model (about 670 MB) into `models/` in
+  the data folder (`RAMBLE_MODELS_DIR`). Transcripts come with the Docker
+  image; the server in the desktop zips is built without them.
+- **Messages can be 2,000 characters long** (400 before). A long one
+  folds, with Show more. A server keeps up to 4,000 bytes of one
+  (`limits.max_chat_bytes`, 2000 before), so text that is mostly emoji or
+  Chinese, Japanese or Korean stops at 1,000 to 1,300 characters; the
+  counter shows the nearer limit. A server whose config still says 2000
+  cuts the longest ones short: raise it there too.
+- **Pick several messages by dragging across them** (desktop) and copy
+  their text with Ctrl+C (Cmd+C on a Mac), one message a line.
+- **Record is a button on your channel's row** in the list, and REC takes
+  its place while it records.
+- **"Connected · 35 ms"** over the call says how the link is doing.
+  Point at it for the rest: network and audio latency, upload,
+  download, CPU and memory.
+- **Stretch**, in a stream's window, gives the picture the window's
+  shape, with nothing cut off and no bands beside it.
+- **Clear log undoes** instead of asking for a second click.
 
-- **Messages can be 1000 characters long** (400 before). A 1.7.0
-  server keeps up to 4000 bytes of one (`limits.max_chat_bytes`, 2000
-  before), room for 1000 characters of any script or emoji; a server
-  whose config still says 2000 cuts the longest ones short, so raise
-  it there too.
-- **Pick several messages by dragging across them** (desktop): press
-  on a message and drag over the others; they are highlighted, and
-  Ctrl+C (Cmd+C on a Mac) copies their text, one message a line,
-  without names or times. A drag inside one message still selects its
-  text as before; Escape, a click or another conversation drops the
-  pick.
+### Changed
+
+- **The desktop's microphone is open only in a voice channel**, as on the
+  phones. It was open from connect to disconnect: the system's microphone
+  light stayed on in the lobby, and the app woke a hundred times a second
+  to drop what it heard. Muted in a channel it stays open, so unmuting is
+  instant.
+- **Updates are checked before they are installed.** Every release
+  publishes `SHA256SUMS`, and the app refuses a download that is not the
+  file that was released.
+- **Admin opens for every role that has something to do there**, and shows
+  the sections that role may use. It took the "Open the admin panel"
+  permission, so a moderator without it had only typed lists.
+- **Slash commands that only repeated a list or a dialog are gone**:
+  `/users`, `/bans`, `/restrictions`, `/reports`, `/resolve`, `/invites`,
+  `/revoke-invite`, and `/channel create`, `keep`, `delete` and `kick`. The
+  ones about a person stay, because they also work on someone who is
+  offline, in the lobby, or holds more than one role.
+- **Notices stay long enough to read**: five seconds, and longer for long
+  ones. A warning can be read again under Activity.
+- **With "reduce motion" on in the system, nothing slides.**
+- **Linux:** the zip has an icon, a menu entry and `install.sh`, which
+  adds baucord to the applications menu (`--remove` takes it out).
+  `./baucord` still runs from the folder as it is.
+- **A new icon** on every system, and an arranged disk image on macOS.
 
 ### Fixed
 
+- **A stream brought back to the front plays on.** One opened again while
+  its window was minimized or behind another could stay on its last
+  picture.
+- **`/revoke` never leaves someone with no role**, nor strips someone
+  offline of all of theirs.
+- **A picture goes to the conversation you picked it for**, even if the
+  app reconnected while you were choosing it.
+- **Older recordings load** from the top of the Server conversation.
+- **Nobody hears of someone who deleted their account a moment after they
+  did.** A last mute or unmute could put them back in the list of whoever
+  joined later.
 - **A link opens wherever it is clicked.** A link that wrapped onto a
   second line opened only from its last line, and some only from their
-  end: Slint 1.18 checked the click against the link's last box only
-  (a patched copy of Slint's core, `third_party/i-slint-core`, until
-  Slint 1.19, which has the same fix).
+  end: the click was checked against the link's last box
+  only.
 
 - **Connecting no longer scrolls 50 old messages past you.** The chat's
   last messages arrive right after a connect, and the list showed them
@@ -85,10 +136,8 @@ back it up before you update the server (`server backup FILE.tar`).
 
 - **The REC label stays up while a recording runs.** Whenever the
   channel list changed during a recording — a channel made, edited or
-  deleted, a temporary one expiring — the label went from every
-  screen, the recording went on, and people who joined after saw and
-  heard nothing of it. The server names running recordings again with
-  every list. **The server fix alone is enough** for 1.5.x apps.
+  deleted, a temporary one expiring — the label went from every screen
+  and the recording went on.
 - **What you say after unmuting is in the recording.** After a mute, a
   released push-to-talk key or a phone's closed microphone, the
   recorder put your next words where you had stopped, in the past, and
@@ -118,8 +167,6 @@ back it up before you update the server (`server backup FILE.tar`).
   you**, as it does when you move. It stayed on, uploading from the
   lobby.
 - **A sharing restriction covers the camera too.**
-- **An admin's move cannot put an old app into a channel that is
-  being recorded**, as joining it could not.
 - **Deleting your account takes you out of the server's list of who
   may fetch a recording at once**, not at its next restart. The
   recordings you were in stay for the others (`web/privacy.html` and

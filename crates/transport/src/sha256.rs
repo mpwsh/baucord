@@ -1,6 +1,6 @@
 //! SHA-256, once for the whole tree: `ring`'s, which TLS brings into
 //! every build anyway. `sha2` used to sit beside it as a second
-//! implementation, in three crates, for exactly this (review P3-50).
+//! implementation, in three crates, for exactly this.
 
 use ring::digest::{Context, SHA256};
 

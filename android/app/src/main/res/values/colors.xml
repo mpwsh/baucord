@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- theme.slint: bg-primary and accent -->
+    <!-- theme.slint: ground, and cobalt -->
     <color name="baucord_bg">#1A1D21</color>
+    <!-- The launcher icon's ground (scripts/icon-masters.py). -->
+    <color name="baucord_icon_bg">#26292E</color>
     <color name="baucord_accent">#1264A3</color>
 </resources>

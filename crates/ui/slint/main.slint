@@ -6,113 +6,110 @@
 // an overlay here — which retires the orphaned-popup / focus-churn
 // machinery wholesale (there is nothing to strand on the desktop).
 
-// The app's typeface (1.5): Inter 4.1, the weights the UI uses.
-import "../fonts/Inter-Regular.ttf";
-import "../fonts/Inter-Medium.ttf";
-import "../fonts/Inter-SemiBold.ttf";
-import "../fonts/Inter-Bold.ttf";
-import "../fonts/Inter-Italic.ttf";
-import "../fonts/Inter-SemiBoldItalic.ttf";
+// The app's typeface, in the weights the UI uses.
+import "../fonts/OpenSans-Regular.ttf";
+import "../fonts/OpenSans-SemiBold.ttf";
+import "../fonts/OpenSans-Bold.ttf";
+import "../fonts/OpenSans-Italic.ttf";
+import "../fonts/OpenSans-SemiBoldItalic.ttf";
 import { IconSet, IconDisplay } from "@lucide";
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
-import { State, Logic, ChatSelect, StageTile, Phase, UserRow, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry } from "globals.slint";
+import { State, Logic, ChatSelect, StageTile, Phase, UserRow, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry, Pane, Grade } from "globals.slint";
 import { ConnectView } from "connect.slint";
 import { StartupView } from "startup.slint";
 import { Sidebar } from "sidebar.slint";
-import { Rail, Inbox, InboxEmpty, Stage } from "views.slint";
+import { Stage } from "stage.slint";
+import { Inbox, InboxEmpty } from "inbox.slint";
+import { LinkDetails } from "call.slint";
 import { ChatPane } from "chat.slint";
-import { Btn, IconBtn, Modal, PageRect, Field, FieldLabel, Hint, Dropdown, CheckRow, AvatarTile, MenuPanel, RoleGlyph, TipLayer, Toast } from "widgets.slint";
-import { SettingsPanel, SettingsState, SettingsLogic } from "settings.slint";
+import { SettingsPanel, SettingsState, SettingsLogic, SettingsField } from "settings.slint";
 import { AdminPanel, AdminState, AdminLogic, AdminUserRow, AdminRoleRow, AdminRestrictionRow, AdminInviteRow, AdminChannelRow, AdminBlobRow, AdminAuditRow } from "admin.slint";
+import { Dialogs } from "dialogs.slint";
+import { Gallery } from "gallery.slint";
+import { MenuLayer } from "menu.slint";
+import { ProfileCard } from "card.slint";
+import { PageRect, Toast } from "kit/overlays.slint";
+import { TipLayer } from "kit/tip.slint";
+import { FocusRing } from "kit/pressable.slint";
+import { ThemeName, HighlightName } from "theme.slint";
+import { CaptionButtons, Chrome, Rail, ResizeEdges, StripDrag, TabBar, WindowEdge, WindowLogic } from "kit/header.slint";
 import { StreamViewerWindow, StreamViewerPanel } from "viewer.slint";
 
 import { BaucordTray, TrayPerson } from "tray.slint";
 
-export { SettingsState, SettingsLogic, StreamViewerWindow, BaucordTray, TrayPerson, State, Logic, ChatSelect, Tr, Theme, Phase, UserRow, StageTile, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry }
+export { SettingsState, SettingsLogic, SettingsField, StreamViewerWindow, BaucordTray, TrayPerson, State, Logic, ChatSelect, Tr, Theme, Phase, UserRow, StageTile, ChatRow, EmojiRow, KeybindRow, ServerRow, ModAction, ToastKind, MenuEntry, Pane, Grade }
+export { ThemeName, HighlightName, Chrome, WindowEdge, WindowLogic }
 export { AdminState, AdminLogic, AdminUserRow, AdminRoleRow, AdminRestrictionRow, AdminInviteRow, AdminChannelRow, AdminBlobRow, AdminAuditRow }
 
-/// The strip between two columns (1.5): a step lighter than the
-/// ground, with a grip, and the drag that moves it. Only a line follows
-/// the pointer (the window draws it); the width lands on release.
-component EdgeStrip inherits Rectangle {
-    callback begin();
+/// The channel list's right edge: a line, wider to the pointer than it
+/// looks, that drags the list's width. Only a second line follows the
+/// drag; the width lands on release, or every message would wrap again
+/// at each move.
+component ColumnEdge inherits TouchArea {
     callback moving(dx: length);
     callback done(dx: length);
-    callback cancelled();
-    background: Theme.bg-tertiary;
+    callback dropped();
+    width: 7px;
+    mouse-cursor: MouseCursor.col-resize;
+    property <bool> dragging: false;
+    // Its top end is in the title strip, which macOS moves the window by.
+    property <bool> held: root.has-hover || root.dragging;
+    changed held => { WindowLogic.pin(root.held); }
+    pointer-event(ev) => {
+        if (ev.button != PointerEventButton.left) { return; }
+        if (ev.kind == PointerEventKind.down) {
+            self.dragging = true;
+        } else if (ev.kind == PointerEventKind.up && self.dragging) {
+            self.dragging = false;
+            root.done(self.mouse-x - self.pressed-x);
+        } else if (ev.kind == PointerEventKind.cancel) {
+            self.dragging = false;
+            root.dropped();
+        }
+    }
+    moved => { if (self.dragging) { root.moving(self.mouse-x - self.pressed-x); } }
     Rectangle {
-        x: 0;
+        x: 3px;
         width: 1px;
-        background: Theme.border;
-    }
-    Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: 2px;
-        height: 32px;
-        border-radius: 1px;
-        background: ta.has-hover || ta.pressed ? Theme.accent-text : Theme.grip;
-    }
-    ta := TouchArea {
-        mouse-cursor: MouseCursor.col-resize;
-        property <bool> dragging: false;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                self.dragging = true;
-                root.begin();
-            } else if (ev.kind == PointerEventKind.up && self.dragging) {
-                self.dragging = false;
-                root.done(self.mouse-x - self.pressed-x);
-            } else if (ev.kind == PointerEventKind.cancel) {
-                self.dragging = false;
-                root.cancelled();
-            }
-        }
-        moved => {
-            if (self.pressed) { root.moving(self.mouse-x - self.pressed-x); }
-        }
+        background: root.has-hover || root.dragging ? Theme.edge : Theme.rule;
     }
 }
 
 export component MainWindow inherits Window {
     title: "baucord";
-    background: Theme.bg-primary;
-    // Inter (1.5), embedded: the same type on every platform rather
+    background: Theme.ground;
+    // Slint sets the frame from this, whatever the window was made with.
+    no-frame: WindowLogic.chrome == Chrome.own;
+    // Open Sans, embedded: the same type on every platform rather
     // than each system's own (fonts/, cut to the scripts the app shows;
     // a character outside them falls back to the system's fonts).
-    default-font-family: "Inter";
+    default-font-family: "Open Sans";
     // The app is dark whatever the OS is: the stock widgets drawn from
     // the style's palette (scrollbars, Settings → About's AboutSlint on
     // a phone) follow.
     init => { Palette.color-scheme = ColorScheme.dark; }
     preferred-width: 1000px;
     preferred-height: 640px;
-    min-width: 500px;
+    min-width: 360px;
     min-height: 400px;
-    // The tray's icon (assets/icons/tray.png, made by hand from the app
-    // icon, on a disc). On Windows Slint gives it to the taskbar button
-    // and Alt-Tab too; the exe's own icon (desktop/build.rs, icon.ico)
-    // is the full painting.
-    icon: @image-url("../../../assets/icons/tray.png");
+    // Windows shows it on the taskbar button and in Alt-Tab too.
+    icon: @image-url("../../../assets/icons/window.png");
 
-    // Share-dialog local state
-    property <bool> share-dialog-open: false;
     // The main screen is drawn: not under an opaque page. What it
     // shows waits while it is covered (`AppState::main_on_screen`).
     property <bool> main-shown: State.phase == Phase.main && !State.watch-open
         && !State.settings-open && !State.admin-open
         // A phone's picture viewer is opaque: the chat under it was
-        // drawn every frame of a looping GIF (review 2026-10, P3-17).
+        // drawn every frame of a looping GIF.
         && !(State.viewer-open && root.viewer-compact);
     changed main-shown => {
         if (self.main-shown) { Logic.main-screen-shown(); }
     }
-    property <int> share-monitor: State.default-monitor;
-    property <int> share-quality: State.default-quality;
-    property <int> share-scope: State.default-scope;   // 0 = my channel, 1 = everyone
-
+    // Drawn, and in a window someone can see: the one answer to "is it
+    // on screen", for this file and for the host.
+    out property <bool> main-on-screen: root.main-shown && State.app-shown;
     public function chat-pin-bottom() { chat-pane.pin-to-bottom(); }
     public function chat-follow-appended() -> bool { return chat-pane.follow-appended(); }
     // The shell calls this after anything that took the keyboard (a
@@ -126,6 +123,12 @@ export component MainWindow inherits Window {
     // Escape and Back would find nothing and typing would go to a chat
     // nobody sees (D71).
     public function focus-composer() {
+        // What opened it, when the keyboard did.
+        if (FocusRing.give-back()) { return; }
+        root.focus-default();
+    }
+    /// A place for the keyboard where nothing waits for it.
+    function focus-default() {
         if (State.settings-open || State.admin-open) {
             root.page-focus-tick += 1;
         } else if (State.phase != Phase.main) {
@@ -133,10 +136,20 @@ export component MainWindow inherits Window {
             // composer on screen to type into; `nav-keys` keeps a
             // holder for Back.
             nav-keys.focus();
-        } else if (!State.touch-host) {
+        } else if (!State.touch-host || chat-pane.owes-history()) {
             chat-pane.focus-composer();
         } else if (!chat-pane.composer-focused()) {
             nav-keys.focus();
+        }
+    }
+    // What was asked for did not take it: it went with what it did, or
+    // cannot be used now.
+    Timer {
+        interval: 50ms;
+        running: FocusRing.wanted > 0 && FocusRing.floor <= FocusRing.wanted-floor;
+        triggered => {
+            FocusRing.give-up();
+            root.focus-default();
         }
     }
     // Bumped by `focus-composer` while a page is open; the open page's
@@ -158,14 +171,7 @@ export component MainWindow inherits Window {
         height: 100%;
         background: root.repaint-flip ? #FFFFFF01 : transparent;
     }
-    public function open-share-dialog() {
-        share-monitor = State.default-monitor;
-        share-quality = State.default-quality;
-        // Prefilled from the last share (saved settings) — the dialog
-        // shows exactly what the share hotkey would start.
-        share-scope = State.default-scope;
-        share-dialog-open = true;
-    }
+    public function open-share-dialog() { dialogs.open-share(); }
 
     // ── Phases ─────────────────────────────────────────────────────
     // The main screen is a persistent instance (visible-gated, not
@@ -181,7 +187,7 @@ export component MainWindow inherits Window {
     property <length> keyboard-overlap: root.virtual-keyboard-size.height > 0
         ? Math.max(0px, root.height - root.virtual-keyboard-position.y) : 0px;
     // The system's edges: the larger of what the window reports and
-    // what the host measured itself (iOS, IOS-SPEC.md §14 D39 — the
+    // what the host measured itself (iOS, IOS-SPEC.md D39 — the
     // window's value was 0 under an iPhone SE's status bar).
     property <length> edge-left: Math.max(root.safe-area-insets.left, State.host-inset-left);
     property <length> edge-top: Math.max(root.safe-area-insets.top, State.host-inset-top);
@@ -207,72 +213,137 @@ export component MainWindow inherits Window {
         width: root.page-width;
         height: root.page-height;
     }
-    if State.phase == Phase.connect : ConnectView {
+    // Not under a page: Tab went on from Settings into fields nobody
+    // sees. What was typed is in `State`.
+    if State.phase == Phase.connect && !root.pages-open : ConnectView {
         x: root.inset-left;
         y: root.inset-top;
         width: root.page-width;
         height: root.page-height;
         top-clearance: root.connect-notices-height;
     }
-    // ── Wide and narrow (ANDROID-SPEC.md D26) ──────────────────────
-    // Wide: the sidebar and the chat side by side, the edge between
-    // them draggable. Narrow (a phone held upright): one page at a
-    // time — the sidebar as a full-width list; tapping General or a DM
-    // slides the chat in from the right, and the chat header's arrow
-    // (or Android's Back) slides the list back. The width alone
-    // decides, so a phone turned sideways or a desktop window made
-    // narrow follows.
-    // `out`: the app asks which settings section is on screen
-    // (`settingsui::SettingsSurface::section_showing`).
-    out property <bool> narrow: root.width < 600px;
-    // The image viewer gives the picture the whole screen: a phone, or
-    // a window as narrow as one. Its 16 px margins and the two arrows
-    // beside the picture left it under two thirds of a phone's width.
-    property <bool> viewer-compact: root.narrow || State.touch-host;
-    // 0 = the list, 1 = the chat; animated, so the pages slide.
-    property <float> chat-shown: State.narrow-chat-open ? 1 : 0;
-    animate chat-shown { duration: 220ms; easing: ease-out; }
-    property <bool> chat-page: root.narrow && State.narrow-chat-open
-        && State.phase == Phase.main;
-    // Back has to reach a key handler that takes it, or Android
-    // finishes the activity: the handler is `nav-keys` below, which
-    // only sees keys while it or something inside it has focus.
-    // Opening the chat page gives it focus (a tap on the composer
-    // then takes it over; nav-keys still sees Back first). Leaving it
-    // takes focus off the composer it hides, so the keyboard goes too.
-    // (Not when the page changes because the window widened or the
-    // session ended: the composer or the connect view keeps its focus.)
-    changed chat-page => {
-        if (root.narrow && State.phase == Phase.main
-            && (!root.chat-page || !chat-pane.composer-focused())) {
+    // ── Wide, narrow and touch ─────────────────────────────────────
+    // Wide: the rail, the channel list and the pane. Narrow: the rail,
+    // and the list or the pane in the same room. A phone: the list or
+    // the pane over a tab bar. The width alone decides between the
+    // first two, so a window made small follows.
+    /// The app asks which of the two is on screen.
+    out property <bool> narrow: Theme.touch || root.width < 640px;
+    /// The image viewer gives the picture the whole screen.
+    property <bool> viewer-compact: root.narrow;
+    property <bool> pages-open: State.settings-open || State.admin-open;
+    property <bool> list-shown: !root.narrow || !State.pane-open;
+    property <bool> pane-shown: !root.narrow || State.pane-open;
+    // The tabs give their room to the soft keyboard.
+    property <bool> tabs-shown: Theme.touch && root.keyboard-overlap <= 0px;
+    property <length> tabs-h: root.tabs-shown ? 60px + root.edge-bottom : 0px;
+    /// A conversation takes the inbox's place: no room for both.
+    out property <bool> drill: root.narrow || main-screen.pane-w < 700px;
+    property <bool> talk-open: State.pane == Pane.messages && root.drill && State.narrow-chat-open;
+    // 0 the inbox, 1 the conversation. On a phone it slides; beside a
+    // rail there is no edge for it to come from, and it went over it.
+    property <float> talk-slide: root.talk-open ? 1 : 0;
+    animate talk-slide { duration: Theme.touch ? Theme.slide : 0ms; easing: ease-out; }
+    /// F6: from one part of the window to the next — the rail, the
+    /// channel list, the call, the pane, the composer.
+    property <int> region: 4;
+    /// The part the keyboard is in now, whatever brought it there.
+    function region-here() -> int {
+        return chat-pane.composer-focused() ? 4
+            : FocusRing.moved == 0 ? root.region
+            : Theme.touch && FocusRing.y >= main-screen.absolute-position.y + main-screen.height ? 0
+            : !Theme.touch && FocusRing.x < side.absolute-position.x ? 0
+            : !side.visible || FocusRing.x >= side.absolute-position.x + side.width ? 3
+            : Theme.touch || FocusRing.y < side.absolute-position.y + side.list-end ? 1 : 2;
+    }
+    /// Whether that part is there: a narrow window shows the list or the
+    /// pane, and a phone has its tabs where the rail is.
+    pure function has-region(at: int) -> bool {
+        return at == 0 ? !Theme.touch || root.tabs-shown
+            : at == 1 ? root.list-shown
+            : at == 2 ? root.list-shown && !Theme.touch
+            : at == 3 ? root.pane-shown
+            : root.pane-shown && chat-pane.visible;
+    }
+    pure function region-after(at: int, by: int) -> int {
+        let a = Math.mod(at + by + 5, 5);
+        if (root.has-region(a)) { return a; }
+        let b = Math.mod(a + by + 5, 5);
+        if (root.has-region(b)) { return b; }
+        let c = Math.mod(b + by + 5, 5);
+        return root.has-region(c) ? c : Math.mod(c + by + 5, 5);
+    }
+    function next-region(back: bool) {
+        FocusRing.keyboard();
+        // A page is one part, beside the rail.
+        if (root.pages-open) { root.page-focus-tick += 1; return; }
+        root.region = root.region-after(root.region-here(), back ? -1 : 1);
+        if (root.region == 0) {
+            if (Theme.touch) { root.tabs-focus-tick += 1; } else { rail.take-focus(); }
+        }
+        else if (root.region == 1) { side.focus-list(); }
+        else if (root.region == 2) { side.focus-call(); }
+        else if (root.region == 3) {
+            if (chat-pane.visible) { chat-pane.focus-history(); }
+            else { root.pane-focus-tick += 1; }
+        } else { chat-pane.focus-composer(); }
+    }
+    property <int> tabs-focus-tick: 0;
+    property <int> pane-focus-tick: 0;
+    property <bool> can-step-back: State.phase == Phase.main && !root.pages-open
+        && (root.talk-open || (root.narrow && State.pane-open));
+    // Back has to reach a key handler that takes it, or Android ends
+    // the activity: `nav-keys` sees keys only while it, or something
+    // inside it, has the focus.
+    changed can-step-back => {
+        if (Theme.touch && State.phase == Phase.main && !chat-pane.composer-focused()) {
             nav-keys.focus();
         }
     }
-    // While the sidebar's edge is dragged, only a line moves: the
-    // width lands on release. Re-laying out the chat (every message
-    // re-wraps) on every pointer move flickered the whole window.
-    property <length> sidebar-preview: -1px;
-    // The same for the right panel's edge beside Channel view: the
-    // panel's width while dragged, -1 otherwise.
-    property <length> panel-preview: -1px;
+    function step-back() {
+        if (root.talk-open) {
+            State.narrow-chat-open = false;
+        } else {
+            Logic.pane-back();
+        }
+    }
+    property <length> side-preview: -1px;
+    /// Escape on the rail beside a page: the page's to answer.
+    property <int> page-escapes: 0;
+
     nav-keys := FocusScope {
-        // Only ever focused on purpose: a click must leave the
-        // desktop's composer its focus, and Tab must not stop here.
+        // Focused on purpose only: a click leaves the composer its
+        // caret, and Tab does not stop here.
         focus-on-click: false;
         focus-on-tab-navigation: false;
         width: 100%;
         height: 100%;
-        // The capture phase, so Back is ours before any field inside
-        // (a read-only message row forwards every key it gets).
+        // The capture phase, so Back is ours before any field inside.
         capture-key-pressed(ev) => {
-            // Back drops an edit first, as Escape does (review 2026-10,
-            // P3-18), then leaves the conversation.
+            // Back drops an edit first, as Escape does.
             if (ev.text == Key.Back && State.editing) {
                 Logic.edit-cancel();
                 return accept;
             }
-            if (ev.text == Key.Back && root.chat-page) {
-                State.narrow-chat-open = false;
+            if (ev.text == Key.Back && root.can-step-back) {
+                root.step-back();
+                return accept;
+            }
+            if (ev.text == Key.F6) {
+                root.next-region(ev.modifiers.shift);
+                return accept;
+            }
+            reject
+        }
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape && root.pages-open) {
+                root.page-escapes += 1;
+                return accept;
+            }
+            // A letter typed on a button or a list is the next message's.
+            if (!root.pages-open && chat-pane.visible && ev.text != ""
+                && !ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
+                && Logic.type-through(ev.text)) {
                 return accept;
             }
             reject
@@ -281,342 +352,163 @@ export component MainWindow inherits Window {
             x: root.inset-left;
             y: root.inset-top;
             width: root.page-width;
-            height: root.page-height;
-            // Not under an opaque page either (a phone's stream or
-            // Settings page): the GPU renderers repaint the whole
-            // window every frame, so a 60 fps stream also drew the
-            // chat underneath (review P1-10). Hidden is not removed:
-            // the chat pane keeps its rows and scroll, and a page
-            // closing hands the focus back as before.
-            visible: root.main-shown;
-            // The chat pane is a persistent instance (the shell drives
-            // its scroll and composer at any time), so every column is
-            // placed by hand rather than swapped with `if`.
-            //
-            // 1.5: the rail at every width, then the columns it shows —
-            // the main one (the channel list or Channel view) and the
-            // chat — or Messages: the inbox and the conversation picked
-            // in it. Channel view takes the room the chat leaves; beside
-            // the list the chat does. Narrow, one column at a time (the
-            // main one if any, else the chat), and a conversation slides
-            // in over the inbox.
-            property <length> rail-w: 64px;
-            property <bool> msgs: State.view-messages;
-            property <bool> in-call: State.stage-name != "";
-            // The main column: 1 the list, 2 Channel view, 0 none.
-            property <int> main: State.view-main == 2 && !self.in-call ? 1 : State.view-main;
-            property <bool> chat-wanted: State.view-chat || self.main == 0;
-            property <bool> list-on: self.main == 1;
-            property <bool> stage-on: self.main == 2;
-            property <bool> chat-on: self.chat-wanted && !(root.narrow && self.main != 0);
+            height: root.height - root.inset-top - (root.tabs-shown ? root.tabs-h : root.inset-bottom);
+            // Hidden, not removed, under an opaque page: the chat pane
+            // keeps its rows and scroll, and a renderer that repaints
+            // the whole window does not draw it underneath.
+            visible: State.phase == Phase.main && !State.watch-open
+                && !(State.viewer-open && root.viewer-compact);
+            property <length> rail-w: Theme.touch ? 0px : Theme.rail-w;
             property <length> rest: self.width - self.rail-w;
-            // The strip between two columns: its grip says the edge can
-            // be dragged.
-            property <length> strip: 8px;
-            property <bool> pair: self.chat-on && self.main != 0;
-            property <length> side-w: self.pair ? Math.min(State.sidebar-width, self.rest - 300px) : self.rest;
-            property <length> panel-w: !self.chat-on ? 0px
-                : !self.pair ? self.rest
-                : self.list-on ? self.rest - self.side-w - self.strip
-                : Math.clamp(State.panel-width, 300px, Math.max(300px, self.rest - 300px - self.strip));
-            property <length> stage-w: self.pair ? self.rest - self.panel-w - self.strip : self.rest;
-            property <length> inbox-w: root.narrow ? self.rest : Math.min(340px, self.rest * 0.45);
-            // Cameras are watched only while Channel view can be seen
-            // (the host subscribes and lets go on this edge).
-            property <bool> stage-seen: stage-box.visible && root.main-shown && State.app-shown;
+            property <length> side-w: root.narrow ? self.rest
+                : Math.clamp(State.sidebar-width, 220px, Math.max(220px, self.rest - 340px));
+            property <length> pane-x: root.narrow ? self.rail-w : self.rail-w + self.side-w;
+            property <length> pane-w: self.width - self.pane-x;
+            property <length> inbox-w: root.drill ? self.pane-w : 300px;
+            property <bool> at-messages: State.pane == Pane.messages;
+            property <bool> pane-on: root.pane-shown && !root.pages-open;
+            // Cameras are watched only while Channel view can be seen.
+            property <bool> stage-seen: stage-box.visible && root.main-on-screen;
             changed stage-seen => { Logic.stage-shown(self.stage-seen); }
-            Rail {
+
+            // The strip's first cell, over the rail: something to drag, and
+            // room for macOS's three buttons.
+            if !Theme.touch : Rectangle {
                 x: 0;
                 y: 0;
-                // In front of the inbox sliding out to the left.
-                z: 2;
                 width: main-screen.rail-w;
-                height: main-screen.height;
-                list-on: !main-screen.msgs && main-screen.list-on;
-                stage-on: !main-screen.msgs && main-screen.stage-on;
-                chat-on: !main-screen.msgs && main-screen.chat-on;
+                height: Theme.header-h;
+                background: Theme.bar;
+                StripDrag { }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
             }
-            sidebar-box := Rectangle {
+            rail := Rail {
+                visible: !Theme.touch;
+                x: 0;
+                y: Theme.header-h;
+                height: main-screen.height - Theme.header-h;
+                chosen: State.settings-open ? 5 : State.admin-open ? 4
+                    : root.narrow && !State.pane-open ? 0
+                    : State.pane == Pane.call ? 1 : State.pane == Pane.chat ? 2 : 3;
+                places: State.perm-panel ? [
+                    { id: 1, icon: IconSet.LayoutGrid, name: Tr.view-stage },
+                    { id: 2, icon: IconSet.Hash, name: Tr.chat, count: State.general-unread },
+                    { id: 3, icon: IconSet.MessagesSquare, name: Tr.messages, count: State.dm-unread-total },
+                    { id: 4, icon: IconSet.Shield, name: Tr.admin-title, foot: true },
+                    { id: 5, icon: IconSet.Settings, name: Tr.settings, foot: true },
+                ] : [
+                    { id: 1, icon: IconSet.LayoutGrid, name: Tr.view-stage },
+                    { id: 2, icon: IconSet.Hash, name: Tr.chat, count: State.general-unread },
+                    { id: 3, icon: IconSet.MessagesSquare, name: Tr.messages, count: State.dm-unread-total },
+                    { id: 5, icon: IconSet.Settings, name: Tr.settings, foot: true },
+                ];
+                picked(id) => {
+                    if (id == 4) { Logic.admin-open(); }
+                    else if (id == 5) { Logic.open-settings(); }
+                    else { Logic.view-picked(id); }
+                }
+            }
+            side := Sidebar {
                 x: main-screen.rail-w;
+                y: 0;
                 width: main-screen.side-w;
                 height: parent.height;
-                y: 0;
-                visible: !main-screen.msgs && main-screen.list-on;
-                // Above the chat pane, so a tooltip at the edge is not
-                // painted over by it.
-                z: 1;
-                Sidebar { }
+                visible: root.list-shown && !root.pages-open;
+                ends-window: root.narrow;
             }
             stage-box := Rectangle {
-                x: main-screen.rail-w;
-                width: main-screen.stage-w;
-                height: parent.height;
+                x: main-screen.pane-x;
                 y: 0;
-                visible: !main-screen.msgs && main-screen.stage-on;
-                Stage { narrow: root.narrow; }
+                width: main-screen.pane-w;
+                height: parent.height;
+                visible: main-screen.pane-on && State.pane == Pane.call;
+                // Made when it is first wanted: its tiles would measure
+                // themselves for nobody.
+                if stage-box.visible : Stage {
+                    focus-tick: root.pane-focus-tick;
+                    ends-window: true;
+                    can-go-back: root.narrow && !Theme.touch;
+                    back => { Logic.pane-back(); }
+                }
             }
-            // The strip after the channel list: drags its width.
-            if !main-screen.msgs && main-screen.list-on && main-screen.pair : EdgeStrip {
-                x: main-screen.rail-w + main-screen.side-w;
-                width: main-screen.strip;
-                height: main-screen.height;
-                // From the width shown, which a narrow window holds
-                // below the stored one: the drag jumped to the stored
-                // width at its first move (P3-43).
-                pure function target(dx: length) -> length {
-                    return Math.clamp(main-screen.side-w + dx, 220px, Math.min(480px, root.width - 360px));
-                }
-                begin => { root.sidebar-preview = main-screen.rail-w + main-screen.side-w; }
-                moving(dx) => { root.sidebar-preview = main-screen.rail-w + self.target(dx); }
-                done(dx) => {
-                    State.sidebar-width = self.target(dx);
-                    root.sidebar-preview = -1px;
-                    Logic.sidebar-resized(State.sidebar-width);
-                }
-                cancelled => { root.sidebar-preview = -1px; }
-            }
-            // The strip between Channel view and the chat: drags the
-            // chat's width.
-            if !main-screen.msgs && main-screen.stage-on && main-screen.pair : EdgeStrip {
-                x: main-screen.rail-w + main-screen.rest - main-screen.panel-w - main-screen.strip;
-                width: main-screen.strip;
-                height: main-screen.height;
-                pure function target(dx: length) -> length {
-                    return Math.clamp(State.panel-width - dx, 300px,
-                        Math.max(300px, main-screen.rest - 300px - main-screen.strip));
-                }
-                begin => { root.panel-preview = State.panel-width; }
-                moving(dx) => { root.panel-preview = self.target(dx); }
-                done(dx) => {
-                    State.panel-width = self.target(dx);
-                    root.panel-preview = -1px;
-                    Logic.panel-resized(State.panel-width);
-                }
-                cancelled => { root.panel-preview = -1px; }
-            }
-            inbox-box := Rectangle {
-                // Narrow: pushed out to the left as the conversation
-                // comes in from the right.
-                x: main-screen.rail-w - (root.narrow ? root.chat-shown * main-screen.rest : 0px);
+            if main-screen.pane-on && main-screen.at-messages && root.talk-slide < 1 : Inbox {
+                focus-tick: root.pane-focus-tick;
+                x: main-screen.pane-x - (root.drill ? root.talk-slide * main-screen.pane-w : 0px);
+                y: 0;
                 width: main-screen.inbox-w;
                 height: parent.height;
-                y: 0;
-                visible: main-screen.msgs && (!root.narrow || root.chat-shown < 1);
-                Inbox { narrow: root.narrow; }
-                if !root.narrow : Rectangle {
-                    x: parent.width - 1px;
-                    width: 1px;
-                    background: Theme.bg-tertiary;
-                }
+                ends-window: root.drill;
+                can-go-back: root.narrow && !Theme.touch;
+                back => { Logic.pane-back(); }
             }
-            if main-screen.msgs && !root.narrow && State.active-dm < 0 : InboxEmpty {
-                x: main-screen.rail-w + main-screen.inbox-w;
-                width: main-screen.rest - main-screen.inbox-w;
+            if main-screen.pane-on && main-screen.at-messages && !root.drill && State.active-dm < 0 : InboxEmpty {
+                x: main-screen.pane-x + main-screen.inbox-w;
+                y: 0;
+                width: main-screen.pane-w - main-screen.inbox-w;
                 height: parent.height;
+                ends-window: true;
             }
             chat-pane := ChatPane {
-                narrow: root.narrow;
-                // Hidden by the rail (the panel closed, Messages with no
-                // conversation) is not drawn either: its follow timer
-                // ran for a chat nobody saw (P2-62).
-                drawn: root.main-shown && State.app-shown && self.visible;
-                // A step lighter beside another column; the window's
-                // own ground when it has the room to itself.
-                ground: main-screen.msgs || !main-screen.pair ? Theme.bg-primary : Theme.bg-panel;
-                x: main-screen.msgs
-                    ? (root.narrow ? main-screen.rail-w + (1 - root.chat-shown) * main-screen.rest
-                        : main-screen.rail-w + main-screen.inbox-w)
-                    : main-screen.rail-w + main-screen.rest - main-screen.panel-w;
+                // A way back in its header: over the list of a narrow
+                // window, or over the inbox.
+                narrow: main-screen.at-messages && root.drill;
+                over-list: !main-screen.at-messages && root.narrow && !Theme.touch;
+                drawn: root.main-on-screen && self.visible;
+                ends-window: true;
+                x: main-screen.pane-x + (!main-screen.at-messages ? 0px
+                    : root.drill ? (1 - root.talk-slide) * main-screen.pane-w : main-screen.inbox-w);
                 y: 0;
-                width: main-screen.msgs
-                    ? (root.narrow ? main-screen.rest : main-screen.rest - main-screen.inbox-w)
-                    : main-screen.panel-w;
+                width: main-screen.pane-w - (main-screen.at-messages && !root.drill ? main-screen.inbox-w : 0px);
                 height: parent.height;
-                visible: main-screen.msgs
-                    ? (root.narrow ? root.chat-shown > 0 : State.active-dm >= 0)
-                    : main-screen.chat-on;
+                visible: main-screen.pane-on && (State.pane == Pane.chat
+                    || (main-screen.at-messages && (root.drill ? root.talk-slide > 0 : State.active-dm >= 0)));
+            }
+            if !root.narrow && !root.pages-open : ColumnEdge {
+                x: main-screen.pane-x - 4px;
+                y: 0;
+                z: 2;
+                height: parent.height;
+                pure function target(dx: length) -> length {
+                    return Math.clamp(main-screen.side-w + dx, 220px, Math.min(480px, main-screen.rest - 340px));
+                }
+                moving(dx) => { root.side-preview = main-screen.rail-w + self.target(dx); }
+                done(dx) => {
+                    State.sidebar-width = self.target(dx);
+                    root.side-preview = -1px;
+                    Logic.sidebar-resized(State.sidebar-width);
+                }
+                dropped => { root.side-preview = -1px; }
+            }
+            LinkDetails {
+                width: 100%;
+                height: 100%;
+                visible: side.visible;
             }
         }
+        if root.tabs-shown && State.phase == Phase.main && !State.watch-open && !root.pages-open : TabBar {
+            x: 0;
+            y: root.height - self.height;
+            width: root.width;
+            inset: root.edge-bottom;
+            focus-tick: root.tabs-focus-tick;
+            chosen: !State.pane-open ? 0 : State.pane == Pane.call ? 1 : State.pane == Pane.chat ? 2 : 3;
+            places: [
+                { id: 0, icon: IconSet.List, name: Tr.channels },
+                { id: 1, icon: IconSet.LayoutGrid, name: Tr.view-call },
+                { id: 2, icon: IconSet.Hash, name: Tr.chat, count: State.general-unread },
+                { id: 3, icon: IconSet.MessagesSquare, name: Tr.messages, count: State.dm-unread-total },
+            ];
+            picked(id) => { Logic.view-picked(id); }
+        }
     }
-    if root.sidebar-preview >= 0px : Rectangle {
-        x: root.inset-left + root.sidebar-preview - 1px;
+    if root.side-preview >= 0px : Rectangle {
+        x: root.inset-left + root.side-preview - 1px;
         width: 2px;
         height: 100%;
-        background: Theme.accent-text;
-    }
-    if root.panel-preview >= 0px : Rectangle {
-        x: root.inset-left + root.page-width - root.panel-preview - 1px;
-        width: 2px;
-        height: 100%;
-        background: Theme.accent-text;
+        background: Theme.highlight-text;
     }
 
-    // ── Profile card (spec §7.1, §8) ───────────────────────────────
-    // Summoned by a roster row or an author's picture in chat, which
-    // set `State.card-*` (window coordinates of the hovered element).
-    // Shown after a short dwell like a native tooltip; the fields bind
-    // to the roster row, so telemetry arriving while the pointer
-    // rests updates it live.
-    // Which card is asked for: a roster row (its index), a chat author
-    // no longer in the roster (-2, `State.card-guest`), or none (-1).
-    property <int> card-key: State.card-index >= 0 ? State.card-index
-        : State.card-guest-open ? -2 : -1;
-    property <int> card-shown-for: -1;
-    // Gone is gone: coming back to the same row waits its dwell again
-    // (it used to pop up at once), and nothing shows under an open
-    // menu — on touch, the tap that opens a row's menu is also its
-    // hover (review P3-37).
-    changed card-key => {
-        if (root.card-key == -1) {
-            root.card-shown-for = -1;
-        }
-    }
-    Timer {
-        interval: 450ms;
-        running: root.card-key != -1 && root.card-shown-for != root.card-key && !State.menu-open;
-        triggered => {
-            root.card-shown-for = root.card-key;
-            // An admin's card shows the last telemetry: asked for now,
-            // when the card shows, not for every row the pointer crossed
-            // (review 2026-10, P3-20).
-            if (root.card-key >= 0) { Logic.user-card-shown(root.card-key); }
-        }
-    }
-    if root.card-key != -1 && root.card-shown-for == root.card-key && !State.menu-open
-        && (root.card-key == -2
-            || (State.card-index < State.users.length
-                && !State.users[State.card-index].is-channel)) : card := Rectangle {
-        property <UserRow> who: root.card-key == -2 ? State.card-guest : State.users[State.card-index];
-        x: Math.max(Theme.gap-md, Math.min(State.card-x, root.width - self.width - Theme.gap-md));
-        y: Math.min(State.card-y + State.card-anchor-h + 4px, root.height - self.height - Theme.gap-md);
-        width: 272px;
-        height: card-body.preferred-height;
-        border-radius: Theme.radius-md;
-        background: Theme.surface;
-        border-width: 1px;
-        border-color: Theme.border;
-        drop-shadow-color: #00000066;
-        drop-shadow-blur: 12px;
-        drop-shadow-offset-y: 4px;
-
-        card-body := VerticalLayout {
-            padding: Theme.gap-md;
-            spacing: Theme.gap-sm;
-            HorizontalLayout {
-                spacing: Theme.gap-md;
-                AvatarTile {
-                    source: card.who.avatar;
-                    has-image: card.who.has-avatar;
-                    initial: card.who.initial;
-                    tint: card.who.tile-tint;
-                    side: 64px;
-                    corner: 8px;
-                    ring-room: false;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 3px;
-                    horizontal-stretch: 1;
-                    // Wrapped, never cut: the rows elide the name,
-                    // and this card is where it is read in full.
-                    Text {
-                        text: card.who.name;
-                        color: card.who.has-name-color ? card.who.name-color : Theme.text-primary;
-                        font-size: Theme.font-md;
-                        font-weight: card.who.name-style == 1 ? 700 : 600;
-                        font-italic: card.who.name-style == 2;
-                        wrap: word-wrap;
-                    }
-                    // "Level 5 · 🔧 Organizer": the role in its own
-                    // color (gold for admins), or "Offline" for a
-                    // guest card.
-                    if card.who.level-label != "" || card.who.role-label != "" : HorizontalLayout {
-                        spacing: Theme.gap-xs;
-                        if card.who.level-label != "" : Text {
-                            text: card.who.level-label;
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-sm;
-                            vertical-alignment: center;
-                        }
-                        if card.who.level-label != "" && card.who.role-label != "" : Text {
-                            text: "·";
-                            color: Theme.text-muted;
-                            font-size: Theme.font-sm;
-                            vertical-alignment: center;
-                        }
-                        // A custom role's own glyph and color first; the
-                        // built-ins keep theirs.
-                        if card.who.role-icon != "" : RoleGlyph {
-                            name: card.who.role-icon;
-                            size: 13px;
-                            stroke: card.who.has-role-color ? card.who.role-color : Theme.text-secondary;
-                        }
-                        if card.who.role-icon == ""
-                            && (card.who.role == 1 || card.who.role == 3 || card.who.role == 4) : Rectangle {
-                            width: 13px;
-                            IconDisplay {
-                                icon: card.who.role == 4 ? IconSet.Shield
-                                    : card.who.role == 3 ? IconSet.Wrench
-                                    : IconSet.CircleDashed;
-                                size: 13px;
-                                stroke: card.who.role == 4 ? Theme.admin
-                                    : card.who.role == 3 ? Theme.accent-text
-                                    : Theme.text-muted;
-                            }
-                        }
-                        if card.who.role-label != "" : Text {
-                            text: card.who.role-label;
-                            color: card.who.has-role-color ? card.who.role-color
-                                : card.who.role == 4 ? Theme.admin
-                                : card.who.role == 3 ? Theme.accent-text
-                                : card.who.role == 1 ? Theme.text-muted
-                                : Theme.text-secondary;
-                            font-size: Theme.font-sm;
-                            font-weight: card.who.role >= 3 ? 600 : 400;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                    // How far into the level (spec §9.1): a bar and
-                    // the numbers, once the server has said.
-                    if card.who.xp-pct >= 0 : VerticalLayout {
-                        spacing: 3px;
-                        Rectangle {
-                            height: 6px;
-                            border-radius: 3px;
-                            background: Theme.subtle;
-                            Rectangle {
-                                x: 0;
-                                width: parent.width * Math.clamp(card.who.xp-pct, 0, 100) / 100;
-                                height: parent.height;
-                                border-radius: 3px;
-                                background: Theme.accent-text;
-                                animate width { duration: 200ms; }
-                            }
-                        }
-                        Text {
-                            text: card.who.xp-line;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            overflow: elide;
-                        }
-                    }
-                }
-            }
-            if card.who.telemetry != "" : Rectangle {
-                height: 1px;
-                background: Theme.border;
-            }
-            if card.who.telemetry != "" : Text {
-                text: card.who.telemetry;
-                color: Theme.text-secondary;
-                font-size: Theme.font-xs;
-                font-family: "monospace";
-                wrap: word-wrap;
-            }
-        }
-    }
+    ProfileCard { page: root.page-rect; }
 
     // ── Stream viewer as a page (single-window hosts; ANDROID-SPEC.md D23)
     // The desktop never sets State.watch-open (it opens a
@@ -638,7 +530,10 @@ export component MainWindow inherits Window {
             chrome-inset-bottom: root.edge-bottom;
             // Takes the keyboard so Back / M / Escape reach it; the
             // composer gets it back when the page closes.
-            init => { self.focus(); }
+            init => {
+                FocusRing.opened();
+                self.focus();
+            }
             peer-name: State.watch-peer-name;
             frame: State.watch-frame;
             stats: State.watch-stats;
@@ -655,7 +550,7 @@ export component MainWindow inherits Window {
             stream-muted <=> State.watch-muted;
             volume <=> State.watch-volume;
             // Your own mic and headphones, without leaving (IOS-SPEC.md
-            // §14 D43): the sidebar's buttons, here too.
+            // D43): the sidebar's buttons, here too.
             self-controls: true;
             pinch-from-touch: true;
             self-muted: State.muted;
@@ -683,25 +578,39 @@ export component MainWindow inherits Window {
     // confirmation) had its turn. Each page's key scope is focused on
     // open, so it is in the focus chain from the start, and again when
     // a dialog over it closes (`focus-composer`).
+    // Connected, the rail stays at their left.
+    property <length> pages-x: State.phase == Phase.main && !Theme.touch ? Theme.rail-w : 0px;
     if State.settings-open : Rectangle {
-        background: Theme.bg-primary;
+        x: root.inset-left + root.pages-x;
+        width: root.width - self.x;
+        background: Theme.ground;
         // Swallow clicks on the page's empty areas so nothing reaches
         // the roster and chat underneath (the other overlays do the
         // same with their scrims).
         TouchArea { }
         FocusScope {
-            x: root.inset-left;
+            x: 0;
             y: root.inset-top;
-            width: root.page-width;
+            width: root.page-width - root.pages-x;
             height: root.page-height;
             focus-on-click: false;
             focus-on-tab-navigation: false;
-            init => { self.focus(); }
+            init => {
+                FocusRing.opened();
+                settings-panel.take-focus();
+            }
             property <int> focus-tick: root.page-focus-tick;
-            changed focus-tick => { self.focus(); }
+            changed focus-tick => { settings-panel.take-focus(); }
+            property <int> escapes: root.page-escapes;
+            changed escapes => { settings-panel.back(); }
             capture-key-pressed(ev) => {
                 if (ev.text == Key.Back) {
                     settings-panel.back();
+                    return accept;
+                }
+                if (ev.text == Key.F6 && root.pages-x > 0px) {
+                    FocusRing.keyboard();
+                    rail.take-focus();
                     return accept;
                 }
                 reject
@@ -717,35 +626,39 @@ export component MainWindow inherits Window {
                 tab <=> State.settings-tab;
                 section-open <=> State.settings-section-open;
                 narrow: root.narrow;
+                rail: root.pages-x > 0px;
+                starts-window: root.pages-x == 0px;
             }
         }
     }
     if State.admin-open : Rectangle {
-        background: Theme.bg-primary;
+        x: root.inset-left + root.pages-x;
+        width: root.width - self.x;
+        background: Theme.ground;
         TouchArea { }
         FocusScope {
-            x: root.inset-left;
+            x: 0;
             y: root.inset-top;
-            width: root.page-width;
+            width: root.page-width - root.pages-x;
             height: root.page-height;
             focus-on-click: false;
             focus-on-tab-navigation: false;
-            init => { self.focus(); }
-            property <int> focus-tick: root.page-focus-tick;
-            changed focus-tick => { self.focus(); }
-            // The confirmation took the keyboard; closing it removes
-            // the scope that had it.
-            property <bool> confirming: AdminState.confirm-open;
-            changed confirming => {
-                if (!self.confirming) { self.focus(); }
+            init => {
+                FocusRing.opened();
+                admin-panel.take-focus();
             }
+            property <int> focus-tick: root.page-focus-tick;
+            changed focus-tick => { admin-panel.take-focus(); }
+            property <int> escapes: root.page-escapes;
+            changed escapes => { admin-panel.back(); }
             capture-key-pressed(ev) => {
                 if (ev.text == Key.Back) {
-                    if (AdminState.confirm-open) {
-                        AdminLogic.confirm-cancel();
-                    } else {
-                        admin-panel.back();
-                    }
+                    admin-panel.back();
+                    return accept;
+                }
+                if (ev.text == Key.F6 && root.pages-x > 0px) {
+                    FocusRing.keyboard();
+                    rail.take-focus();
                     return accept;
                 }
                 reject
@@ -761,80 +674,26 @@ export component MainWindow inherits Window {
                 tab <=> State.admin-tab;
                 section-open <=> State.admin-section-open;
                 narrow: root.narrow;
+                rail: root.pages-x > 0px;
+                starts-window: root.pages-x == 0px;
             }
         }
     }
 
-    // ── Context menu ───────────────────────────────────────────────
-    // Above the pages: the admin panel's Actions buttons open it.
-    // The host fills `State.menu-*` and opens it; a click anywhere
-    // outside the columns (consumed, as a native menu would) or
-    // Escape closes it. A second column opens beside an entry with a
-    // submenu while the pointer rests on it, to the right when there
-    // is room, else to the left; both columns stay inside the window.
-    if State.menu-open : menu-layer := Rectangle {
-        property <int> open-entry: -1;
-        property <int> open-model: -1;
-        property <length> open-y;
-        TouchArea {
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) { Logic.menu-closed(); }
-            }
-        }
-        menu-keys := FocusScope {
-            init => { self.focus(); }
-            key-pressed(ev) => {
-                if (ev.text == Key.Escape || ev.text == Key.Back) { Logic.menu-closed(); return accept; }
-                // Nothing in the menu takes the keyboard: Tab would
-                // walk out into the page behind it (P2-37).
-                if (ev.text == Key.Tab || ev.text == Key.Backtab) { return accept; }
-                reject
-            }
-        }
-        main-column := MenuPanel {
-            entries: State.menu-entries;
-            open-entry: menu-layer.open-entry;
-            volume <=> State.menu-volume;
-            volume-changed(v) => { Logic.menu-volume-changed(v); }
-            volume-released(v) => { Logic.menu-volume-released(v); }
-            // Inside the page's rectangle: clear of a phone's status
-            // and navigation bars and of the keyboard, which the whole
-            // window is not (review 2026-10, P2-22).
-            x: Math.max(root.inset-left + Theme.gap-sm,
-                Math.min(State.menu-x, root.inset-left + root.page-width - self.width - Theme.gap-sm));
-            y: Math.max(root.inset-top + Theme.gap-sm,
-                Math.min(State.menu-y, root.inset-top + root.page-height - self.height - Theme.gap-sm));
-            submenu-hovered(entry, model, y) => {
-                menu-layer.open-entry = model >= 0 ? entry : -1;
-                menu-layer.open-model = model;
-                menu-layer.open-y = y;
-            }
-            activated(id) => { Logic.menu-activated(id); }
-        }
-        if menu-layer.open-model >= 0 && menu-layer.open-model < State.menu-submenus.length : MenuPanel {
-            entries: State.menu-submenus[menu-layer.open-model];
-            x: main-column.x + main-column.width - 4px + self.width
-                    <= root.inset-left + root.page-width - Theme.gap-sm
-                ? main-column.x + main-column.width - 4px
-                : Math.max(root.inset-left + Theme.gap-sm, main-column.x - self.width + 4px);
-            y: Math.max(root.inset-top + Theme.gap-sm, Math.min(main-column.y + menu-layer.open-y - 4px,
-                root.inset-top + root.page-height - self.height - Theme.gap-sm));
-            activated(id) => { Logic.menu-activated(id); }
-        }
-    }
+    if State.menu-open : MenuLayer { page: root.page-rect; }
 
     // A file dragged in from the OS: the whole window says where it
     // will go. No TouchArea, so a stale hover (a cancel the platform
     // never sent) still lets clicks through.
     if State.drop-hover && State.phase == Phase.main : Rectangle {
-        background: Theme.bg-primary.with-alpha(0.82);
+        background: Theme.ground.with-alpha(0.82);
         Rectangle {
             width: Math.min(root.width - 4 * Theme.gap-lg, 420px);
             height: 140px;
             border-radius: Theme.radius-lg;
             border-width: 2px;
-            border-color: Theme.accent-text;
-            background: Theme.bg-tertiary;
+            border-color: Theme.highlight-text;
+            background: Theme.raised;
             VerticalLayout {
                 alignment: center;
                 spacing: Theme.gap-sm;
@@ -843,13 +702,13 @@ export component MainWindow inherits Window {
                     IconDisplay {
                         icon: IconSet.Upload;
                         size: 32px;
-                        stroke: Theme.accent-text;
+                        stroke: Theme.highlight-text;
                     }
                 }
                 Text {
                     text: Tr.drop-to-send;
-                    color: Theme.text-primary;
-                    font-size: Theme.font-lg;
+                    color: Theme.text;
+                    font-size: Theme.large;
                     font-weight: 600;
                     horizontal-alignment: center;
                 }
@@ -864,7 +723,7 @@ export component MainWindow inherits Window {
     // never cover it. Under them, or at the top alone, the 5 s notice a
     // click dismisses before the timer does. The connect card holds only
     // the form. All in the page, under a phone's status bar and notch,
-    // not on them (review 2026-10, P2-22).
+    // not on them.
     property <bool> connect-notices-shown: State.phase == Phase.connect
         && !State.settings-open && !State.admin-open;
     property <length> toast-text-width: root.width - 2 * Theme.gap-lg - 48px;
@@ -882,7 +741,13 @@ export component MainWindow inherits Window {
         x: root.inset-left + (root.page-width - self.width) / 2;
         y: root.inset-top + Theme.gap-lg;
     }
+    // A toast with the keyboard on it goes away, by itself or because
+    // it was pressed.
+    function toast-gone(text: string, had-focus: bool) {
+        if (text == "" && had-focus) { root.focus-composer(); }
+    }
     device-toast := Toast {
+        changed text => { root.toast-gone(self.text, self.focused); }
         text: root.connect-notices-shown ? State.device-warning : "";
         kind: ToastKind.warning;
         max-text-width: root.toast-text-width;
@@ -892,6 +757,7 @@ export component MainWindow inherits Window {
         clicked => { Logic.open-settings(); }
     }
     Toast {
+        changed text => { root.toast-gone(self.text, self.focused); }
         text: State.phase == Phase.main || State.phase == Phase.connect ? State.error-text : "";
         kind: State.toast-kind;
         max-text-width: root.toast-text-width;
@@ -902,717 +768,30 @@ export component MainWindow inherits Window {
         clicked => { Logic.toast-dismiss(); }
     }
 
-    // ── Image send preview (modal overlay) ─────────────────────────
-    if State.preview-open : Modal {
+    if State.viewer-open : Gallery {
         page: root.page-rect;
-        card-width: 520px;
-        dismissed => { Logic.preview-cancel(); }
-        // Enter = Send, Escape = Cancel — same paths as the buttons;
-        // the shell refocuses the composer after the dialog closes.
-        key(ev) => {
-            if (ev.text == Key.Return) { Logic.preview-send(); return accept; }
-            reject
-        }
-        Text {
-            text: Tr.image-preview-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            horizontal-alignment: center;
-        }
-        Rectangle {
-            height: 300px;
-            border-radius: Theme.radius-md;
-            background: Theme.surface;
-            clip: true;
-            Image {
-                width: parent.width - 2 * Theme.gap-sm;
-                height: parent.height - 2 * Theme.gap-sm;
-                source: State.preview-image;
-                image-fit: contain;
-            }
-        }
-        Text {
-            text: State.preview-caption;
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            horizontal-alignment: center;
-        }
+        compact: root.viewer-compact;
+        closed => { root.focus-composer(); }
+    }
+    dialogs := Dialogs { page: root.page-rect; }
+
+    // The connect and startup views have no header of their own to move
+    // the window by.
+    if State.phase != Phase.main && !root.pages-open && WindowLogic.chrome != Chrome.none : Rectangle {
+        y: 0;
+        height: Theme.header-h;
+        StripDrag { }
         HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn { text: Tr.cancel; clicked => { Logic.preview-cancel(); } }
-            Btn { text: Tr.send; accent: true; clicked => { Logic.preview-send(); } }
+            alignment: end;
+            if WindowLogic.chrome == Chrome.own : CaptionButtons { }
         }
     }
-
-
-    // ── Image viewer (modal overlay; darkened scrim like the preview) ──
-    if State.viewer-open : Rectangle {
-        // Full screen there is nothing of the chat left to see through.
-        background: root.viewer-compact ? #000000 : #000000CC;
-        TouchArea {
-            clicked => {
-                Logic.viewer-close();
-                root.focus-composer();
-            }
-        }
-        // Keyboard: Escape (Back) closes, ◀ ▶ step the gallery. The
-        // scope grabs focus on creation and hands it back to the
-        // composer on close, so typing resumes without an extra click.
-        viewer-keys := FocusScope {
-            // Clear of the edges the system draws over; the scrim
-            // behind covers them.
-            x: root.inset-left;
-            y: root.inset-top;
-            width: root.page-width;
-            height: root.page-height;
-            init => { self.focus(); }
-            function close() {
-                Logic.viewer-close();
-                root.focus-composer();
-            }
-            key-pressed(ev) => {
-                if (ev.text == Key.Escape || ev.text == Key.Back) { close(); return accept; }
-                if (ev.text == Key.LeftArrow) {
-                    if (State.viewer-has-prev) { Logic.viewer-step(-1); }
-                    return accept;
-                }
-                if (ev.text == Key.RightArrow) {
-                    if (State.viewer-has-next) { Logic.viewer-step(1); }
-                    return accept;
-                }
-                // Nothing in the viewer takes the keyboard: Tab would
-                // walk out into the chat behind it (P2-37).
-                if (ev.text == Key.Tab || ev.text == Key.Backtab) { return accept; }
-                reject
-            }
-            VerticalLayout {
-                // A layout inside a plain element sizes to its preferred
-                // height unless told otherwise — pin it to the scrim so
-                // the picture row actually stretches.
-                width: 100%;
-                height: 100%;
-                padding: root.viewer-compact ? 0px : Theme.gap-lg;
-                padding-top: root.viewer-compact ? Theme.gap-sm : Theme.gap-lg;
-                spacing: root.viewer-compact ? Theme.gap-sm : Theme.gap-md;
-                HorizontalLayout {
-                    height: 32px;
-                    padding-left: root.viewer-compact ? Theme.gap-md : 0px;
-                    padding-right: root.viewer-compact ? Theme.gap-xs : 0px;
-                    Text {
-                        text: State.viewer-heading;
-                        color: Theme.text-primary;
-                        font-size: Theme.font-md;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        // A long name is cut, not Close pushed off a
-                        // 360 px screen: a Text without this is at least
-                        // as wide as its words.
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                    // A phone has no image clipboard: the message menu
-                    // leaves Copy out there, and so does this (the rest
-                    // of review P3-31).
-                    if !State.touch-host : IconBtn {
-                        icon: IconSet.Copy;
-                        tooltip: Tr.menu-copy-image;
-                        clicked => { Logic.viewer-copy(); }
-                    }
-                    IconBtn {
-                        icon: IconSet.Download;
-                        tooltip: Tr.menu-save-image;
-                        clicked => { Logic.viewer-save(); }
-                    }
-                    IconBtn {
-                        icon: IconSet.X;
-                        clicked => { viewer-keys.close(); }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: root.viewer-compact ? 0px : Theme.gap-md;
-                    vertical-stretch: 1;
-                    // The chevrons must not sit directly in this row:
-                    // IconBtn pins `height: size` (40px), and a fixed-height
-                    // child caps a HorizontalLayout's max-height — the whole
-                    // row collapsed to 40px and the picture rendered as a
-                    // thumbnail. Height-unconstrained wrappers keep the row
-                    // stretchable; each button centers itself inside.
-                    // Full screen they sit on the picture instead (below).
-                    if !root.viewer-compact : Rectangle {
-                        width: nav-l.width;
-                        nav-l := IconBtn {
-                            y: (parent.height - self.height) / 2;
-                            icon: IconSet.ChevronLeft;
-                            opacity: State.viewer-has-prev ? 1.0 : 0.25;
-                            clicked => { if (State.viewer-has-prev) { Logic.viewer-step(-1); } }
-                        }
-                    }
-                    picture := Rectangle {
-                        horizontal-stretch: 1;
-                        // contain-fitted bounds of the displayed image —
-                        // the swallow area matches the pixels, so clicks
-                        // on the letterbox fall through to the scrim and
-                        // close the viewer.
-                        property <float> src-w: Math.max(1, State.viewer-image.width);
-                        property <float> src-h: Math.max(1, State.viewer-image.height);
-                        property <float> fit: Math.min(
-                            self.width / 1px / self.src-w,
-                            self.height / 1px / self.src-h);
-                        property <length> fit-w: self.src-w * self.fit * 1px;
-                        property <length> fit-h: self.src-h * self.fit * 1px;
-                        viewer-img := Image {
-                            width: parent.width;
-                            height: parent.height;
-                            source: State.viewer-image;
-                            image-fit: contain;
-                        }
-                        TouchArea {   // swallow clicks over the picture itself
-                            x: (parent.width - parent.fit-w) / 2;
-                            y: (parent.height - parent.fit-h) / 2;
-                            width: parent.fit-w;
-                            height: parent.fit-h;
-                        }
-                        // Full screen: the steps on the picture's own
-                        // edges, on a disc that shows on any picture,
-                        // and only where there is a step to take.
-                        if root.viewer-compact && State.viewer-has-prev : Rectangle {
-                            x: Theme.gap-sm;
-                            y: (parent.height - self.height) / 2;
-                            width: 40px;
-                            height: 40px;
-                            border-radius: 20px;
-                            background: #00000099;
-                            IconBtn {
-                                icon: IconSet.ChevronLeft;
-                                idle-color: Theme.text-primary;
-                                clicked => { Logic.viewer-step(-1); }
-                            }
-                        }
-                        if root.viewer-compact && State.viewer-has-next : Rectangle {
-                            x: parent.width - self.width - Theme.gap-sm;
-                            y: (parent.height - self.height) / 2;
-                            width: 40px;
-                            height: 40px;
-                            border-radius: 20px;
-                            background: #00000099;
-                            IconBtn {
-                                icon: IconSet.ChevronRight;
-                                idle-color: Theme.text-primary;
-                                clicked => { Logic.viewer-step(1); }
-                            }
-                        }
-                    }
-                    if !root.viewer-compact : Rectangle {
-                        width: nav-r.width;
-                        nav-r := IconBtn {
-                            y: (parent.height - self.height) / 2;
-                            icon: IconSet.ChevronRight;
-                            opacity: State.viewer-has-next ? 1.0 : 0.25;
-                            clicked => { if (State.viewer-has-next) { Logic.viewer-step(1); } }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ── Screen-share dialog (modal overlay) ────────────────────────
-    if root.share-dialog-open : Modal {
-        page: root.page-rect;
-        card-width: 380px;
-        dismissed => { root.share-dialog-open = false; }
-        Text {
-            text: Tr.share-screen;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-        }
-        FieldLabel { text: Tr.monitor; }
-        Dropdown {
-            options: State.monitors;
-            current <=> root.share-monitor;
-        }
-        FieldLabel { text: Tr.quality; }
-        Dropdown {
-            options: State.qualities;
-            current <=> root.share-quality;
-        }
-        FieldLabel { text: Tr.share-visibility; }
-        Dropdown {
-            options: [Tr.share-channel-only, Tr.share-everyone];
-            current <=> root.share-scope;
-        }
-        Btn {
-            text: Tr.start-sharing;
-            accent: true;
-            clicked => {
-                root.share-dialog-open = false;
-                Logic.start-share(root.share-monitor, root.share-quality,
-                    root.share-scope == 1);
-            }
-        }
-    }
-    // ── Channel password prompt (modal overlay) ────────────────────
-    // Opened by the shell when a locked channel is clicked with no
-    // saved password, or when the server answers WrongPassword. OK
-    // saves the password on the server entry and retries the join.
-    if State.channel-prompt-open : Modal {
-        page: root.page-rect;
-        card-width: 340px;
-        dismissed => { Logic.channel-password-cancel(); }
-        opened => { chp-field.focus-input(); }
-        Text {
-            text: "\{Tr.channel-password-title} — \{State.channel-prompt-name}";
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            overflow: elide;
-        }
-        chp-field := Field {
-            placeholder: Tr.channel-password-title;
-            secret: true;
-            text <=> State.channel-password;
-            accepted => { Logic.channel-password-ok(); }
-        }
-        if State.channel-prompt-error != "" : Text {
-            text: State.channel-prompt-error;
-            // The text token: raspberry itself is a fill (3.3:1 here).
-            color: Theme.danger-text;
-            font-size: Theme.font-xs;
-        }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn {
-                text: Tr.cancel;
-                clicked => { Logic.channel-password-cancel(); }
-            }
-            Btn {
-                text: Tr.channel-join;
-                accent: true;
-                clicked => { Logic.channel-password-ok(); }
-            }
-        }
-    }
-
-    // ── Invite dialog (spec §3.1) ──────────────────────────────────
-    // Pick who the code admits, for how long and how many times; the
-    // code appears in the same dialog once the server minted it (and
-    // is on the clipboard already). Escape closes.
-    if State.invite-dialog-open : Modal {
-        page: root.page-rect;
-        card-width: 400px;
-        dismissed => { Logic.invite-dialog-cancel(); }
-        key(ev) => {
-            if (ev.text == Key.Return && State.invite-dialog-code == "") {
-                Logic.invite-dialog-create();
-                return accept;
-            }
-            reject
-        }
-        Text {
-            text: Tr.invite-dialog-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-        }
-        if State.invite-dialog-code == "" : VerticalLayout {
-            spacing: Theme.gap-md;
-            VerticalLayout {
-                spacing: Theme.gap-xs;
-                FieldLabel { text: Tr.invite-role; }
-                Dropdown {
-                    options: State.invite-role-options;
-                    current <=> State.invite-dialog-role;
-                }
-            }
-            HorizontalLayout {
-                spacing: Theme.gap-md;
-                VerticalLayout {
-                    spacing: Theme.gap-xs;
-                    FieldLabel { text: Tr.invite-expiry; }
-                    Dropdown {
-                        options: State.invite-expiry-options;
-                        current <=> State.invite-dialog-expiry;
-                    }
-                }
-                VerticalLayout {
-                    spacing: Theme.gap-xs;
-                    FieldLabel { text: Tr.invite-uses-label; }
-                    Dropdown {
-                        options: State.invite-uses-options;
-                        current <=> State.invite-dialog-uses;
-                    }
-                }
-            }
-            if State.invite-dialog-expiry > 1 && !State.perm-manage-invites : Hint {
-                text: Tr.invite-expiry-note;
-            }
-        }
-        // The minted code: big, monospace, one click to copy.
-        if State.invite-dialog-code != "" : VerticalLayout {
-            spacing: Theme.gap-sm;
-            Rectangle {
-                height: 56px;
-                border-radius: Theme.radius-md;
-                background: code-t.has-hover ? Theme.hover : Theme.bg-primary;
-                border-width: 1px;
-                border-color: Theme.border;
-                animate background { duration: 150ms; }
-                HorizontalLayout {
-                    padding-left: Theme.gap-md;
-                    padding-right: Theme.gap-md;
-                    spacing: Theme.gap-sm;
-                    Text {
-                        text: State.invite-dialog-code;
-                        color: Theme.text-primary;
-                        font-family: "monospace";
-                        font-size: Theme.font-lg;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Rectangle {
-                        width: 18px;
-                        IconDisplay {
-                            icon: IconSet.Copy;
-                            size: 18px;
-                            stroke: Theme.text-secondary;
-                        }
-                    }
-                }
-                code-t := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { Logic.invite-dialog-copy(); }
-                }
-            }
-            Text {
-                text: State.invite-dialog-summary;
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                wrap: word-wrap;
-            }
-            Hint { text: Tr.invite-share-hint; }
-        }
-        if State.invite-dialog-error != "" : Text {
-            text: State.invite-dialog-error;
-            color: Theme.danger-text;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn {
-                text: State.invite-dialog-code == "" ? Tr.cancel : Tr.invite-close;
-                clicked => { Logic.invite-dialog-cancel(); }
-            }
-            if State.invite-dialog-code == "" : Btn {
-                text: Tr.invite-create;
-                accent: true;
-                clicked => { Logic.invite-dialog-create(); }
-            }
-            if State.invite-dialog-code != "" : Btn {
-                text: Tr.invite-copy;
-                accent: true;
-                clicked => { Logic.invite-dialog-copy(); }
-            }
-        }
-    }
-
-    // ── Channel dialog (create / edit; spec §5) ────────────────────
-    // The host validates the numbers and sends the spec; the dialog
-    // stays open until the server's list update (success) or its
-    // refusal, shown inline. Escape cancels, Enter in a field saves.
-    if State.channel-dialog-open : Modal {
-        page: root.page-rect;
-        card-width: 400px;
-        dismissed => { Logic.channel-dialog-cancel(); }
-        opened => { chd-name.focus-input(); }
-        Text {
-            text: State.channel-dialog-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            overflow: elide;
-        }
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.channel-name; }
-            chd-name := Field {
-                text <=> State.channel-dialog-name;
-                placeholder: Tr.channel-name-placeholder;
-                accepted => { Logic.channel-dialog-save(); }
-            }
-        }
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.channel-password-title; }
-            Field {
-                text <=> State.channel-dialog-password;
-                placeholder: Tr.channel-password-placeholder;
-                secret: true;
-                accepted => { Logic.channel-dialog-save(); }
-            }
-            if State.channel-dialog-password-note != "" : Hint {
-                text: State.channel-dialog-password-note;
-            }
-        }
-        HorizontalLayout {
-            spacing: Theme.gap-md;
-            VerticalLayout {
-                spacing: Theme.gap-xs;
-                FieldLabel { text: Tr.channel-limit; }
-                Field {
-                    text <=> State.channel-dialog-limit;
-                    placeholder: Tr.channel-limit-placeholder;
-                    accepted => { Logic.channel-dialog-save(); }
-                }
-            }
-            VerticalLayout {
-                spacing: Theme.gap-xs;
-                FieldLabel { text: Tr.channel-afk; }
-                Field {
-                    text <=> State.channel-dialog-afk;
-                    placeholder: Tr.channel-afk-placeholder;
-                    accepted => { Logic.channel-dialog-save(); }
-                }
-            }
-        }
-        CheckRow {
-            text: Tr.channel-keep;
-            hint: Tr.channel-keep-hint;
-            checked <=> State.channel-dialog-keep;
-        }
-        CheckRow {
-            text: Tr.channel-members-only;
-            hint: Tr.channel-members-only-hint;
-            checked <=> State.channel-dialog-members-only;
-        }
-        if State.channel-dialog-error != "" : Text {
-            text: State.channel-dialog-error;
-            color: Theme.danger-text;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-        if !State.server-persistent : Hint { text: Tr.channel-not-persistent-note; }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn { text: Tr.cancel; clicked => { Logic.channel-dialog-cancel(); } }
-            Btn {
-                text: State.channel-dialog-editing ? Tr.channel-save : Tr.channel-create;
-                accent: true;
-                clicked => { Logic.channel-dialog-save(); }
-            }
-        }
-    }
-
-    // ── Generic confirm (delete a message, later a channel) ────────
-    // Title and button repeat the consequence; Enter confirms, Escape
-    // cancels. The host remembers what is being confirmed.
-    if State.confirm-open : Modal {
-        page: root.page-rect;
-        card-width: 360px;
-        dismissed => { Logic.confirm-cancel(); }
-        key(ev) => {
-            if (ev.text == Key.Return) { Logic.confirm-accept(); return accept; }
-            reject
-        }
-        Text {
-            text: State.confirm-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            wrap: word-wrap;
-        }
-        if State.confirm-body != "" : Hint { text: State.confirm-body; }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn { text: Tr.cancel; clicked => { Logic.confirm-cancel(); } }
-            Btn {
-                text: State.confirm-label;
-                danger: true;
-                clicked => { Logic.confirm-accept(); }
-            }
-        }
-    }
-
-    // ── Quitting with unsaved Settings changes ─────────────────────
-    // Above the Settings page it is about. Escape, Back and a click
-    // outside stay; Enter saves, as the accent button.
-    // The quit question's three buttons, measured: at a large text
-    // size or in a long translation they outgrow the card, and stack
-    // as on a phone (P3-44).
-    quit-cancel-w := Text { visible: false; text: Tr.cancel; font-size: Theme.font-body; font-weight: 500; }
-    quit-discard-w := Text { visible: false; text: Tr.quit-unsaved-discard; font-size: Theme.font-body; font-weight: 500; }
-    quit-save-w := Text { visible: false; text: Tr.quit-unsaved-save; font-size: Theme.font-body; font-weight: 500; }
-    property <bool> quit-row-fits: quit-cancel-w.preferred-width + quit-discard-w.preferred-width
-        + quit-save-w.preferred-width + 6 * Theme.gap-lg + 3 * Theme.gap-sm
-        <= Math.min(460px, root.page-rect.width - 48px) - 2 * Theme.gap-lg;
-    if State.quit-ask-open : Modal {
-        page: root.page-rect;
-        card-width: 460px;
-        dismissed => { Logic.quit-ask-cancel(); }
-        key(ev) => {
-            if (ev.text == Key.Return) { Logic.quit-ask-save(); return accept; }
-            reject
-        }
-        Text {
-            text: Tr.quit-unsaved-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            wrap: word-wrap;
-        }
-        Hint { text: Tr.quit-unsaved-body; }
-        if !root.narrow && root.quit-row-fits : HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn { text: Tr.cancel; clicked => { Logic.quit-ask-cancel(); } }
-            Rectangle { }
-            Btn { text: Tr.quit-unsaved-discard; clicked => { Logic.quit-ask-discard(); } }
-            Btn {
-                text: Tr.quit-unsaved-save;
-                accent: true;
-                clicked => { Logic.quit-ask-save(); }
-            }
-        }
-        // Three buttons side by side do not fit a phone's card: one
-        // under the other, the answer Enter gives first.
-        if root.narrow || !root.quit-row-fits : VerticalLayout {
-            spacing: Theme.gap-sm;
-            Btn {
-                text: Tr.quit-unsaved-save;
-                accent: true;
-                clicked => { Logic.quit-ask-save(); }
-            }
-            Btn { text: Tr.quit-unsaved-discard; clicked => { Logic.quit-ask-discard(); } }
-            Btn { text: Tr.cancel; clicked => { Logic.quit-ask-cancel(); } }
-        }
-    }
-
-    // ── Moderation dialog (kick / ban / disconnect / mute) ─────────
-    // Opened by the shell from the roster menu. The title and the
-    // confirm label repeat the consequence, so the dialog is
-    // answerable without reading the body; Escape cancels, Enter in
-    // the reason field confirms.
-    if State.moderation-open : Modal {
-        page: root.page-rect;
-        card-width: 380px;
-        dismissed => { Logic.moderation-cancel(); }
-        opened => { mod-reason.focus-input(); }
-        Text {
-            text: State.moderation-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            wrap: word-wrap;
-        }
-        Hint { text: State.moderation-hint; }
-        if State.moderation-durations.length > 0 : VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.moderation-duration; }
-            Dropdown {
-                options: State.moderation-durations;
-                current <=> State.moderation-duration;
-            }
-        }
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.moderation-reason; }
-            mod-reason := Field {
-                placeholder: Tr.moderation-reason-placeholder;
-                text <=> State.moderation-reason;
-                accepted => { Logic.moderation-confirm(); }
-            }
-        }
-        if !State.server-persistent : Hint { text: Tr.server-not-persistent-note; }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn { text: Tr.cancel; clicked => { Logic.moderation-cancel(); } }
-            Btn {
-                text: State.moderation-confirm-label;
-                // Mutes and disconnects are reversible; the
-                // raspberry fill is for the two that are not.
-                danger: State.moderation-action == ModAction.kick
-                    || State.moderation-action == ModAction.ban;
-                accent: State.moderation-action != ModAction.kick
-                    && State.moderation-action != ModAction.ban;
-                clicked => { Logic.moderation-confirm(); }
-            }
-        }
-    }
-
-    // ── Report (1.2): a person or a message, to the moderators ─────
-    // A reason is required (Send waits for it); the note is optional,
-    // and "Also block them" is offered while they are not blocked yet.
-    // Escape cancels.
-    if State.report-open : Modal {
-        page: root.page-rect;
-        card-width: 400px;
-        dismissed => { Logic.report-cancel(); }
-        Text {
-            text: State.report-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            wrap: word-wrap;
-        }
-        if State.report-excerpt != "" : Rectangle {
-            border-radius: Theme.radius-sm;
-            background: Theme.bg-primary;
-            border-width: 1px;
-            border-color: Theme.border;
-            height: quote.preferred-height + 2 * Theme.gap-sm;
-            quote := Text {
-                x: Theme.gap-sm;
-                width: parent.width - 2 * Theme.gap-sm;
-                text: State.report-excerpt;
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                wrap: word-wrap;
-                overflow: elide;
-                max-height: 80px;
-            }
-        }
-        Hint { text: Tr.report-hint; }
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.report-reason; }
-            Dropdown {
-                options: State.report-reasons;
-                current <=> State.report-reason;
-                placeholder: Tr.report-reason-placeholder;
-            }
-        }
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.report-note; }
-            Field {
-                placeholder: Tr.report-note-placeholder;
-                text <=> State.report-note;
-                accepted => { if (State.report-reason >= 0) { Logic.report-send(); } }
-            }
-        }
-        if State.report-block-offered : CheckRow {
-            text: Tr.report-also-block;
-            hint: Tr.report-also-block-hint;
-            checked <=> State.report-block;
-        }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn { text: Tr.cancel; clicked => { Logic.report-cancel(); } }
-            Btn {
-                text: Tr.report-send;
-                accent: true;
-                enabled: State.report-reason >= 0;
-                clicked => { Logic.report-send(); }
-            }
-        }
-    }
+    ResizeEdges { }
 
     // Last, so a tip is above every pane, card, menu and dialog.
     TipLayer {
         width: 100%;
         height: 100%;
-        enabled: !State.touch-host;
+        enabled: !Theme.touch;
     }
 }

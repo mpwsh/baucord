@@ -311,8 +311,7 @@ impl Policy {
     /// Whether a key or address ban issued by a person passes `user`
     /// by: never an administrator, never the issuer, never anyone at or
     /// above the issuer's rank. Without this, someone allowed to ban
-    /// could lock an administrator out by naming their address (review
-    /// P2-10). A ban written by the operator (the CLI, `by` unset)
+    /// could lock an administrator out by naming their address. A ban written by the operator (the CLI, `by` unset)
     /// spares nobody.
     fn spared(&self, r: &Restriction, user: &UserId) -> bool {
         r.by.as_ref().is_some_and(|by| {
@@ -580,7 +579,7 @@ mod tests {
     }
 
     /// The fallout of a key or address ban follows the rank rule at
-    /// admission too (review P2-10).
+    /// admission too.
     #[test]
     fn a_key_or_address_ban_by_a_person_spares_admins_and_equal_ranks() {
         let mut p = Policy::new();

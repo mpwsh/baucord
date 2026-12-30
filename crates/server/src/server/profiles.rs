@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use log::{debug, info, warn};
 use protocol::{
-    features, permissions, AuthorInfo, BlobId, ClientId, Profile, ProfileDenyReason,
-    RenameDenyReason, RestrictionKind, ServerMessage, UploadRejectReason, UserId,
+    permissions, AuthorInfo, BlobId, ClientId, Profile, ProfileDenyReason, RenameDenyReason,
+    RestrictionKind, ServerMessage, UploadRejectReason, UserId,
 };
 
 use super::{fold_upload, ChatServer, Folded, Waiting};
@@ -93,8 +93,8 @@ impl ChatServer {
             user_id: *user,
             client_id,
             name: client_id
-                .and_then(|c| self.usernames.get(&c).cloned())
-                .unwrap_or_else(|| record.name.clone()),
+                .and_then(|c| self.sessions.get(&c))
+                .map_or_else(|| record.name.clone(), |s| s.name.clone()),
             profile: record.profile.clone(),
         })
     }
@@ -140,10 +140,7 @@ impl ChatServer {
         client: ClientId,
         users: impl IntoIterator<Item = UserId>,
     ) {
-        if !self.has_feature(client, features::SAFETY) {
-            return;
-        }
-        let me = self.user_of.get(&client).copied();
+        let me = self.user_of(client);
         let mut seen = std::collections::HashSet::new();
         let authors: Vec<AuthorInfo> = users
             .into_iter()
@@ -160,10 +157,7 @@ impl ChatServer {
 
     /// Validate and apply a session's profile (spec §7.1), then tell
     /// everyone. Refusals carry the reason; nothing is applied on one.
-    pub(super) fn handle_set_profile(&mut self, client: ClientId, profile: Profile) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_set_profile(&mut self, client: ClientId, user: UserId, profile: Profile) {
         let now = self.wall_now();
         // The same look again is not a change: a client re-sends its
         // profile after every `Session`, and a log-out-and-back-in
@@ -291,10 +285,7 @@ impl ChatServer {
     /// A new name for a live session: the rules of `Hello` (sanitize,
     /// unique among the users online, a guest cannot take an offline
     /// member's name), one per 30 s, then everyone's roster renames.
-    pub(super) fn handle_set_nickname(&mut self, client: ClientId, name: &str) {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
+    pub(super) fn handle_set_nickname(&mut self, client: ClientId, user: UserId, name: &str) {
         let name = protocol::sanitize_username(name);
         if name.is_empty() {
             self.send_msg(
@@ -306,9 +297,10 @@ impl ChatServer {
             return;
         }
         if self
-            .renamed_at
+            .sessions
             .get(&client)
-            .is_some_and(|t| self.now.duration_since(*t) < PROFILE_RATE)
+            .and_then(|s| s.renamed_at)
+            .is_some_and(|t| self.now.duration_since(t) < PROFILE_RATE)
         {
             self.send_msg(
                 client,
@@ -320,9 +312,9 @@ impl ChatServer {
         }
         let own_sessions = self.sessions_of(&user);
         let taken_online = self
-            .usernames
+            .sessions
             .iter()
-            .any(|(c, existing)| !own_sessions.contains(c) && existing.eq_ignore_ascii_case(&name));
+            .any(|(c, s)| !own_sessions.contains(c) && s.name.eq_ignore_ascii_case(&name));
         let guest_takes_member = self.policy.rank_of(&user) == permissions::RANK_GUEST
             && self.policy.name_held_by_member(&name, &user);
         if taken_online || guest_takes_member {
@@ -337,7 +329,9 @@ impl ChatServer {
         let old = self.username_of(client);
         info!("[{old}] is now [{name}]");
         for c in &own_sessions {
-            self.usernames.insert(*c, name.clone());
+            if let Some(session) = self.sessions.get_mut(c) {
+                session.name.clone_from(&name);
+            }
         }
         if let Some(record) = self.policy.users.get_mut(&user) {
             record.name.clone_from(&name);
@@ -347,7 +341,9 @@ impl ChatServer {
                 user: record,
             });
         }
-        self.renamed_at.insert(client, self.now);
+        if let Some(session) = self.sessions.get_mut(&client) {
+            session.renamed_at = Some(self.now);
+        }
         let msg = ServerMessage::UserRenamed {
             client_id: client,
             name,
@@ -375,8 +371,8 @@ impl ChatServer {
         // same bytes before. Anyone else sends them once — the proof
         // that they hold the file — and may then post it too. Answering
         // "already here" to everyone left a second poster refused by
-        // `SendFile` on every retry (review P0-4).
-        let user = self.user_of.get(&client).copied();
+        // `SendFile` on every retry.
+        let user = self.user_of(client);
         if let Some(known) = self.policy.blobs.get(&sha256)
             && user.is_some_and(|u| {
                 known.created_by == Some(u) || self.proven_uploads.contains(&(u, sha256))
@@ -397,12 +393,10 @@ impl ChatServer {
             && size != 0
             && usize::try_from(size).is_ok_and(|s| s <= self.avatar_cap());
         if !avatar_sized {
-            // Where files are not a thing — an older client, or a
-            // memory-mode server — the avatar rules are the only rules,
-            // and an oversized picture is simply too large.
-            let files_here =
-                self.has_feature(client, features::FILES) && self.persist.is_persistent();
-            if !files_here {
+            // Where files are not a thing — a memory-mode server — the
+            // avatar rules are the only rules, and an oversized picture
+            // is simply too large.
+            if !self.persist.is_persistent() {
                 let reason = if is_picture_mime(&mime) {
                     UploadRejectReason::TooLarge
                 } else {
@@ -416,18 +410,18 @@ impl ChatServer {
                 return;
             }
         }
-        self.blob_uploads.remove(&client);
-        self.announced_uploads.insert(
-            client,
-            AnnouncedUpload {
-                upload_id,
-                sha256,
-                size,
-                name: sanitize_file_name(&name),
-                mime,
-                is_file: !avatar_sized,
-            },
-        );
+        let Some(session) = self.sessions.get_mut(&client) else {
+            return;
+        };
+        session.blob_upload = None;
+        session.announced_upload = Some(AnnouncedUpload {
+            upload_id,
+            sha256,
+            size,
+            name: sanitize_file_name(&name),
+            mime,
+            is_file: !avatar_sized,
+        });
         self.send_msg(
             client,
             &ServerMessage::UploadAccept {
@@ -447,14 +441,15 @@ impl ChatServer {
         count: u32,
         data: Vec<u8>,
     ) {
-        let Some(announced) = self.announced_uploads.get(&client) else {
+        let Some(announced) = self
+            .sessions
+            .get(&client)
+            .and_then(|s| s.announced_upload.as_ref())
+            .filter(|a| a.upload_id == upload_id)
+        else {
             self.reject_upload(client, upload_id, UploadRejectReason::NotAnnounced);
             return;
         };
-        if announced.upload_id != upload_id {
-            self.reject_upload(client, upload_id, UploadRejectReason::NotAnnounced);
-            return;
-        }
         // No more than was announced: the hash and size are checked
         // only at the end, and a 1 KB announcement must not be able to
         // park 50 MB here first.
@@ -465,9 +460,11 @@ impl ChatServer {
         }
         .min(announced.size as usize);
         let max_chunks = cap.div_ceil(protocol::IMAGE_CHUNK_BYTES) as u32;
+        let Some(session) = self.sessions.get_mut(&client) else {
+            return;
+        };
         let Some(folded) = fold_upload(
-            &mut self.blob_uploads,
-            client,
+            &mut session.blob_upload,
             upload_id,
             index,
             count,
@@ -481,17 +478,17 @@ impl ChatServer {
         let (bytes, digest) = match folded {
             Folded::Complete(bytes, digest) => (bytes, digest),
             Folded::Malformed => {
-                self.announced_uploads.remove(&client);
+                session.announced_upload = None;
                 self.reject_upload(client, upload_id, UploadRejectReason::Refused);
                 return;
             }
             Folded::Oversized(_) => {
-                self.announced_uploads.remove(&client);
+                session.announced_upload = None;
                 self.reject_upload(client, upload_id, UploadRejectReason::TooLarge);
                 return;
             }
         };
-        let Some(announced) = self.announced_uploads.remove(&client) else {
+        let Some(announced) = session.announced_upload.take() else {
             return;
         };
         if digest != announced.sha256 || bytes.len() != announced.size as usize {
@@ -508,7 +505,7 @@ impl ChatServer {
                 return;
             }
         };
-        let created_by = self.user_of.get(&client).copied();
+        let created_by = self.user_of(client);
         if announced.is_file
             && let Some(user) = created_by
         {
@@ -588,7 +585,7 @@ impl ChatServer {
     /// Keep a blob's bytes in memory. Without persistence this is the
     /// only copy and stays. With it this is a cache of the disk, held
     /// to [`BLOB_CACHE_BYTES`]: the least recently served go first. It
-    /// used to keep every small file ever fetched (review P2-12).
+    /// used to keep every small file ever fetched.
     pub(super) fn cache_blob(&mut self, blob_id: BlobId, bytes: Arc<Vec<u8>>) {
         self.blob_bytes.insert(blob_id, bytes);
         self.touch_blob(&blob_id);

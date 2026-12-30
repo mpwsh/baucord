@@ -56,9 +56,10 @@ serde_json.workspace = true
 libc = "0.2"
 
 [features]
-default = ["transcribe"]
-## Recordings can carry a transcript (`recording.transcribe`). Off, the
-## server builds without ONNX Runtime and ignores that setting.
+## Recordings can carry a transcript (`recording.transcribe`). Asked
+## for by name (2.0): the Docker image builds with it. Without it the
+## server has no ONNX Runtime, and a recording that should have had a
+## transcript is logged as having none.
 transcribe = ["ramble-core/stt"]
 
 [dev-dependencies]

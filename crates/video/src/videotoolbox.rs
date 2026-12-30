@@ -1,6 +1,6 @@
 //! iOS's H.264 decoder: `VideoToolbox`'s `VTDecompressionSession` as a
 //! [`VideoDecoder`] — the viewer side of screen sharing on the iPhone,
-//! where there is no `FFmpeg` build (IOS-SPEC.md D9, §14 D30). Android's
+//! where there is no `FFmpeg` build (IOS-SPEC.md D9, D30). Android's
 //! `mediacodec.rs` is the sibling; the client drives both the same way.
 //!
 //! Shape: the session decodes **synchronously** (no asynchronous or
@@ -39,7 +39,7 @@ use log::{debug, info};
 use objc2_core_foundation::{kCFBooleanTrue, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     kCMBlockBufferAssureMemoryNowFlag, CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime,
-    CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets, CMVideoFormatDescriptionGetDimensions,
 };
 use objc2_core_video::{
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, CVImageBuffer,
@@ -299,6 +299,11 @@ impl VideoDecoder for VideoToolboxDecoder {
 /// A session for the stream the parameter sets describe, emitting BGRA.
 fn make_session(sps: &[&[u8]], pps: &[&[u8]]) -> Result<Session, CodecError> {
     let format = make_format(sps, pps)?;
+    // The size the SPS claims, before a session allocates pictures of it.
+    // SAFETY: a valid video format description.
+    let size = unsafe { CMVideoFormatDescriptionGetDimensions(&format) };
+    let side = |v: i32| u32::try_from(v).unwrap_or(u32::MAX);
+    crate::check_decoded_size(side(size.width), side(size.height))?;
 
     // SAFETY: an immutable CFString constant of CoreVideo.
     let key: &CFString = unsafe { kCVPixelBufferPixelFormatTypeKey };

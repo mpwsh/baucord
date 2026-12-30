@@ -7,13 +7,16 @@ import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.Surface;
 import android.view.WindowManager;
 import android.webkit.MimeTypeMap;
 
@@ -53,13 +56,22 @@ public class BaucordActivity extends NativeActivity {
      */
     static native void nativeOpenConversation(String dm);
 
+    /**
+     * One permission's prompt was answered. Registered from Rust like
+     * {@link #nativeFilePicked}.
+     */
+    static native void nativePermissionAnswered(String name, boolean granted);
+
+    /** The screen was turned. Registered from Rust as the others. */
+    static native void nativeScreenTurned();
+
     // ── Permissions ──────────────────────────────────────────────────────
 
     /**
      * Rust: the system's permission prompts for {@code names}, on the UI
      * thread (from android_main's thread at startup the request could
-     * land before the Activity is shown). The answer is not passed back:
-     * the voice engine retries the microphone until it opens.
+     * land before the Activity is shown). The answers go to
+     * {@link #nativePermissionAnswered}.
      */
     public void askPermissions(final String[] names) {
         runOnUiThread(() -> requestPermissions(names, 1));
@@ -69,9 +81,80 @@ public class BaucordActivity extends NativeActivity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
             int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // Both are empty when the prompt was interrupted: nobody is told,
+        // and the next press asks again.
+        try {
+            for (int i = 0; i < permissions.length; i++) {
+                nativePermissionAnswered(permissions[i],
+                        grantResults[i] == PackageManager.PERMISSION_GRANTED);
+            }
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "a permission's answer before the app was ready", e);
+        }
         // Granted while connected: the service notification can show now,
         // and the microphone type is allowed — start it again with both.
         VoiceService.refresh(this);
+    }
+
+    /**
+     * Rust: how far the screen is turned from the phone's natural way up,
+     * in degrees. The camera's picture is turned by it.
+     */
+    public int screenTurn() {
+        switch (getWindowManager().getDefaultDisplay().getRotation()) {
+            case Surface.ROTATION_90:
+                return 90;
+            case Surface.ROTATION_180:
+                return 180;
+            case Surface.ROTATION_270:
+                return 270;
+            default:
+                return 0;
+        }
+    }
+
+    /** The last turn that native code was told of. */
+    private int toldTurn = -1;
+
+    /**
+     * From one landscape side straight to the other nothing in the
+     * configuration changes, so Android calls nobody but this listener,
+     * and the camera's picture went out upside down.
+     */
+    private final DisplayManager.DisplayListener turns = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int id) {
+        }
+
+        @Override
+        public void onDisplayRemoved(int id) {
+        }
+
+        @Override
+        public void onDisplayChanged(int id) {
+            int turn = screenTurn();
+            if (turn == toldTurn) {
+                return;
+            }
+            toldTurn = turn;
+            try {
+                nativeScreenTurned();
+            } catch (UnsatisfiedLinkError e) {
+                Log.w(TAG, "the screen turned before the app was ready", e);
+            }
+        }
+    };
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        getSystemService(DisplayManager.class).registerDisplayListener(turns, null);
+    }
+
+    @Override
+    protected void onStop() {
+        getSystemService(DisplayManager.class).unregisterDisplayListener(turns);
+        super.onStop();
     }
 
     // ── The voice connection's foreground service (D34) ────────────────
@@ -321,7 +404,7 @@ public class BaucordActivity extends NativeActivity {
      * {@link #endDownload}. Returns "uri\nfd", or "error\nmessage".
      *
      * The bytes used to cross into Java whole, and on the UI thread: a
-     * 50 MiB file was 100 MiB held at once (review P2-27).
+     * 50 MiB file was 100 MiB held at once.
      */
     public String beginDownload(String name, String mime) {
         ContentResolver resolver = getContentResolver();

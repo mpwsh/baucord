@@ -43,7 +43,7 @@ const MAX_FRAME_SIZE: usize = 5_760;
 
 /// Interleaved decode buffer size: room for Opus' longest frame. It held
 /// exactly 20 ms, which is what we send; a longer frame, which the wire
-/// allows, failed to decode and was concealed (review 2026-10, P3-29).
+/// allows, failed to decode and was concealed.
 const DECODE_BUF_SIZE: usize = MAX_FRAME_SIZE * STREAM_CHANNELS;
 
 /// How long after the voice output stopped mixing a stream stays on the
@@ -105,7 +105,7 @@ pub struct StreamAudioStats {
 /// It was always the system default, so with a headset picked and
 /// speakers as the default every stream played on the speakers — and
 /// Automatic, seeing a headset, opened no canceller, so the room heard
-/// it back (review P1-19).
+/// it back.
 ///
 /// One selection is shared by whoever knows the pick and every stream
 /// decoder; a decoder looks at it with each frame and moves its output
@@ -199,7 +199,7 @@ struct Sink {
     /// Failed opens in a row (the first is a warning, the rest debug).
     open_failures: u32,
     /// The stream's source on the voice output's mix.
-    mix: Option<MixSource>,
+    mix: Option<MixSource<'static>>,
     /// Last time a voice output was mixing streams.
     last_mixing: Option<Instant>,
     /// Stereo → mono for the mix (phase-aligned: out-of-phase sound
@@ -408,7 +408,7 @@ enum Gap {
     /// Far behind: the sharer's capture restarted and counts from
     /// nothing again. The decoder starts over, and nothing was
     /// skipped — read as a jump forward it was four billion frames in
-    /// the viewer's summary (review P2-22).
+    /// the viewer's summary.
     Restarted,
 }
 
@@ -467,8 +467,7 @@ impl StreamDecoderWorker {
         counters.received.fetch_add(1, Ordering::Relaxed);
 
         // Muted: counted, and nothing more. It was decoded, downmixed
-        // and played as zeros, its output open all along (review
-        // 2026-10, P3-27). Unmuted, the decoder starts over from the
+        // and played as zeros, its output open all along. Unmuted, the decoder starts over from the
         // packet in hand and the output opens again.
         if self.sink.is_muted.load(Ordering::Relaxed) {
             if !self.resting {
@@ -566,8 +565,7 @@ pub struct StreamDecoder {
 
 /// Where a stream's packets go, from any thread: the network thread
 /// hands them to the decoder itself instead of through the screen
-/// thread, a wake of that thread per 20 ms packet (review 2026-10,
-/// P2-45). Holding one does not keep the decoder running.
+/// thread, a wake of that thread per 20 ms packet. Holding one does not keep the decoder running.
 #[derive(Clone)]
 pub struct StreamAudioSender(Sender<StreamAudioPacket>);
 
@@ -741,7 +739,7 @@ mod tests {
 
     /// The numbering of stream audio against the packet before: what is
     /// next, late, concealed, skipped — and a capture that restarted,
-    /// which is none of those (review P2-22).
+    /// which is none of those.
     #[test]
     fn a_restarted_capture_is_not_a_jump_forward() {
         assert_eq!(Gap::between(41, 42), Gap::Next);

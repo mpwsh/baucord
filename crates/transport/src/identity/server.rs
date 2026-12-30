@@ -38,7 +38,7 @@ pub struct RetiredKey {
     pub retired_at: u64,
     /// The time is the file's mtime, not a recorded one: builds before
     /// 1.2.1 named the file `<stem>.key`, and their rename kept the key's
-    /// creation time there (review P1-15).
+    /// creation time there.
     pub from_mtime: bool,
     /// Within [`RETIRED_KEY_RETENTION`] of `retired_at`.
     pub vouching: bool,
@@ -145,7 +145,7 @@ impl ServerIdentity {
 
         // Retention counts from the retirement, so record it: a rename
         // keeps the key's creation time as the mtime, and a key retired
-        // after two years never vouched (review P1-15). The name survives
+        // after two years never vouched. The name survives
         // copies and restores; the mtime is set too for an older build.
         let now = SystemTime::now();
         let retired_path = retired_dir.join(format!(
@@ -222,7 +222,7 @@ impl ServerIdentity {
     /// identity key: the same across restarts, so a client whose packet
     /// reaches a restarted server is told at once that its connection is
     /// gone. A random key per start meant no restarted server could say
-    /// so, and every client waited out its 30 s idle timeout (P2-14).
+    /// so, and every client waited out its 30 s idle timeout.
     /// Derived one way and labelled, so it says nothing of the key.
     #[must_use]
     pub fn reset_key(&self) -> [u8; 32] {
