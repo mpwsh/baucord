@@ -80,6 +80,8 @@ component ColumnEdge inherits TouchArea {
 export component MainWindow inherits Window {
     title: "baucord";
     background: Theme.ground;
+    // Slint sets the frame from this, whatever the window was made with.
+    no-frame: WindowLogic.chrome == Chrome.own;
     // Open Sans, embedded: the same type on every platform rather
     // than each system's own (fonts/, cut to the scripts the app shows;
     // a character outside them falls back to the system's fonts).
@@ -369,8 +371,8 @@ export component MainWindow inherits Window {
             property <bool> stage-seen: stage-box.visible && root.main-on-screen;
             changed stage-seen => { Logic.stage-shown(self.stage-seen); }
 
-            // The strip's first cell, over the rail: the app's own mark,
-            // or room for macOS's three buttons.
+            // The strip's first cell, over the rail: something to drag, and
+            // room for macOS's three buttons.
             if !Theme.touch : Rectangle {
                 x: 0;
                 y: 0;
@@ -378,11 +380,6 @@ export component MainWindow inherits Window {
                 height: Theme.header-h;
                 background: Theme.bar;
                 StripDrag { }
-                if WindowLogic.chrome != Chrome.macos : Image {
-                    width: 26px;
-                    height: 26px;
-                    source: root.icon;
-                }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
             }
             rail := Rail {

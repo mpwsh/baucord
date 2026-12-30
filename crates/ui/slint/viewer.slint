@@ -58,7 +58,7 @@ import { Tr } from "tr.slint";
 import { Pressable } from "kit/pressable.slint";
 import { Btn, ToolIcon, ToolState } from "kit/buttons.slint";
 import { Slider } from "kit/inputs.slint";
-import { ViewHeader, ResizeEdges } from "kit/header.slint";
+import { Chrome, ViewHeader, ResizeEdges, WindowLogic } from "kit/header.slint";
 import { TipLayer } from "kit/tip.slint";
 
 export component StreamViewerPanel inherits FocusScope {
@@ -839,6 +839,7 @@ export component StreamViewerWindow inherits Window {
     in property <string> window-title;
     title: root.window-title;
     background: black;
+    no-frame: WindowLogic.chrome == Chrome.own;
     full-screen: panel.fullscreen;
     // The keys (F, M, C, +, −, 0) work from the start, not after a
     // click on the picture.
