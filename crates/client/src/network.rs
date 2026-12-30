@@ -931,6 +931,8 @@ pub(crate) struct NetworkClient {
     /// The server takes the 1.5 telemetry events (`features::CAMERA`).
     camera_events: bool,
     last_telemetry: Instant,
+    /// [`NetworkControl::Waiting`].
+    waiting: bool,
     /// When a telemetry sample last went out (`QUIET_TELEMETRY_INTERVAL`).
     last_telemetry_sent: Option<Instant>,
     telemetry: TelemetryInputs,
@@ -1052,6 +1054,7 @@ impl NetworkClient {
             telemetry_enabled: false,
             camera_events: false,
             last_telemetry: now,
+            waiting: false,
             last_telemetry_sent: None,
             telemetry: TelemetryInputs::default(),
             last_log_upload: None,
@@ -1168,7 +1171,7 @@ impl NetworkClient {
             now + Duration::from_hours(1)
         };
         if self.telemetry_enabled && telemetry_allowed() && self.phase == Phase::Admitted {
-            due = due.min(self.last_telemetry + TELEMETRY_INTERVAL);
+            due = due.min(self.last_telemetry + self.telemetry_every());
         }
         if let Some(deadline) = self.driver.next_deadline() {
             due = due.min(deadline);
@@ -1475,7 +1478,7 @@ impl NetworkClient {
         if !self.telemetry_enabled
             || !telemetry_allowed()
             || self.phase != Phase::Admitted
-            || now.duration_since(self.last_telemetry) < TELEMETRY_INTERVAL
+            || now.duration_since(self.last_telemetry) < self.telemetry_every()
         {
             return;
         }
@@ -1547,6 +1550,23 @@ impl NetworkClient {
     /// Latest audio counters for the next telemetry sample.
     pub fn set_audio_sample(&mut self, sample: AudioSample) {
         self.telemetry.audio = Some(sample);
+    }
+
+    /// See [`NetworkControl::Waiting`].
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
+        self.driver.set_waiting(waiting);
+    }
+
+    /// How often a telemetry sample is due. Waiting, there is nothing to
+    /// say more than the once a minute that a quiet link says anyway: no
+    /// wake every 10 s to find that out.
+    fn telemetry_every(&self) -> Duration {
+        if self.waiting {
+            QUIET_TELEMETRY_INTERVAL
+        } else {
+            TELEMETRY_INTERVAL
+        }
     }
 
     /// Latest sharing counters (`None` once the share stops).
@@ -2987,6 +3007,10 @@ pub enum NetworkControl {
     TelemetryAudio(AudioSample),
     /// Latest sharing counters (`None` when not sharing).
     TelemetrySharing(Option<SharingSample>),
+    /// Nobody looks at the app and it is in no room: the link is kept
+    /// alive as rarely as it may be (`Driver::set_waiting`). A new
+    /// connection starts out watched.
+    Waiting(bool),
     /// Latest per-stream viewing counters.
     TelemetryViewing(Vec<ViewingSample>),
 
@@ -3270,6 +3294,11 @@ fn handle_control(
         NetworkControl::TelemetryAudio(sample) => {
             if let Some(c) = client {
                 c.set_audio_sample(sample);
+            }
+        }
+        NetworkControl::Waiting(waiting) => {
+            if let Some(c) = client {
+                c.set_waiting(waiting);
             }
         }
         NetworkControl::TelemetrySharing(sample) => {

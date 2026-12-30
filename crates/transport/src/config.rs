@@ -20,6 +20,13 @@ pub struct Budget {
     /// Send a PING when idle for this long (`None`: the peer keeps the
     /// connection alive).
     pub keep_alive_interval: Option<Duration>,
+    /// PING too when nothing was heard for this long ([`Driver`]'s own
+    /// timer, which [`Driver::set_waiting`] stops): the client's livelier
+    /// keep-alive, while somebody is there to notice a dead link.
+    ///
+    /// [`Driver`]: crate::Driver
+    /// [`Driver::set_waiting`]: crate::Driver::set_waiting
+    pub ping_when_quiet: Option<Duration>,
     /// Peer-advertised ack delay bound.
     pub max_ack_delay: Duration,
     /// Buffered inbound DATAGRAM frames not yet read by the app.
@@ -75,6 +82,16 @@ pub const INITIAL_MTU: u16 = 1200;
 /// was tried first and made that 40 s: too slow to notice.
 pub const CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(5);
 
+/// The same for a client nobody is looking at, out of every room
+/// ([`crate::Driver::set_waiting`]): a phone in a pocket. A cellular
+/// radio stays up some ten seconds after each packet, so at five it
+/// never rested. The server's ping ([`SERVER_KEEP_ALIVE`]) comes first
+/// and this never fires; it is for a server from before 1.3.0, which
+/// sends none, and for a phone that changed networks, whose new address
+/// the server only learns from a packet. Inside the 30 s idle timeout,
+/// with room for a retransmission or two.
+pub const WAITING_KEEP_ALIVE: Duration = Duration::from_secs(22);
+
 /// How long the server lets a connection go quiet before it sends a
 /// PING ([`Budget::server`]).
 pub const SERVER_KEEP_ALIVE: Duration = Duration::from_secs(20);
@@ -91,7 +108,8 @@ impl Budget {
             // every [`CLIENT_KEEP_ALIVE`], so a lossy link still lands
             // some in the window.
             max_idle_timeout: Duration::from_secs(30),
-            keep_alive_interval: Some(CLIENT_KEEP_ALIVE),
+            keep_alive_interval: Some(WAITING_KEEP_ALIVE),
+            ping_when_quiet: Some(CLIENT_KEEP_ALIVE),
             max_ack_delay: Duration::from_millis(25),
             datagram_receive_buffer: 64 * 1024,
             datagram_send_buffer: 32 * 1024,
@@ -128,6 +146,7 @@ impl Budget {
             // the server's reports every 2 s did it before 1.2.1
             // (review 2026-10, P1-6; D74).
             keep_alive_interval: Some(SERVER_KEEP_ALIVE),
+            ping_when_quiet: None,
             max_ack_delay: Duration::from_millis(25),
             datagram_receive_buffer: 256 * 1024,
             datagram_send_buffer: 256 * 1024,
@@ -198,7 +217,10 @@ mod tests {
             let every = budget.keep_alive_interval.expect("a keep-alive");
             assert!(every < budget.max_idle_timeout, "{every:?}");
         }
-        // The server's is the rarer one: a phone pays for each.
-        assert!(Budget::server().keep_alive_interval > Budget::client().keep_alive_interval);
+        // The server's is the rarer one: a phone pays for each. Left
+        // waiting, the phone leaves it to the server.
+        let (client, server) = (Budget::client(), Budget::server());
+        assert!(server.keep_alive_interval > client.ping_when_quiet);
+        assert!(server.keep_alive_interval < client.keep_alive_interval);
     }
 }

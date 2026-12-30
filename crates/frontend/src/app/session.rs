@@ -683,10 +683,21 @@ impl AppState {
         // The AFK room is out of a room too: the relay drops its voice,
         // so its microphone service type and room wake lock were a
         // battery cost for nothing (review 2026-10, P3-13; D53).
+        self.sync_waiting();
         let in_room = !self.out_of_voice() || self.is_testing_mic;
         if force || self.kept_alive != Some(in_room) {
             self.kept_alive = Some(in_room);
             crate::host::keep_alive(Some(&self.server_name), in_room);
+        }
+    }
+
+    /// Tell the network whether a phone only waits: in the background
+    /// and in no room. Its radio rests between the server's pings then.
+    pub(super) fn sync_waiting(&mut self) {
+        let waiting = super::SINGLE_WINDOW_HOST && !super::host_visible() && self.out_of_voice();
+        if waiting != self.waiting {
+            self.waiting = waiting;
+            self.network.tx.send(NetworkControl::Waiting(waiting)).ok();
         }
     }
 

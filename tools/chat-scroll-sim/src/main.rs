@@ -922,7 +922,7 @@ fn emoji(sim: &mut Sim) {
 }
 
 /// The stream's bar where the picture has the whole screen: it goes
-/// after five seconds alone and comes back for a move or a Tab.
+/// after three seconds alone and comes back for a move or a Tab.
 fn stream_bar(sim: &mut Sim) {
     let used = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&used);
@@ -934,14 +934,14 @@ fn stream_bar(sim: &mut Sim) {
             .iter()
             .any(|&(r, g, b)| r.max(g).max(b) > 60)
     };
-    sim.frames(250);
-    let at_four = shown(sim);
+    sim.frames(140);
+    let at_two = shown(sim);
     sim.frames(80);
-    let at_five = shown(sim);
+    let at_three = shown(sim);
     sim.check(
-        "bar: there at 4 s, gone past 5 s",
-        at_four && !at_five,
-        &format!("{at_four} {at_five}"),
+        "bar: there at 2 s, gone past 3 s",
+        at_two && !at_three,
+        &format!("{at_two} {at_three}"),
     );
     // Hidden, it takes no press: this one, a finger's (no move before
     // it), only wakes it.
@@ -958,7 +958,7 @@ fn stream_bar(sim: &mut Sim) {
         back && used.borrow().is_empty(),
         &format!("{:?}", used.borrow()),
     );
-    sim.frames(330);
+    sim.frames(220);
     let gone = !shown(sim);
     sim.key(Key::Tab);
     sim.frames(12);

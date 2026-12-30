@@ -12,6 +12,7 @@ import { Avatar, Glyph, Mark, RoleGlyph } from "kit/marks.slint";
 import { Pressable, Ring, RovingList } from "kit/pressable.slint";
 import { ViewHeader } from "kit/header.slint";
 import { RecMark, StageControls } from "call.slint";
+import { ToolIcon } from "kit/buttons.slint";
 
 /// Over a picture nobody chose for its contrast.
 component Plate inherits Rectangle {
@@ -233,6 +234,12 @@ export component Stage inherits Rectangle {
                     about: State.stage-rec-tip;
                     channel-id: State.stage-channel;
                 }
+            }
+            // A phone has no rail: Settings (the camera's, mostly) from here.
+            if Theme.touch : ToolIcon {
+                icon: IconSet.Settings;
+                name: Tr.settings;
+                clicked => { Logic.open-settings(); }
             }
         }
         HorizontalLayout {

@@ -153,7 +153,7 @@ impl SharedAudioState {
     pub fn meters(&self) -> Option<(f32, f32)> {
         self.engine_stats().map(|s| {
             (
-                f32::from_bits(s.denoised_level.load(Relaxed)),
+                s.read_denoised_level(),
                 f32::from_bits(s.output_level.load(Relaxed)),
             )
         })

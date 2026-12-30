@@ -12,7 +12,7 @@ import { Avatar, Glyph, Mark } from "kit/marks.slint";
 import { Pressable, RovingList } from "kit/pressable.slint";
 import { CaptionButtons, Chrome, StripDrag, WindowLogic } from "kit/header.slint";
 import { RoleMark } from "card.slint";
-import { CallCard, LinkLine, PhoneCallCard, RecMark, RecordBtn } from "call.slint";
+import { CallCard, LinkLine, PhoneCallCard, PhoneLinkLine, PhoneLinkTap, RecMark, RecordBtn } from "call.slint";
 
 /// The count and marks at a row's right end start clear of the list's
 /// scrollbar.
@@ -221,11 +221,16 @@ export component Sidebar inherits Rectangle {
                 background: Theme.rule;
             }
             StripDrag { }
+            if Theme.touch && State.link-line != "" : PhoneLinkTap {
+                x: title.x;
+                width: title.width;
+                height: parent.height;
+            }
             HorizontalLayout {
                 padding-left: Theme.margin;
                 padding-right: root.ends-window && WindowLogic.chrome == Chrome.own ? 0px : Theme.gap-sm;
                 spacing: Theme.gap-xs;
-                VerticalLayout {
+                title := VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 1;
                     Text {
@@ -235,12 +240,7 @@ export component Sidebar inherits Rectangle {
                         font-weight: Theme.semibold;
                         overflow: elide;
                     }
-                    if Theme.touch : Text {
-                        text: State.link-line;
-                        color: Theme.text-dim;
-                        font-size: Theme.small;
-                        overflow: elide;
-                    }
+                    if Theme.touch : PhoneLinkLine { }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -331,6 +331,11 @@ export component Sidebar inherits Rectangle {
                     enabled: State.perm-move && !user.is-channel;
                     allow-move: true;
                     data: Logic.user-drag-data(user.client-id-lo, user.client-id-hi);
+                    // A finger that rested first opened their menu: it
+                    // moves on, so it was for this.
+                    changed dragging => {
+                        if (self.dragging && State.menu-open) { Logic.menu-closed(); }
+                    }
                     row := RosterRow {
                         user: user;
                         index: i;

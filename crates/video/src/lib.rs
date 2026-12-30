@@ -47,6 +47,7 @@ pub mod held;
 pub mod mediacodec;
 #[cfg(target_os = "android")]
 pub mod mediacodec_encoder;
+pub mod nv12;
 pub mod pool;
 // Drawn by the Windows capture only; compiled for the tests everywhere.
 #[cfg(any(target_os = "windows", test))]
@@ -361,16 +362,20 @@ pub const fn clamp_bitrate_scale_pct(pct: u32) -> u32 {
 // Frame types
 // ---------------------------------------------------------------------------
 
-/// Byte layout of a [`Frame`]'s pixel data (4 bytes per pixel either way).
+/// Byte layout of a [`Frame`]'s pixel data.
 ///
 /// The DXGI streaming backend delivers **BGRA** exactly as the desktop
 /// stores it; converting to RGBA on the CPU would be a wasted full-frame
 /// pass, since swscale accepts BGRA input directly. The screenshot
-/// backend (and everything else) stays RGBA.
+/// backend (and everything else) stays RGBA. A phone's camera gives what
+/// its encoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
+    /// Four bytes a pixel, as the next.
     Rgba,
     Bgra,
+    /// See [`nv12`].
+    Nv12,
 }
 
 /// A raw captured frame ready for encoding (see [`PixelFormat`] for the
@@ -675,14 +680,14 @@ pub trait VideoDecoder {
     /// are handled automatically; flushing for those is not required.)
     fn flush(&mut self) {}
 
-    /// Hand out pictures no larger than `width × height` (aspect kept,
-    /// never upscaled), for a picture only ever drawn small: a camera
-    /// tile is at most 560 px wide, and a 720p camera converted at full
-    /// size was 110 MB/s of RGBA for it. The `MediaCodec` backend hands
+    /// Hand out pictures whose short side is `lines` at most (aspect
+    /// kept, never upscaled), for a picture drawn small: one camera of
+    /// many, on a square tile. The short side, as that is what fills the
+    /// square, and an upright phone's is its width. The `MediaCodec` backend hands
     /// out the decoder's own planes, to be read at half size when they
     /// are twice the bound ([`yuv::Yuv420Layout::halved_for`]);
     /// `VideoToolbox` ignores it.
-    fn set_output_bound(&mut self, _width: u32, _height: u32) {}
+    fn set_output_lines(&mut self, _lines: u32) {}
 
     /// The split of the last `decode` call that returned a picture
     /// (see [`DecodeTiming`]); `None` from backends that do both in

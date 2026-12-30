@@ -209,17 +209,18 @@ impl Yuv420Layout {
         self
     }
 
-    /// Read every second pixel of every second row when that still fills
-    /// `max_w × max_h` on one side: a 720p camera for a 640×360 tile. The
+    /// Read every second pixel of every second row when that leaves
+    /// `lines` on the short side: a 720p camera for a tile of 360. The
     /// conversion is then a quarter of the work. A picture less than twice
-    /// the bound is left whole, or it would be drawn stretched. Call it
+    /// that is left whole, or it would be drawn stretched. Call it
     /// last, after [`Self::with_crop`].
     #[must_use]
-    pub const fn halved_for(mut self, max_w: u32, max_h: u32) -> Self {
+    pub const fn halved_for(mut self, lines: u32) -> Self {
         if self.step == 1
             && self.width >= 2
             && self.height >= 2
-            && (self.width / 2 >= max_w || self.height / 2 >= max_h)
+            && self.width / 2 >= lines
+            && self.height / 2 >= lines
         {
             self.width /= 2;
             self.height /= 2;
@@ -259,6 +260,17 @@ pub enum Matrix {
     Bt2020,
 }
 
+impl Matrix {
+    /// How much of the luma is red, and how much blue.
+    pub(crate) const fn weights(self) -> (f64, f64) {
+        match self {
+            Self::Bt601 => (0.299, 0.114),
+            Self::Bt709 => (0.2126, 0.0722),
+            Self::Bt2020 => (0.2627, 0.0593),
+        }
+    }
+}
+
 /// Sample range: studio swing (Y 16..=235, C 16..=240) or full 0..=255.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
@@ -275,25 +287,21 @@ pub struct ColorSpec {
 
 /// Fixed-point (Q14) conversion constants for one [`ColorSpec`].
 #[derive(Clone, Copy, Debug)]
-struct Coeffs {
-    y_off: i32,
-    cy: i32,
-    crv: i32,
-    cgu: i32,
-    cgv: i32,
-    cbu: i32,
+pub(crate) struct Coeffs {
+    pub(crate) y_off: i32,
+    pub(crate) cy: i32,
+    pub(crate) crv: i32,
+    pub(crate) cgu: i32,
+    pub(crate) cgv: i32,
+    pub(crate) cbu: i32,
 }
 
 const Q: i32 = 14;
 const ROUND: i32 = 1 << (Q - 1);
 
 impl Coeffs {
-    fn new(spec: ColorSpec) -> Self {
-        let (kr, kb) = match spec.matrix {
-            Matrix::Bt601 => (0.299, 0.114),
-            Matrix::Bt709 => (0.2126, 0.0722),
-            Matrix::Bt2020 => (0.2627, 0.0593),
-        };
+    pub(crate) fn new(spec: ColorSpec) -> Self {
+        let (kr, kb) = spec.matrix.weights();
         let kg = 1.0 - kr - kb;
         // R = Y + 2(1-Kr)·Cr ; B = Y + 2(1-Kb)·Cb ;
         // G = Y − 2Kb(1-Kb)/Kg·Cb − 2Kr(1-Kr)/Kg·Cr
@@ -319,7 +327,7 @@ impl Coeffs {
 
     #[inline]
     #[allow(clippy::many_single_char_names)]
-    fn px(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
+    pub(crate) fn px(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
         let y = (i32::from(y) - self.y_off) * self.cy + ROUND;
         let u = i32::from(u) - 128;
         let v = i32::from(v) - 128;
@@ -610,7 +618,13 @@ fn convert_row_planar(co: &Coeffs, y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8])
 /// short rows first (a row of chroma is under 1 KB), so the conversion
 /// itself is the planar loop.
 #[inline]
-fn convert_row_interleaved(co: &Coeffs, y: &[u8], uv: &[u8], u_first: bool, dst: &mut [u8]) {
+pub(crate) fn convert_row_interleaved(
+    co: &Coeffs,
+    y: &[u8],
+    uv: &[u8],
+    u_first: bool,
+    dst: &mut [u8],
+) {
     const MAX_COLS: usize = 2048;
     let cols = uv.len() / 2;
     let mut u_buf = [0u8; MAX_COLS];
@@ -638,11 +652,11 @@ fn convert_row_interleaved(co: &Coeffs, y: &[u8], uv: &[u8], u_first: bool, dst:
 /// One row at half size: every second luma sample, each with a chroma
 /// pair of its own. As many pixels as `dst` holds.
 #[inline]
-fn convert_row_halved<'a>(
+pub(crate) fn convert_row_halved<'a>(
     co: &Coeffs,
-    y: impl Iterator<Item = &'a u8>,
-    u: impl Iterator<Item = &'a u8>,
-    v: impl Iterator<Item = &'a u8>,
+    y: impl IntoIterator<Item = &'a u8>,
+    u: impl IntoIterator<Item = &'a u8>,
+    v: impl IntoIterator<Item = &'a u8>,
     dst: &mut [u8],
 ) {
     for (((px, &y), &u), &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(y).zip(u).zip(v) {
@@ -1072,7 +1086,7 @@ mod tests {
     #[test]
     fn only_a_picture_twice_the_bound_is_halved() {
         let size = |w: u32, h: u32| {
-            let l = Yuv420Layout::planar(w, h, w as usize, h as usize).halved_for(640, 360);
+            let l = Yuv420Layout::planar(w, h, w as usize, h as usize).halved_for(360);
             (l.width, l.height, l.step)
         };
         assert_eq!(size(1280, 720), (640, 360, 2));
@@ -1099,7 +1113,7 @@ mod tests {
             nv12,
             nv21,
         ] {
-            let half = whole.halved_for(640, 360);
+            let half = whole.halved_for(360);
             assert_eq!(
                 (half.width, half.height),
                 (whole.width / 2, whole.height / 2)

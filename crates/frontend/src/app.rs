@@ -578,6 +578,11 @@ pub struct AppState {
     /// the microphone, or showing its meter). A phone keeps no
     /// microphone open otherwise (`sync_voice_room`).
     voice_in_room: bool,
+    /// What the network was last told ([`AppState::sync_waiting`]).
+    waiting: bool,
+    /// The cameras' pictures are drawn together ([`CameraPace`]).
+    camera_pace: app_core::fps::CameraPace,
+    camera_timer: slint::Timer,
     /// What the voice engine was last told about anyone hearing what it
     /// sends (`VoiceControl::SetTransmit`).
     voice_transmit: bool,
@@ -947,6 +952,9 @@ pub fn run() {
         lobby_name: None,
         last_join_notice: None,
         voice_in_room: true,
+        waiting: false,
+        camera_pace: app_core::fps::CameraPace::default(),
+        camera_timer: slint::Timer::default(),
         voice_transmit: true,
         kept_alive: None,
         rejoin_channel: None,
@@ -1310,6 +1318,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             if let Some((client_id, channel_id)) = app.drop_target(&data, channel_index) {
                 app.move_user_to(client_id, channel_id);
             }
+            // The menu a finger opened on its way to the drag, if any.
+            app.close_menu();
         });
     });
     // The LIVE chip: one click opens the sharer's viewer (or brings

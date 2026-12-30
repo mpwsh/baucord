@@ -140,6 +140,9 @@ pub struct AudioStats {
     /// gate — use this for the gate threshold visualization, not the raw
     /// capture level.
     pub denoised_level: AtomicU32,
+    /// Frames more for which that level has to be measured: somebody
+    /// reads it ([`Self::read_denoised_level`]).
+    metered: AtomicU32,
     /// Post-pipeline input level, stored as f32 bits (0.0–1.0).
     /// This is what the encoder actually sees — after denoise, gate, AGC,
     /// compressor, gain, and clamp.
@@ -181,6 +184,26 @@ pub enum Health {
 }
 
 impl AudioStats {
+    /// The microphone's level after denoising. For the half second after
+    /// each read it is measured in silence too, where the denoiser would
+    /// rest (`processor::rest`): the meter by which the gate is set has
+    /// to show the room.
+    #[must_use]
+    pub fn read_denoised_level(&self) -> f32 {
+        self.metered.store(25, Ordering::Relaxed);
+        f32::from_bits(self.denoised_level.load(Ordering::Relaxed))
+    }
+
+    /// The capture worker, once a frame: whether somebody reads the
+    /// level. A read that falls between the two steps is lost, and the
+    /// next one follows shortly.
+    pub(crate) fn metered(&self) -> bool {
+        let left = self.metered.load(Ordering::Relaxed);
+        self.metered
+            .store(left.saturating_sub(1), Ordering::Relaxed);
+        left > 0
+    }
+
     /// Raise a device-health flag and ring [`Self::trouble`]. From the
     /// streams' error paths and the device watcher: not from inside a
     /// real-time callback's every pass (the ring may take a lock when
@@ -247,6 +270,7 @@ impl AudioStats {
             last_decode_us: AtomicU64::new(0),
             output_level: AtomicU32::new(0.0_f32.to_bits()),
             denoised_level: AtomicU32::new(0.0_f32.to_bits()),
+            metered: AtomicU32::new(0),
             pipeline_level: AtomicU32::new(0.0_f32.to_bits()),
             vad_active: AtomicBool::new(false),
             gate_active: AtomicBool::new(false),

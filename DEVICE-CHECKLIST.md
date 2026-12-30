@@ -9,6 +9,36 @@ replaced (Settings' Save, the stage bar, the status block, the channel
 list's toggle), §0 has the new one. Whether to walk through the rest or
 waive them once is your call (review P2-134).
 
+## 00. 2.0.1
+
+Not run on a phone or on Windows where it was written.
+
+- [ ] iPhone and Android, front and back: a camera on in a call → sharp
+  on a desktop beside it, upright however the phone is held; the log says
+  `1280x720` (or `960x720`).
+- [ ] The same four cameras, on a red, a green and a blue thing and on a
+  face → the colours of 2.0.0, on the desktop and in your own tile: no
+  green or purple cast, no stripes, no shear. At 480p too, whose colours
+  an iPhone gives differently.
+- [ ] Say "one" after ten quiet seconds, a few times, to somebody
+  listening → the whole word each time. Settings → Audio: the meter
+  moves with the room's noise.
+- [ ] Settings → Camera on both: 480p and back to 720p during a call →
+  the picture changes within a second. Mirror off → your own tile turns
+  round, the others see no change. The preview starts, and stops on
+  leaving the page.
+- [ ] Ten minutes with a phone's camera on → warm, not hot. If hot, 480p.
+- [ ] Two in a call, then seven → cameras stay smooth on the slowest
+  desktop.
+- [ ] A stream on Windows and macOS → the bar goes as the mouse leaves
+  the window, and after three seconds at rest; not with the mouse on it.
+- [ ] A stream on a phone → one tap hides, one tap shows, two still fill
+  or zoom.
+- [ ] A phone on mobile data, in the lobby, screen off for an hour → still
+  connected, a DM arrives at once, and the battery page shows less than
+  2.0.0 did. Walk out of Wi-Fi meanwhile → the session stays.
+- [ ] Hold someone, drag them to another channel → no menu is left.
+
 ## 0. 2.0.0
 
 What was checked without the machines: every test suite on Linux; the

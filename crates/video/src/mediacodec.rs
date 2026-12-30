@@ -103,8 +103,8 @@ pub struct MediaCodecDecoder {
     layout: Option<Yuv420Layout>,
     color: ColorSpec,
     /// The size this stream is drawn at, at most
-    /// ([`VideoDecoder::set_output_bound`]).
-    bound: Option<(u32, u32)>,
+    /// ([`VideoDecoder::set_output_lines`]).
+    lines: Option<u32>,
     /// Finished pictures not handed out yet, and the stream's cadence.
     held: HeldPictures,
     frames_in: u64,
@@ -149,7 +149,7 @@ impl MediaCodecDecoder {
             codec: None,
             layout: None,
             color: ColorSpec::default(),
-            bound: None,
+            lines: None,
             held: HeldPictures::new(),
             frames_in: 0,
             frames_out: 0,
@@ -342,9 +342,9 @@ impl VideoDecoder for MediaCodecDecoder {
         self.last_timing
     }
 
-    fn set_output_bound(&mut self, width: u32, height: u32) {
-        self.bound = Some((width, height));
-        // Described again, with the bound, from the next picture.
+    fn set_output_lines(&mut self, lines: u32) {
+        self.lines = Some(lines);
+        // Described again, with the limit, from the next picture.
         self.layout = None;
     }
 
@@ -392,7 +392,7 @@ impl MediaCodecDecoder {
             codec,
             layout,
             color,
-            bound,
+            lines,
             held,
             frames_out,
             awaited,
@@ -414,7 +414,7 @@ impl MediaCodecDecoder {
                         let _ = codec.release_output_buffer(buf, false);
                     } else {
                         let copying = Instant::now();
-                        let result = take_planes(&buf, layout, color, hint, *bound);
+                        let result = take_planes(&buf, layout, color, hint, *lines);
                         *output_spent += copying.elapsed();
                         let _ = codec.release_output_buffer(buf, false);
                         match result {
@@ -470,7 +470,7 @@ fn take_planes(
     layout: &mut Option<Yuv420Layout>,
     color: &mut ColorSpec,
     hint: (u32, u32),
-    bound: Option<(u32, u32)>,
+    lines: Option<u32>,
 ) -> Result<DecodedFrame, CodecError> {
     let info = buf.info();
     let offset = usize::try_from(info.offset()).unwrap_or(0);
@@ -486,7 +486,7 @@ fn take_planes(
     if layout.is_none() {
         let format = buf.format();
         let (whole, c) = layout_of(&format, hint)?;
-        let l = bound.map_or(whole, |(w, h)| whole.halved_for(w, h));
+        let l = lines.map_or(whole, |lines| whole.halved_for(lines));
         info!("MediaCodec output layout: {}", yuv::describe(&l, c));
         *layout = Some(l);
         *color = c;

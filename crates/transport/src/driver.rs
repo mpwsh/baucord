@@ -546,6 +546,9 @@ struct Peer {
     /// The application queued something since the last drain; listed
     /// in [`Driver::dirty`].
     dirty: bool,
+    /// When a datagram last came from it, or we last asked for one
+    /// ([`Budget::ping_when_quiet`]).
+    heard_at: Instant,
     close_at: Option<Instant>,
     control: Option<BidiLane>,
     signal: Option<BidiLane>,
@@ -585,6 +588,7 @@ impl Peer {
             lost: false,
             admitted: false,
             dirty: false,
+            heard_at: now,
             close_at: None,
             control: None,
             signal: None,
@@ -609,7 +613,7 @@ impl Peer {
     }
 
     /// See [`Driver::next_deadline`].
-    fn next_deadline(&mut self, media_pace: usize) -> Option<Instant> {
+    fn next_deadline(&mut self, media_pace: usize, ping: Option<Duration>) -> Option<Instant> {
         let quinn = self.conn.poll_timeout();
         if !self.connected || self.lost {
             // Only quinn's own timers (and a deferred close until the
@@ -618,6 +622,7 @@ impl Peer {
             return earliest(quinn, self.close_at.filter(|_| !self.lost));
         }
         let mut at = earliest(quinn, self.close_at);
+        at = earliest(at, ping.map(|quiet| self.heard_at + quiet));
         // Lane bytes the stream would not take, and a group's bytes in
         // flight, move when the peer acks or grants credit: a datagram
         // arrives and its pass flushes them. What runs on a clock of its
@@ -831,6 +836,8 @@ pub struct Driver {
     /// one pass now leave in one UDP datagram.
     dirty: Vec<ConnectionHandle>,
     dirty_at: Option<Instant>,
+    /// [`Driver::set_waiting`].
+    waiting: bool,
     /// Connections refused for want of a seat.
     refused: u64,
     /// First packets answered with a Retry (see [`WaitingRoom`]).
@@ -1027,6 +1034,7 @@ impl Driver {
             max_gso_segments: 1,
             dirty: Vec::new(),
             dirty_at: None,
+            waiting: false,
             refused: 0,
             retried: 0,
         }
@@ -1229,6 +1237,7 @@ impl Driver {
             DatagramEvent::ConnectionEvent(handle, ev) => {
                 if let Some(p) = self.peers.get_mut(&handle) {
                     p.conn.handle_event(ev);
+                    p.heard_at = now;
                     self.drain_peer(handle, now);
                 }
             }
@@ -1307,9 +1316,21 @@ impl Driver {
     pub fn next_deadline(&mut self) -> Option<Instant> {
         self.flush_dirty();
         let pace = self.budget.media_pace_bytes_per_sec;
+        let ping = self.ping_after();
         self.peers
             .values_mut()
-            .fold(None, |at, p| earliest(at, p.next_deadline(pace)))
+            .fold(None, |at, p| earliest(at, p.next_deadline(pace, ping)))
+    }
+
+    /// Nobody is there to notice a dead link quickly (a phone in a
+    /// pocket, out of every room): leave the keep-alive to the peer's,
+    /// and to our own rare one. Set again for each connection's driver.
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
+    }
+
+    fn ping_after(&self) -> Option<Duration> {
+        self.budget.ping_when_quiet.filter(|_| !self.waiting)
     }
 
     /// Fire every timer at or before `now`, and run the work that is
@@ -1321,11 +1342,13 @@ impl Driver {
     /// [`Self::handle_datagram`] drains it then.
     pub fn handle_timeouts(&mut self, now: Instant) {
         let pace = self.budget.media_pace_bytes_per_sec;
+        let ping = self.ping_after();
         let due: Vec<ConnectionHandle> = self
             .peers
             .iter_mut()
             .filter_map(|(handle, p)| {
-                (p.dirty || p.next_deadline(pace).is_some_and(|at| at <= now)).then_some(*handle)
+                (p.dirty || p.next_deadline(pace, ping).is_some_and(|at| at <= now))
+                    .then_some(*handle)
             })
             .collect();
         // Every dirty peer is among them.
@@ -1337,6 +1360,12 @@ impl Driver {
             };
             if p.conn.poll_timeout().is_some_and(|t| t <= now) {
                 p.conn.handle_timeout(now);
+            }
+            if p.connected && !p.lost && ping.is_some_and(|quiet| p.heard_at + quiet <= now) {
+                // The answer counts as hearing from it; until then, as
+                // long again.
+                p.heard_at = now;
+                p.conn.ping();
             }
             if p.close_at.is_some_and(|t| t <= now) && !p.lost {
                 p.close_at = None;

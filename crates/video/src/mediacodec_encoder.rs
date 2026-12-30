@@ -2,9 +2,8 @@
 //! phone's own camera: what `FFmpeg` is on the desktops.
 //!
 //! One `video/avc` codec in synchronous mode, fed byte buffers: the
-//! picture has been turned upright on the way (`crate::upright`), which
-//! an input Surface could not do without a GL pass. At a camera's 480p
-//! the conversion is a millisecond or two.
+//! picture has been turned upright on the way (`crate::nv12`), which
+//! an input Surface could not do without a GL pass.
 //!
 //! Encoders differ in the layouts they take. The two fixed ones are
 //! tried in turn, semi-planar first; which one it opened with, its
@@ -23,11 +22,10 @@ use ndk::media::media_codec::{
 };
 use ndk::media::media_format::MediaFormat;
 
-use crate::upright::{rgba_to_yuv_into, PHONE_FPS};
+use crate::nv12::{self, Fit};
+use crate::upright::PHONE_FPS;
 use crate::yuv::Yuv420Layout;
-use crate::{
-    annexb, CodecError, EncodedFrame, EncoderPreference, Frame, PixelFormat, Quality, VideoEncoder,
-};
+use crate::{annexb, CodecError, EncodedFrame, EncoderPreference, Frame, Quality, VideoEncoder};
 
 const MIME: &str = "video/avc";
 /// `COLOR_FormatYUV420SemiPlanar` (NV12) and `COLOR_FormatYUV420Planar`
@@ -40,7 +38,7 @@ const BITRATE_MODE_CBR: i32 = 2;
 /// asks.
 const KEYFRAME_EVERY_S: i32 = 10;
 /// `COLOR_STANDARD_BT709`, `COLOR_RANGE_LIMITED`, `COLOR_TRANSFER_SDR_VIDEO`:
-/// what `rgba_to_yuv_into` writes.
+/// what `crate::nv12` holds.
 const COLOR_STANDARD_BT709: i32 = 1;
 const COLOR_RANGE_LIMITED: i32 = 2;
 const COLOR_TRANSFER_SDR: i32 = 3;
@@ -77,8 +75,7 @@ pub struct MediaCodecEncoder {
     bitrate: u32,
     want_keyframe: bool,
     in_flight: usize,
-    /// Cut to whole macroblocks, where the codec needs it.
-    cut: Vec<u8>,
+    fitted: Fit,
 }
 
 // SAFETY: as `MediaCodecDecoder`: the codec has no thread affinity, and
@@ -105,7 +102,7 @@ impl MediaCodecEncoder {
             bitrate: 0,
             want_keyframe: false,
             in_flight: 0,
-            cut: Vec::new(),
+            fitted: Fit::default(),
         })
     }
 
@@ -194,22 +191,6 @@ impl MediaCodecEncoder {
         })
     }
 
-    /// The picture as the session encodes it: itself, or its middle
-    /// where the codec needs whole macroblocks.
-    fn cut_to<'a>(frame: &'a Frame, layout: &Yuv420Layout, cut: &'a mut Vec<u8>) -> &'a [u8] {
-        let (w, h) = (layout.width as usize, layout.height as usize);
-        let (from_w, from_h) = (frame.width as usize, frame.height as usize);
-        if (w, h) == (from_w, from_h) {
-            return &frame.data;
-        }
-        let (left, top) = ((from_w - w) / 2 * 4, (from_h - h) / 2);
-        cut.clear();
-        for row in frame.data.chunks_exact(from_w * 4).skip(top).take(h) {
-            cut.extend_from_slice(&row[left..left + w * 4]);
-        }
-        cut
-    }
-
     /// Everything the codec has finished, waiting up to `wait` for the
     /// first of it.
     fn collect(&mut self, wait: Duration) -> Result<Vec<EncodedFrame>, CodecError> {
@@ -265,8 +246,7 @@ impl MediaCodecEncoder {
 
     /// Feeds `frame`; `false` when the codec had no room for it.
     fn feed(&mut self, frame: &Frame) -> Result<bool, CodecError> {
-        let Self { session, cut, .. } = self;
-        let Some(session) = session.as_ref() else {
+        let Some(session) = self.session.as_ref() else {
             return Ok(false);
         };
         let failed = |e: ndk::media_error::MediaError| CodecError::Encode(e.to_string());
@@ -284,8 +264,9 @@ impl MediaCodecEncoder {
             std::slice::from_raw_parts_mut(target.as_mut_ptr().cast::<u8>(), target.len())
         };
         let size = session.layout.required_len();
-        let written = rgba_to_yuv_into(
-            Self::cut_to(frame, &session.layout, cut),
+        let written = nv12::write_into(
+            &frame.data,
+            (frame.width, frame.height),
             &session.layout,
             target,
         )
@@ -321,12 +302,45 @@ fn with_parameter_sets(sets: &[u8], unit: Vec<u8>) -> Vec<u8> {
 
 impl VideoEncoder for MediaCodecEncoder {
     fn encode(&mut self, frame: &Frame) -> Result<Vec<EncodedFrame>, CodecError> {
-        if frame.format != PixelFormat::Rgba {
-            return Err(CodecError::Encode("the camera's pictures are RGBA".into()));
-        }
+        // Out of `self` while the session is fed from it.
+        let mut fitted = std::mem::take(&mut self.fitted);
+        let units = fitted
+            .fit(frame, self.quality.height())
+            .map_err(CodecError::Encode)
+            .and_then(|frame| self.encode_fitted(frame));
+        self.fitted = fitted;
+        units
+    }
+
+    fn force_keyframe(&mut self) {
+        self.want_keyframe = true;
+    }
+
+    fn set_bitrate_scale_pct(&mut self, pct: u32) {
+        self.bitrate_scale_pct = crate::clamp_bitrate_scale_pct(pct);
+    }
+
+    fn bitrate_scale_pct(&self) -> u32 {
+        self.bitrate_scale_pct
+    }
+
+    /// The next picture is made that size, never larger than the camera's.
+    fn set_quality(&mut self, quality: Quality) -> bool {
+        self.quality = quality;
+        true
+    }
+
+    fn frames_in_flight(&self) -> usize {
+        self.in_flight
+    }
+}
+
+impl MediaCodecEncoder {
+    /// `frame`, at the size it is sent.
+    fn encode_fitted(&mut self, frame: &Frame) -> Result<Vec<EncodedFrame>, CodecError> {
         let source = (frame.width, frame.height);
-        // The phone was turned: a stream of the new shape, which opens
-        // with a keyframe.
+        // The phone was turned, or the size stepped: a stream of the new
+        // shape, which opens with a keyframe.
         if self.session.as_ref().is_none_or(|s| s.source != source) {
             self.session = None;
             self.in_flight = 0;
@@ -358,27 +372,5 @@ impl VideoEncoder for MediaCodecEncoder {
             debug!("MediaCodec encoder: no room after {:?}", started.elapsed());
         }
         Ok(units)
-    }
-
-    fn force_keyframe(&mut self) {
-        self.want_keyframe = true;
-    }
-
-    fn set_bitrate_scale_pct(&mut self, pct: u32) {
-        self.bitrate_scale_pct = crate::clamp_bitrate_scale_pct(pct);
-    }
-
-    fn bitrate_scale_pct(&self) -> u32 {
-        self.bitrate_scale_pct
-    }
-
-    /// The camera's size is the phone's to choose: only the rate moves.
-    fn set_quality(&mut self, quality: Quality) -> bool {
-        self.quality = quality;
-        true
-    }
-
-    fn frames_in_flight(&self) -> usize {
-        self.in_flight
     }
 }

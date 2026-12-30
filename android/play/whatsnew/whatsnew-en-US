@@ -1,8 +1,7 @@
-2.0.0
-• A new look, made for phones: four places at the bottom, your call always at hand, bigger buttons.
-• Turn on your camera, front or back, in a call.
-• Recordings are of the people who were there, and can come with a transcript.
-• Messages up to 2,000 characters.
-• Graphite or Black, and the highlight colour you like.
-• Back goes back on every page.
-• Less battery and data in the background.
+2.0.1
+• Sharper camera: 720p, front and back.
+• Camera settings: quality, mirror and a preview.
+• Tap a stream to hide its title and controls, and again to bring them back.
+• Tap "Connected" to see latency, data, CPU and memory.
+• Settings from the call.
+• Moving someone to another channel no longer leaves their menu open.

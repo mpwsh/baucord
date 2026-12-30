@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "android"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "android_logger",
  "app-core",
@@ -263,7 +263,7 @@ checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
 
 [[package]]
 name = "app-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "image",
  "libc",
@@ -512,7 +512,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "audio_thread_priority",
  "audioadapter-buffers",
@@ -1060,7 +1060,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "client"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "audio",
  "crossbeam-channel",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "client",
  "env_logger 0.11.11",
@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "app-core",
  "arboard",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "audioadapter-buffers",
  "clap",
@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "i18n"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "fluent-bundle",
  "log",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "ios"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "app-core",
  "block2 0.6.2",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "keywatch"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "libc",
  "log",
@@ -5663,7 +5663,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "protocol"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bytes",
  "postcard",
@@ -6468,7 +6468,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "clap",
@@ -7565,7 +7565,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7684,7 +7684,7 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "app-core",
  "log",
@@ -7928,7 +7928,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",

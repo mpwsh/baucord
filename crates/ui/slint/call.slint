@@ -262,15 +262,13 @@ component Reading inherits HorizontalLayout {
 
 /// "Connected · 35 ms". The rest of the numbers show while the pointer
 /// or the keyboard is on it, where Enter puts them away and brings them
-/// back; on a phone a tap does.
+/// back. A phone has `PhoneLinkLine`.
 ///
 /// They are drawn over the line by `LinkDetails`, which is over the
 /// whole window: a narrow channel list has not the width for them.
 export component LinkLine inherits Pressable {
-    property <bool> open: false;
     property <bool> put-away: false;
-    property <bool> shown: Theme.touch ? root.open
-        : !root.put-away && (root.hovered || (root.focused && FocusRing.shown));
+    property <bool> shown: !root.put-away && (root.hovered || (root.focused && FocusRing.shown));
     changed focused => { root.put-away = false; }
     changed hovered => { root.put-away = false; }
     accessible-expandable: true;
@@ -280,18 +278,15 @@ export component LinkLine inherits Pressable {
     name: State.link-line;
     description: Tr.link-rtt + " " + State.link-rtt + ", " + Tr.link-audio + " " + State.link-audio;
     cursor: MouseCursor.default;
-    height: Theme.touch ? Theme.target : 28px;
+    height: 28px;
     border-radius: Theme.radius-sm;
     ring-corner: root.border-radius;
-    clicked => {
-        root.open = !root.open;
-        root.put-away = root.shown;
-    }
+    clicked => { root.put-away = root.shown; }
     // The numbers are only worked out while they can be read.
     changed shown => {
         Logic.link-details-shown(root.shown);
         LinkSpot.x = root.absolute-position.x;
-        LinkSpot.bottom = root.absolute-position.y - Theme.gap-xs;
+        LinkSpot.y = root.absolute-position.y - Theme.gap-xs;
         LinkSpot.shown = root.shown;
     }
     HorizontalLayout {
@@ -309,18 +304,64 @@ export component LinkLine inherits Pressable {
     }
 }
 
-/// Where `LinkLine` wants its details, in window coordinates: their left
-/// and their foot.
-global LinkSpot {
+/// The same line under the server's name, on a phone: a tap opens the
+/// numbers below it, and the next one, anywhere, closes them.
+export component PhoneLinkLine inherits Rectangle {
+    HorizontalLayout {
+        alignment: start;
+        spacing: Theme.gap-xs;
+        Text {
+            text: State.link-line;
+            color: Theme.text-dim;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if State.link-line != "" : Glyph {
+            icon: LinkSpot.shown ? IconSet.ChevronUp : IconSet.ChevronDown;
+            size: Theme.icon-sm;
+        }
+    }
+}
+
+/// What takes that tap: the whole of the header's title, as the line
+/// alone is too thin for a finger.
+export component PhoneLinkTap inherits Pressable {
+    name: State.link-line;
+    description: Tr.link-rtt + " " + State.link-rtt + ", " + Tr.link-audio + " " + State.link-audio;
+    accessible-expandable: true;
+    accessible-expanded: LinkSpot.shown;
+    clicked => {
+        LinkSpot.x = root.absolute-position.x;
+        LinkSpot.y = root.absolute-position.y + root.height;
+        LinkSpot.shown = !LinkSpot.shown;
+        Logic.link-details-shown(LinkSpot.shown);
+    }
+}
+
+/// Where the details go, in window coordinates: their left, and their
+/// foot, or their top on a phone.
+export global LinkSpot {
     in-out property <bool> shown: false;
     in-out property <length> x;
-    in-out property <length> bottom;
+    in-out property <length> y;
+    public function close() {
+        if (self.shown) {
+            self.shown = false;
+            Logic.link-details-shown(false);
+        }
+    }
 }
 
 export component LinkDetails inherits Rectangle {
+    // Nothing on a phone hovers: a tap beside the numbers closes them,
+    // and so does going to another page.
+    if LinkSpot.shown && Theme.touch : TouchArea { clicked => { LinkSpot.close(); } }
+    property <bool> wanted: self.visible && State.link-line != "";
+    changed wanted => { if (Theme.touch && !self.wanted) { LinkSpot.close(); } }
     if LinkSpot.shown : MenuPanelBase {
         x: LinkSpot.x - root.absolute-position.x;
-        y: LinkSpot.bottom - root.absolute-position.y - self.height;
+        y: LinkSpot.y - root.absolute-position.y - (Theme.touch ? 0px : self.height);
         width: Math.max(220px, card.preferred-width);
         height: card.preferred-height;
         border-radius: Theme.radius-md;

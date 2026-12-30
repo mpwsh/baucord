@@ -87,6 +87,10 @@ pub enum ScreenControl {
     /// writing an empty summary every 5 s, and its thread polling at
     /// 250 Hz, until the sharer stopped (2026-10-08, both phones).
     StopWatching { client_id: u64 },
+    /// How many lines a camera's picture needs, on its short side: a few
+    /// tiles fill the window, many are small. The cameras being decoded
+    /// follow from their next picture.
+    CameraLines(u32),
     /// Whether anyone can see a stream's picture: `client_id: None` is
     /// the whole app (a phone going to the background and back), a peer
     /// is that viewer's window (minimized and restored on the desktop).
@@ -284,6 +288,7 @@ impl ScreenTx {
             | ScreenControl::PeerStoppedSharing { .. }
             | ScreenControl::Watch { .. }
             | ScreenControl::StopWatching { .. }
+            | ScreenControl::CameraLines(_)
             | ScreenControl::SetVisible { .. }
             | ScreenControl::IncomingSystemAudio { .. }
             | ScreenControl::SetStreamVolume { .. }
@@ -1159,6 +1164,8 @@ struct ScreenState {
     decoder_failed: HashSet<u64>,
     /// Peers whose viewer we closed: their late frames are dropped.
     unwatched: HashSet<u64>,
+    /// [`ScreenControl::CameraLines`].
+    camera_lines: u32,
     /// Nobody sees any stream: the phone app is in the background.
     host_hidden: bool,
     /// Peers whose viewer window is minimized.
@@ -1264,6 +1271,7 @@ fn run_screen_loop(
         peer_streams: HashMap::new(),
         decoder_failed: HashSet::new(),
         unwatched: HashSet::new(),
+        camera_lines: CAMERA_LINES,
         host_hidden: false,
         minimized: HashSet::new(),
         stream_levels: HashMap::new(),
@@ -1728,7 +1736,7 @@ fn handle_control(
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 st.peer_streams.entry(client_id)
             {
-                match create_decoder_for(client_id) {
+                match create_decoder_for(client_id, st.camera_lines) {
                     Ok(decoder) => {
                         info!("Created decoder for peer {client_id} ({width}x{height})");
                         // Assume 30fps initially; will be refined when
@@ -1767,7 +1775,7 @@ fn handle_control(
                 // Seen again: a real decoder for the keyframe that
                 // starts the picture over.
                 if seen && stream.decoder_parked && is_keyframe {
-                    match create_decoder_for(client_id) {
+                    match create_decoder_for(client_id, st.camera_lines) {
                         Ok(decoder) => {
                             stream.decoder = decoder;
                             stream.decoder_parked = false;
@@ -1809,6 +1817,15 @@ fn handle_control(
         ScreenControl::Watch { client_id } => {
             st.unwatched.remove(&client_id);
             st.minimized.remove(&client_id);
+        }
+
+        ScreenControl::CameraLines(lines) => {
+            st.camera_lines = lines;
+            for (id, stream) in &mut st.peer_streams {
+                if id & protocol::recording::CAMERA_TRACK_BIT != 0 {
+                    stream.decoder.set_output_lines(lines);
+                }
+            }
         }
 
         ScreenControl::StopWatching { client_id } => {
@@ -2283,17 +2300,19 @@ fn create_encoder(
     }
 }
 
-/// The largest picture a camera is decoded to: it is drawn in a tile at
-/// most 560 px wide, or a box over a stream, and the self-view beside
-/// it is drawn from the same 640×360.
-const CAMERA_PICTURE: (u32, u32) = (640, 360);
+/// What a camera is decoded to until the UI says how large it draws them
+/// ([`ScreenControl::CameraLines`]).
+const CAMERA_LINES: u32 = 360;
 
 /// A decoder for `client_id`'s stream: a camera's (the camera bit set)
-/// hands out pictures no larger than [`CAMERA_PICTURE`].
-fn create_decoder_for(client_id: u64) -> Result<Box<dyn VideoDecoder + Send>, CodecError> {
+/// hands out pictures of `camera_lines` at most.
+fn create_decoder_for(
+    client_id: u64,
+    camera_lines: u32,
+) -> Result<Box<dyn VideoDecoder + Send>, CodecError> {
     let mut decoder = create_decoder()?;
     if client_id & protocol::recording::CAMERA_TRACK_BIT != 0 {
-        decoder.set_output_bound(CAMERA_PICTURE.0, CAMERA_PICTURE.1);
+        decoder.set_output_lines(camera_lines);
     }
     Ok(decoder)
 }
@@ -2719,6 +2738,7 @@ mod tests {
                         peer_streams: HashMap::new(),
                         decoder_failed: HashSet::new(),
                         unwatched: HashSet::new(),
+                        camera_lines: CAMERA_LINES,
                         host_hidden: false,
                         minimized: HashSet::new(),
                         stream_levels: HashMap::new(),

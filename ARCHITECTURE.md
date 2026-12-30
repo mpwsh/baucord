@@ -277,7 +277,12 @@ bulk never fills the bottleneck queue that voice datagrams share.
 
 `config::Budget` holds every tunable: idle timeout (30 s both sides),
 client keep-alive (5 s; it was 2 s until 1.2.1 — the simulator holds
-an idle connection through 40 % loss on it), server keep-alive (a PING
+an idle connection through 40 % loss on it; since 2.0.1 a phone in the
+background and in no room leaves it to the server's ping, with one of
+its own after 22 s of quiet, `WAITING_KEEP_ALIVE`,
+`Driver::set_waiting`: 60 datagrams in ten minutes from 236, and a
+cellular radio that rests in between; a dead link is noticed there
+after up to about 50 s, not 35), server keep-alive (a PING
 after 20 s of quiet, `SERVER_KEEP_ALIVE`: it wakes a phone asleep in
 the lobby and keeps its NAT mapping, review 2026-10 P1-6, ANDROID-SPEC
 D74; the cost is that a client that vanished is noticed after up to
@@ -587,8 +592,8 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   lossy `CameraHealth` reports step it down one size, never below
   480p (`CAMERA_FLOOR`); fifteen clean ones step it back up. The
   frames go to the network thread for track 1. The server is told the size (`CameraStart`) once the
-  first frame is encoded; the self-view is a copy of up to 640×360 of
-  every frame (1.7.0: it was every second one, half the rate the
+  first frame is encoded; the self-view is a copy of
+  every frame, as large as the others' tiles (below) (1.7.0: it was every second one, half the rate the
   others saw) on our tile, mirrored unless Settings → Camera says
   not, made only while the tile or that tab's preview is on screen
   (`CameraShared::set_preview_wanted`, from `AppState::sync_self_view`).
@@ -599,17 +604,22 @@ exactly-once `ScreenShareStarted/Stopped` corrections. Validation
   (`settings.camera`). The phones send their own camera since 2.0:
   Camera2 through the NDK into MediaCodec (`video::camera2`,
   `mediacodec_encoder.rs`), `AVCaptureSession` into VideoToolbox
-  (`video::avcapture`, `videotoolbox_encoder.rs`), at 640x480, turned
-  upright before it is encoded (`video::upright`). The permission is
+  (`video::avcapture`, `videotoolbox_encoder.rs`), turned
+  upright before it is encoded (`video::upright`), at the size Settings
+  asks (2.0.1; 640x480 before): a phone's height is its short side,
+  however it is held, and a step down shrinks the picture
+  (`upright::Fit`) with the camera left open as it is. The permission is
   asked for at the first press (`Hooks::ask_camera`), and the camera
   pauses while the app is off screen.
   1.7.0 (review 2026-11): with no `CameraHealth` or keyframe request for
   3 s (`UNWATCHED`, `Audience` in `client/camera.rs`) nobody is
   subscribed, and the encoder rests — frames are still read for the
   self-view, none encoded — until a viewer is heard of, which forces a
-  keyframe (P1-4). A camera track is decoded no larger than 640×360
-  (`VideoDecoder::set_output_bound`, `CAMERA_PICTURE`), the most a
-  tile draws (P1-6). Frames reach the stage through their own model,
+  keyframe (P1-4). A camera track is decoded no larger than its tile
+  needs (P1-6): by the short side, which fills the square, and by how
+  many tiles share the window (`app_core::stage::camera_lines`,
+  `ScreenControl::CameraLines`, `VideoDecoder::set_output_lines`;
+  640×360 whatever the tile until 2.0.1). Frames reach the stage through their own model,
   `State.stage-frames`, so a frame no longer rewrites its tile's row
   (P2-54); a stream window's camera box reports whether it is shown
   (`camera-shown-changed`), and a hidden box's camera is not
