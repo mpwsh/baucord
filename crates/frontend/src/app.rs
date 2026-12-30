@@ -3147,6 +3147,7 @@ mod tests {
 
     #[test]
     fn a_restriction_says_how_long_and_why_in_one_sentence() {
+        i18n::set_locale(Some("en"));
         // Mid-minute, so the time left reads the same however slow this is.
         let soon = wall_now_ms() + 90_000;
         let kind = client::RestrictionKind::GeneralText;
