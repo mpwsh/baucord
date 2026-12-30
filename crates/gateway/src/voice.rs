@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use log::{info, warn};
 
 use crate::net::{Command, Link};
@@ -38,8 +38,8 @@ pub const KBPS_RANGE: std::ops::RangeInclusive<u32> = 16..=128;
 /// [`Feeder`]'s generation: a stop bumps the generation, and every
 /// frame still queued from before is dropped on sight — so a stop
 /// takes effect now, not after the ten seconds already queued play.
-/// Each feeder (each bot) has its own: one bot's stop leaves another's
-/// frames playing.
+/// Each bot has its own, shared by every handle on it
+/// ([`Feeder::handle`]): one bot's stop leaves another's frames playing.
 #[derive(Debug)]
 pub struct PcmChunk {
     generation: u32,
@@ -62,7 +62,12 @@ pub struct Feeder {
     generation: Arc<AtomicU32>,
     /// Frames fed and not yet played (or dropped by a stop).
     pending: Arc<AtomicUsize>,
-    carry: Vec<f32>,
+    /// Samples not queued yet: less than a frame of them, or whatever
+    /// [`Self::offer`] found no room for.
+    carry: VecDeque<f32>,
+    /// The generation `carry` was fed under: another handle's stop drops
+    /// it too.
+    carried: u32,
 }
 
 impl Feeder {
@@ -76,7 +81,8 @@ impl Feeder {
                 tx,
                 generation: Arc::new(AtomicU32::new(0)),
                 pending: Arc::clone(&pending),
-                carry: Vec::new(),
+                carry: VecDeque::new(),
+                carried: 0,
             },
             Pacer { rx, pending },
         )
@@ -86,32 +92,84 @@ impl Feeder {
     /// rest waits for the next call. Blocks while the queue is full.
     /// `false` once the pacer is gone.
     pub fn feed(&mut self, samples: &[f32]) -> bool {
-        self.carry.extend_from_slice(samples);
-        let generation = self.generation.load(Ordering::Relaxed);
-        let mut offset = 0;
-        while self.carry.len() - offset >= FRAME_SAMPLES {
-            let frame = self.carry[offset..offset + FRAME_SAMPLES].to_vec();
-            offset += FRAME_SAMPLES;
-            self.pending.fetch_add(1, Ordering::Relaxed);
-            if self
-                .tx
-                .send(PcmChunk {
-                    generation,
-                    of: Arc::clone(&self.generation),
-                    samples: frame,
-                })
-                .is_err()
-            {
+        self.keep(samples);
+        while self.waiting() {
+            let frame = self.take_frame();
+            if self.tx.send(frame).is_err() {
                 self.pending.fetch_sub(1, Ordering::Relaxed);
                 self.carry.clear();
                 return false;
             }
         }
-        self.carry.drain(..offset);
         true
     }
 
-    /// Drop everything this feeder queued, the partial frame included.
+    /// [`Self::feed`] for a thread that has other work: never blocks.
+    /// Whole frames the queue has no room for stay here
+    /// ([`Self::waiting`]), and the caller feeds no more until they are
+    /// gone: it waits for room on [`Self::queue`] with
+    /// [`Self::take_frame`], then calls [`Self::flush`].
+    pub(crate) fn offer(&mut self, samples: &[f32]) {
+        self.keep(samples);
+        self.flush();
+    }
+
+    /// Samples behind what is left of the last ones, unless a stop came
+    /// between the two.
+    fn keep(&mut self, samples: &[f32]) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        if generation != self.carried {
+            self.carry.clear();
+            self.carried = generation;
+        }
+        self.carry.extend(samples);
+    }
+
+    /// Queue what waits here, as far as there is room.
+    pub(crate) fn flush(&mut self) {
+        while self.waiting() {
+            let frame = self.take_frame();
+            let Err(e) = self.tx.try_send(frame) else {
+                continue;
+            };
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            match e {
+                TrySendError::Full(frame) => {
+                    for sample in frame.samples.into_iter().rev() {
+                        self.carry.push_front(sample);
+                    }
+                }
+                TrySendError::Disconnected(_) => self.carry.clear(),
+            }
+            return;
+        }
+    }
+
+    /// A whole frame waits here for room in the queue.
+    pub(crate) fn waiting(&self) -> bool {
+        self.carry.len() >= FRAME_SAMPLES
+    }
+
+    /// The next frame that waits here, on its way to the queue.
+    pub(crate) fn take_frame(&mut self) -> PcmChunk {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        let whole = FRAME_SAMPLES.min(self.carry.len());
+        PcmChunk {
+            // What it was fed under, not what it is now: a stop while a
+            // feeder waits for room drops the rest of what it was given.
+            generation: self.carried,
+            of: Arc::clone(&self.generation),
+            samples: self.carry.drain(..whole).collect(),
+        }
+    }
+
+    /// The queue itself, for a `select!` that waits for room in it.
+    pub(crate) fn queue(&self) -> Sender<PcmChunk> {
+        self.tx.clone()
+    }
+
+    /// Drop everything queued through this feeder and its other handles,
+    /// the partial frame included.
     pub fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.carry.clear();
@@ -130,10 +188,22 @@ impl Feeder {
     #[must_use]
     pub fn another(&self) -> Self {
         Self {
-            tx: self.tx.clone(),
             generation: Arc::new(AtomicU32::new(0)),
+            carried: 0,
+            ..self.handle()
+        }
+    }
+
+    /// Another handle on this feeder, for another thread of the same
+    /// bot: a stop through either drops what both queued.
+    #[must_use]
+    pub fn handle(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            generation: Arc::clone(&self.generation),
             pending: Arc::clone(&self.pending),
-            carry: Vec::new(),
+            carry: VecDeque::new(),
+            carried: self.generation.load(Ordering::Relaxed),
         }
     }
 }
@@ -149,6 +219,12 @@ impl Pacer {
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.rx.len()
+    }
+
+    /// Take one frame off the queue; `false` if none came in time.
+    #[cfg(test)]
+    pub(crate) fn play_one(&self, within: Duration) -> bool {
+        self.rx.recv_timeout(within).is_ok()
     }
 }
 
@@ -211,7 +287,7 @@ pub fn run(pacer: &Pacer, link: &Link, kbps: u32) {
             // nothing more meanwhile. Gathering here emptied the bounded
             // channel into the queue between every two slots, so a feeder
             // never waited and a bot's whole track sat in memory: 691 MB
-            // an hour (P1-28). The channel's ten seconds are the bound.
+            // an hour. The channel's ten seconds are the bound.
             std::thread::sleep(next - now);
             continue;
         }
@@ -329,6 +405,26 @@ mod tests {
         pacer.join().expect("the pacer ends with its feeders");
     }
 
+    /// What the queue has no room for is kept, in order, and none of it
+    /// counts as queued.
+    #[test]
+    fn an_offer_never_waits_and_keeps_what_did_not_fit() {
+        let (mut feeder, pacer) = Feeder::pair();
+        let samples: Vec<f32> = (0..QUEUE_FRAMES + 3)
+            .flat_map(|frame| std::iter::repeat_n(frame as f32, FRAME_SAMPLES))
+            .collect();
+        feeder.offer(&samples);
+        assert!(feeder.waiting());
+        assert_eq!(feeder.pending(), QUEUE_FRAMES);
+        let mut heard = Vec::new();
+        while let Ok(chunk) = pacer.rx.try_recv() {
+            heard.push(chunk.samples);
+            feeder.flush();
+        }
+        assert!(!feeder.waiting());
+        assert_eq!(heard.concat(), samples);
+    }
+
     /// One bot's stop drops its own frames only.
     #[test]
     fn a_stop_leaves_another_bots_frames_queued() {
@@ -346,5 +442,42 @@ mod tests {
             1,
             "the second bot's frame was dropped with the first's"
         );
+    }
+
+    /// The player's thread feeds through one handle and the chat's stops
+    /// through another.
+    #[test]
+    fn a_stop_through_one_handle_cuts_what_another_queued() {
+        let (bot, pacer) = Feeder::pair();
+        let mut feeder = bot.handle();
+        let mut stopper = bot.handle();
+        // Two frames and a bit, which the stop drops with them.
+        feeder.feed(&[1.0; FRAME_SAMPLES * 2 + 10]);
+        stopper.stop();
+        feeder.feed(&[2.0; FRAME_SAMPLES]);
+        let mut queue = VecDeque::new();
+        while let Ok(chunk) = pacer.rx.try_recv() {
+            take(&mut queue, chunk, &pacer);
+        }
+        assert_eq!(queue.len(), 1, "only what came after the stop");
+        assert_eq!(queue[0].generation, 1, "fed after it");
+        assert_eq!(bot.pending(), 1);
+    }
+
+    /// A stop while a feeder waits for room: the rest of what it was
+    /// given goes too.
+    #[test]
+    fn a_stop_reaches_a_feeder_that_waits_for_room() {
+        let (mut feeder, pacer) = Feeder::pair();
+        let mut stopper = feeder.handle();
+        feeder.offer(&vec![1.0; FRAME_SAMPLES * (QUEUE_FRAMES + 2)]);
+        stopper.stop();
+        let mut queue = VecDeque::new();
+        while let Ok(chunk) = pacer.rx.try_recv() {
+            take(&mut queue, chunk, &pacer);
+            feeder.flush();
+        }
+        assert!(queue.is_empty());
+        assert_eq!(feeder.pending(), 0);
     }
 }

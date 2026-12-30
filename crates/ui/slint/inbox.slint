@@ -1,0 +1,224 @@
+// inbox.slint — Messages: each conversation with its person, its newest
+// line and how many wait unread. The conversation itself is the chat
+// pane's.
+
+import { ScrollView } from "std-widgets.slint";
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, DmRow } from "globals.slint";
+import { ToolIcon } from "kit/buttons.slint";
+import { Field } from "kit/inputs.slint";
+import { Avatar, CountBubble, Glyph } from "kit/marks.slint";
+import { Pressable, RovingList } from "kit/pressable.slint";
+import { ViewHeader } from "kit/header.slint";
+
+component InboxRow inherits Pressable {
+    in property <DmRow> dm;
+    in property <bool> close-shown;
+    callback closed();
+    property <length> pic: Theme.touch ? 44px : 36px;
+    tab-stop: false;
+    name: root.dm.unread > 0 ? root.dm.name + ", " + root.dm.unread : root.dm.name;
+    description: root.dm.preview;
+    border-radius: Theme.radius-md;
+    ring-corner: root.border-radius;
+    background: root.down ? Theme.pressed
+        : root.dm.active ? Theme.highlight-soft
+        : root.hovered || remove.hovered ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: Theme.gap-md;
+        padding-right: Theme.gap-md;
+        spacing: Theme.gap-md;
+        Rectangle {
+            width: root.pic;
+            Avatar {
+                side: root.pic;
+                visible: !root.dm.admin;
+                source: root.dm.avatar;
+                has-image: root.dm.has-avatar;
+                initial: root.dm.initial;
+                tint: root.dm.tile-tint;
+            }
+            if root.dm.admin : Rectangle {
+                width: root.pic;
+                height: root.pic;
+                border-radius: root.pic * Theme.avatar-corner;
+                background: Theme.raised;
+                Glyph { icon: IconSet.Server; size: Theme.icon-lg; stroke: Theme.text; }
+            }
+            // Online, on the picture's corner.
+            if !root.dm.admin && root.dm.online : Rectangle {
+                x: root.pic - 9px;
+                y: (parent.height + root.pic) / 2 - 9px;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: Theme.live;
+                border-width: 2px;
+                border-color: Theme.ground;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: Theme.gap-sm;
+                Text {
+                    text: root.dm.name;
+                    color: Theme.strong;
+                    font-size: Theme.body;
+                    font-weight: Theme.semibold;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    // Kept while the mark is over it, so the name holds.
+                    opacity: root.close-shown ? 0 : 1;
+                    text: root.dm.when;
+                    color: root.dm.unread > 0 ? Theme.highlight-text : Theme.text-faint;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.gap-sm;
+                Text {
+                    text: root.dm.preview != "" ? root.dm.preview : root.dm.status;
+                    color: root.dm.unread > 0 ? Theme.text : Theme.text-dim;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.dm.unread > 0 : CountBubble { count: root.dm.unread; }
+            }
+        }
+    }
+    remove := ToolIcon {
+        x: parent.width - self.width - Theme.gap-xs;
+        y: Theme.touch ? (parent.height - self.height) / 2 : 2px;
+        visible: root.close-shown;
+        enabled: root.close-shown;
+        tab-stop: false;
+        size: 26px;
+        icon: IconSet.X;
+        icon-size: Theme.icon-sm;
+        name: Tr.dm-remove;
+        clicked => { root.closed(); }
+    }
+}
+
+export component Inbox inherits Rectangle {
+    in property <bool> can-go-back: false;
+    in property <bool> ends-window: false;
+    in property <int> focus-tick;
+    callback back();
+    background: Theme.ground;
+    property <length> row-h: Theme.row2-h + Theme.gap-sm;
+    property <bool> none: State.dms.length == 0;
+    VerticalLayout {
+        ViewHeader {
+            title: Tr.messages;
+            can-go-back: root.can-go-back;
+            back-name: Tr.back;
+            ends-window: root.ends-window;
+            back => { root.back(); }
+        }
+        if !root.none : HorizontalLayout {
+            vertical-stretch: 0;
+            padding: Theme.gap-md;
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            Field {
+                name: Tr.inbox-search;
+                placeholder: Tr.inbox-search;
+                text <=> State.dm-filter;
+                edited => { Logic.dm-filter-changed(); }
+            }
+        }
+        if root.none : VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: Theme.gap-md;
+            padding: Theme.gap-xl;
+            HorizontalLayout {
+                alignment: center;
+                Glyph { icon: IconSet.MessagesSquare; size: 40px; stroke: Theme.text-faint; }
+            }
+            Text {
+                text: Tr.dm-list-empty;
+                color: Theme.text-dim;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        if !root.none : list := RovingList {
+            vertical-stretch: 1;
+            property <int> tick: root.focus-tick;
+            changed tick => { self.focus(); }
+            count: State.inbox.length;
+            property <int> at: State.inbox[self.current];
+            name: State.dms[self.at].name;
+            activated(i) => { Logic.dm-clicked(State.inbox[i]); }
+            key(ev) => {
+                if (ev.text == Key.Delete && !State.dms[self.at].admin) {
+                    Logic.dm-closed(self.at);
+                    return accept;
+                }
+                reject
+            }
+            reveal(i) => {
+                if (i * root.row-h + view.content-y < 0px) {
+                    view.content-y = -i * root.row-h;
+                } else if ((i + 1) * root.row-h + view.content-y > view.visible-height) {
+                    view.content-y = Math.min(0px, view.visible-height - (i + 1) * root.row-h);
+                }
+            }
+            view := ScrollView {
+                mouse-drag-pan-enabled: Theme.touch;
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    alignment: start;
+                    padding-left: Theme.gap-sm;
+                    padding-right: Theme.gap-sm;
+                    for at[i] in State.inbox : row := InboxRow {
+                        property <DmRow> dm-row: State.dms[at];
+                        height: root.row-h;
+                        dm: self.dm-row;
+                        ringed: list.has-focus && list.current == i;
+                        close-shown: !self.dm-row.admin && (row.hovered || (list.active && list.current == i));
+                        clicked => { Logic.dm-clicked(at); }
+                        closed => { Logic.dm-closed(at); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Room for a conversation, with none picked.
+export component InboxEmpty inherits Rectangle {
+    in property <bool> ends-window: false;
+    background: Theme.ground;
+    VerticalLayout {
+        ViewHeader { ends-window: root.ends-window; }
+        VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: Theme.gap-md;
+            HorizontalLayout {
+                alignment: center;
+                Glyph { icon: IconSet.MessagesSquare; size: 40px; stroke: Theme.text-faint; }
+            }
+            Text {
+                text: Tr.dm-pick;
+                color: Theme.text-dim;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

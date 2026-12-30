@@ -23,12 +23,19 @@
 //! old trim made, heard as a skip, and only one past 400 ms is still
 //! dropped at once. A source whose decoder let go is dropped at once: a
 //! stream that stopped stops.
+//!
+//! While no source has anything to play ([`MixBus::is_idle`]) the worker
+//! may rest, as it does with nobody speaking, and [`MixSource::push`]
+//! rings it awake. The worker raises its resting flag and then looks at
+//! the sources once more; a push queues its samples and then looks at the
+//! flag; so one of the two always sees the other (`latch`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};
 
 use rtrb::{Producer, RingBuffer};
 
+use crate::latch::Ring;
 use crate::stream::pace::{PacedReader, Pacing};
 
 /// What one source may hold: 500 ms at 48 kHz mono.
@@ -47,6 +54,15 @@ pub(crate) struct MixBus {
     /// Voice outputs on the call path whose worker is running (a count,
     /// so the next output starting before the last one stops is no gap).
     mixers: AtomicUsize,
+    /// Those workers' rings, by the number each mixer was given. Locked
+    /// by the stream decoders' threads, and by a worker only as it starts
+    /// and stops: never on its way through a hop.
+    doorbells: Mutex<Vec<(usize, Ring)>>,
+    next_mixer: AtomicUsize,
+    /// Run once, right after a look that found the bus idle: where a push
+    /// lands between a worker's look and its rest.
+    #[cfg(test)]
+    pub(crate) after_idle: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MixBus {
@@ -54,6 +70,10 @@ impl MixBus {
         Self {
             sources: Mutex::new(Vec::new()),
             mixers: AtomicUsize::new(0),
+            doorbells: Mutex::new(Vec::new()),
+            next_mixer: AtomicUsize::new(0),
+            #[cfg(test)]
+            after_idle: Mutex::new(None),
         }
     }
 
@@ -62,15 +82,44 @@ impl MixBus {
         self.mixers.load(Ordering::Acquire) > 0
     }
 
-    /// Held by a voice output's worker for as long as it mixes.
-    pub(crate) fn mixer(&self) -> Mixer<'_> {
+    /// Held by a voice output's worker for as long as it mixes;
+    /// `doorbell` is what a stream wakes it with when it rests.
+    pub(crate) fn mixer(&self, doorbell: Ring) -> Mixer<'_> {
+        let id = self.next_mixer.fetch_add(1, Ordering::Relaxed);
+        self.doorbells().push((id, doorbell));
         self.mixers.fetch_add(1, Ordering::AcqRel);
-        Mixer(self)
+        Mixer { bus: self, id }
+    }
+
+    fn doorbells(&self) -> std::sync::MutexGuard<'_, Vec<(usize, Ring)>> {
+        self.doorbells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether no stream has anything to play before its next push:
+    /// there is none, or each has run dry or is still short of its
+    /// cushion. A watched stream that is silent sends nothing, so an open
+    /// one alone does not count. Never waits: a source being registered
+    /// this moment is not idle.
+    pub(crate) fn is_idle(&self) -> bool {
+        let sources = match self.sources.try_lock() {
+            Ok(sources) => sources,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let idle = sources.iter().all(|s| s.is_abandoned() || s.is_waiting());
+        drop(sources);
+        #[cfg(test)]
+        if idle && let Some(hook) = self.after_idle.lock().unwrap().take() {
+            hook();
+        }
+        idle
     }
 
     /// A new source; it plays once its first cushion is queued and
     /// leaves the bus when dropped.
-    pub(crate) fn source(&self) -> MixSource {
+    pub(crate) fn source(&self) -> MixSource<'_> {
         let (producer, consumer) = RingBuffer::new(CAPACITY);
         self.sources
             .lock()
@@ -79,7 +128,10 @@ impl MixBus {
                 consumer,
                 Pacing::at_rate(crate::OPUS_SAMPLE_RATE),
             ));
-        MixSource { producer }
+        MixSource {
+            producer,
+            bus: self,
+        }
     }
 
     /// Add every playing source to `out` (48 kHz mono). Never waits: if a
@@ -110,24 +162,33 @@ impl MixBus {
 }
 
 /// A voice output mixing streams; [`MixBus::is_mixing`] while alive.
-pub(crate) struct Mixer<'a>(&'a MixBus);
+pub(crate) struct Mixer<'a> {
+    bus: &'a MixBus,
+    id: usize,
+}
 
 impl Drop for Mixer<'_> {
     fn drop(&mut self) {
-        self.0.mixers.fetch_sub(1, Ordering::AcqRel);
+        self.bus.mixers.fetch_sub(1, Ordering::AcqRel);
+        self.bus.doorbells().retain(|(id, _)| *id != self.id);
     }
 }
 
 /// One stream decoder's way onto the bus.
-pub(crate) struct MixSource {
+pub(crate) struct MixSource<'a> {
     producer: Producer<f32>,
+    bus: &'a MixBus,
 }
 
-impl MixSource {
-    /// Queue 48 kHz mono samples; what does not fit (nobody reading) is
-    /// dropped.
+impl MixSource<'_> {
+    /// Queue 48 kHz mono samples, and wake a worker that rests; what does
+    /// not fit (nobody reading) is dropped.
     pub(crate) fn push(&mut self, samples: &[f32]) {
         let _ = self.producer.push_partial_slice(samples);
+        // After the samples: see the module docs.
+        for (_, doorbell) in self.bus.doorbells().iter() {
+            doorbell.ring_if_resting();
+        }
     }
 
     /// Samples queued, not yet mixed.
@@ -214,7 +275,7 @@ mod tests {
         // output and a repeated sample as a flat step. (Counted, not
         // summed, so f32 rounding stays well under a step.)
         let mut fed = 0u32;
-        let mut feed = |source: &mut MixSource, n: usize| {
+        let mut feed = |source: &mut MixSource<'_>, n: usize| {
             let chunk: Vec<f32> = (0..n)
                 .map(|_| {
                     fed += 1;
@@ -313,11 +374,59 @@ mod tests {
     fn mixing_lasts_while_a_mixer_is_held() {
         let bus = MixBus::new();
         assert!(!bus.is_mixing());
-        let first = bus.mixer();
-        let second = bus.mixer();
+        let (ring, _wait) = crate::latch::latch();
+        let first = bus.mixer(ring.clone());
+        let second = bus.mixer(ring);
         drop(first);
         assert!(bus.is_mixing(), "the next output overlapping the last");
+        assert_eq!(bus.doorbells().len(), 1, "the last one's ring went");
         drop(second);
         assert!(!bus.is_mixing());
+        assert!(bus.doorbells().is_empty());
+    }
+
+    #[test]
+    fn the_bus_is_idle_until_a_source_can_play() {
+        let bus = MixBus::new();
+        assert!(bus.is_idle(), "no stream");
+        let mut source = bus.source();
+        assert!(bus.is_idle(), "a stream with nothing sent");
+        source.push(&vec![0.1; PREBUFFER - 1]);
+        assert!(bus.is_idle(), "short of its cushion");
+        source.push(&[0.1]);
+        assert!(!bus.is_idle(), "it plays at the next hop");
+        let mut out = hop();
+        for _ in 0..PREBUFFER / 480 {
+            bus.mix_into(&mut out);
+            assert!(!bus.is_idle(), "playing, up to the hop that finds it dry");
+        }
+        bus.mix_into(&mut out);
+        assert!(bus.is_idle(), "run dry");
+
+        // A stream closed with sound queued has nothing more to play.
+        source.push(&vec![0.1; PREBUFFER]);
+        assert!(!bus.is_idle());
+        drop(source);
+        assert!(bus.is_idle());
+    }
+
+    #[test]
+    fn a_push_wakes_a_worker_that_rests_and_only_then() {
+        use std::time::{Duration, Instant};
+
+        let bus = MixBus::new();
+        let (ring, wait) = crate::latch::latch();
+        let _mixer = bus.mixer(ring);
+        let mut source = bus.source();
+        let blocked = || {
+            let started = Instant::now();
+            assert!(wait.wait(Duration::from_millis(200)));
+            started.elapsed() >= Duration::from_millis(200)
+        };
+        source.push(&[0.1; 480]);
+        assert!(blocked(), "a busy worker finds it at its next pass");
+        wait.set_resting(true);
+        source.push(&[0.1; 480]);
+        assert!(!blocked(), "the ring was lost");
     }
 }

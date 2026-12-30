@@ -1,20 +1,21 @@
-// The admin panel (spec §8): a settings-shaped page over the main
-// window — tabs on the left, one list per tab on the right; on a phone
-// the tab list and one tab are two pages, as Settings' are
-// (ANDROID-SPEC.md D71) — over the admin commands the
-// slash commands already send. Every row action goes through the
-// host (`AdminLogic`), which sends the same `AdminCommand` the
-// command line would: one authorization path, three front ends.
-// Lists are filled by the host from the matching `AdminOutcome`;
-// `AdminState.busy` is the tab's refresh in flight.
+// admin.slint — the admin panel: what the server knows and keeps, one
+// list per section, on the shell Settings uses (page.slint).
+//
+// Every row's action goes through the host (`AdminLogic`), which sends
+// an `AdminCommand`; the ones that take something away ask first, in the
+// window's own dialogs. Lists are filled by the host from the matching
+// `AdminOutcome`; `AdminState.busy` is the section's refresh in flight.
 
-import { ListView, ScrollView } from "std-widgets.slint";
-import { IconSet, IconDisplay } from "@lucide";
+import { ListView } from "std-widgets.slint";
+import { Icon, IconSet, IconDisplay } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
-import { State } from "globals.slint";
-import { Btn, IconBtn, Field, FieldLabel, Hint, Sep, Dropdown, CheckRow, RoleGlyph, Modal } from "widgets.slint";
-import { NavItem, NavScroll, PanelHeader } from "settings.slint";
+import { FocusRing, Pressable, Ring } from "kit/pressable.slint";
+import { Btn, BtnKind } from "kit/buttons.slint";
+import { CheckRow, Field, Picker, Swatch, TileGrid } from "kit/inputs.slint";
+import { EntryRow, GroupHeader, SettingRow } from "kit/list.slint";
+import { ProgressBar, RoleIcons } from "kit/marks.slint";
+import { Lead, Note, PageScroll, PageShell, Problem, RowList, SwitchRow } from "page.slint";
 
 export struct AdminUserRow {
     user-id: string,        // hex, the target for actions
@@ -23,6 +24,8 @@ export struct AdminUserRow {
     online: bool,
     last-seen: string,
     role-index: int,        // their highest role's index in role-names; -1 = none
+    actions-name: string,   // "Actions for maru"
+    role-name: string,      // "Role of maru"
 }
 
 export struct AdminRoleRow {
@@ -30,8 +33,8 @@ export struct AdminRoleRow {
     name: string,
     standing: string,       // "above members"
     builtin: bool,
-    permissions: string,    // "join, speak, text, …"
-    holders: int,
+    permissions: string,    // "Join channels, Write in chat, …"
+    holders: string,        // "3 people"
     icon: string,           // "" = none
     color: color,
     has-color: bool,
@@ -39,11 +42,11 @@ export struct AdminRoleRow {
 
 export struct AdminRestrictionRow {
     id: int,
-    kind: string,
+    kind: string,           // "Ban", "Voice mute"
     who: string,
     until: string,
-    reason: string,
-    by: string,
+    note: string,           // "spam · by empe"
+    can-lift: bool,         // our roles allow lifting this kind
 }
 
 export struct AdminInviteRow {
@@ -57,7 +60,7 @@ export struct AdminInviteRow {
 export struct AdminChannelRow {
     id: int,
     name: string,
-    members: int,
+    members: string,        // "3 people"
     owner: string,
     config-owned: bool,
 }
@@ -69,14 +72,14 @@ export struct AdminBlobRow {
     size: string,
     by: string,
     when: string,
-    refs: int,
+    refs: string,           // "in 2 messages"
 }
 
 /// One report (1.2), as the Reports tab lists it.
 export struct AdminReportRow {
     id: int,
     when: string,
-    reporter: string,       // "" once they deleted their account
+    by: string,             // "Reported by maru"
     target: string,         // who was reported
     target-id: string,      // hex; "" once their account is gone
     what: string,           // "A message in General" / "A direct message" / "The person"
@@ -96,31 +99,27 @@ export struct AdminAuditRow {
 }
 
 export global AdminState {
+    /// The sections our permissions open, as places in the page's list.
+    in property <[int]> sections;
     in property <bool> busy: false;
     /// One line under the header: the last error, or empty.
     in property <string> notice;
     // Users
     in property <[AdminUserRow]> users;
     in property <[string]> role-names;      // the Role dropdown, table order
-    // The confirmation the host asks before anything that bites: what
-    // it is about, what it does, whether it takes a reason.
-    in property <bool> confirm-open: false;
-    in property <string> confirm-title;
-    in property <string> confirm-text;
-    in property <string> confirm-label;     // the accepting button
-    in property <bool> confirm-asks-reason: false;
-    in-out property <string> confirm-reason;
     // Roles
     in property <[AdminRoleRow]> roles;
     in-out property <int> role-edit-id: -1;   // -1 = new
     in-out property <string> role-edit-name;
-    in property <[string]> perm-names;
+    in property <[string]> perm-names;      // in words: "Join channels"
     in property <[bool]> perm-on;
     in property <bool> role-edit-open: false;
     /// The badge: one of `role-icons` (or "") and one of `role-colors`
     /// (-1 = none).
     in property <[string]> role-icons;
+    in property <[string]> role-icon-names;
     in property <[color]> role-colors;
+    in property <[string]> role-color-names;
     in-out property <string> role-edit-icon;
     in-out property <int> role-edit-color: -1;
     // Restrictions · Invites · Channels · Files · Audit
@@ -153,7 +152,7 @@ export global AdminLogic {
     callback refresh(tab: int);
     // Users: a person's Actions button, at window coordinates `x`,
     // `y` (under it); the host opens the app's menu there. Each pick
-    // asks through the confirmation below.
+    // asks first, in the window's own dialogs.
     callback user-actions(user-id: string, online: bool, x: length, y: length);
     callback user-set-role(user-id: string, role-index: int);
     // Roles
@@ -175,878 +174,788 @@ export global AdminLogic {
     callback report-resolve(id: int);
     callback report-delete-message(id: int);
     callback report-ban(id: int);
-    callback confirm-accept();
-    callback confirm-cancel();
     callback close();
 }
 
-// ── Small pieces ────────────────────────────────────────────────────────
+// ── Pieces ──────────────────────────────────────────────────────────────
 
-/// A compact text chip that acts: the panel's row buttons. A finger
-/// gets a taller one (a phone has no pointer to aim).
-component Chip inherits Rectangle {
-    in property <string> text;
-    in property <bool> danger;
-    in property <bool> enabled: true;
-    callback clicked;
-    width: lbl.preferred-width + 2 * (State.touch-host ? Theme.gap-md : Theme.gap-sm);
-    height: State.touch-host ? 32px : 24px;
-    border-radius: Theme.radius-sm;
-    background: !root.enabled ? transparent
-        : t.has-hover ? Theme.hover : Theme.bg-tertiary;
-    animate background { duration: 150ms; }
-    lbl := Text {
-        text: root.text;
-        color: !root.enabled ? Theme.text-muted
-            : root.danger ? Theme.danger-text : Theme.text-primary;
-        font-size: Theme.font-xs;
-        font-weight: 500;
-        vertical-alignment: center;
-        horizontal-alignment: center;
-    }
-    t := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-/// The tab's title row: header, a refresh, the notice line.
-component TabHead inherits VerticalLayout {
-    in property <string> title;
+/// What a list section shows over its rows: what it is about where the
+/// header had no room for it, and what the server last refused.
+component Head inherits VerticalLayout {
     in property <string> lead;
-    in property <int> tab;
+    vertical-stretch: 0;
     spacing: Theme.gap-xs;
+    if root.lead != "" : Lead { text: root.lead; }
+    if AdminState.notice != "" : Problem { text: AdminState.notice; }
+}
+
+/// The frame of a section that is one long list. The rows stop at
+/// `inset` from the right, while the list's scroll bar stays at the
+/// pane's edge.
+component ListSection inherits VerticalLayout {
+    in property <length> inset;
+    in property <string> lead;
+    in property <int> tick;
+    in property <bool> compact;
+    padding-top: Theme.gap-sm;
+    padding-left: Theme.margin - Theme.gap-sm;
+    spacing: Theme.gap-sm;
     HorizontalLayout {
-        spacing: Theme.gap-sm;
-        PanelHeader { title: root.title; lead: root.lead; horizontal-stretch: 1; }
-        // The refresh, or "loading" in its place: the list below never
-        // moves while a fetch is out.
-        Rectangle {
-            width: 80px;
-            if !AdminState.busy : IconBtn {
-                x: parent.width - self.width;
-                y: 4px;
-                size: 28px;
-                icon-size: 16px;
-                icon: IconSet.RefreshCw;
-                tooltip: Tr.admin-refresh;
-                tooltip-below: true;
-                clicked => { AdminLogic.refresh(root.tab); }
-            }
-            if AdminState.busy : Text {
-                x: parent.width - self.width;
-                y: 10px;
-                text: Tr.admin-loading;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-            }
-        }
+        padding-left: Theme.gap-sm;
+        padding-right: root.inset;
+        vertical-stretch: 0;
+        Head { lead: root.lead; }
     }
-    if AdminState.notice != "" : Text {
-        text: AdminState.notice;
-        color: Theme.danger-text;
-        font-size: Theme.font-sm;
-        wrap: word-wrap;
-    }
-}
-
-component Empty inherits Text {
-    color: Theme.text-muted;
-    font-size: Theme.font-sm;
-}
-
-/// One list row's frame: a hairline between rows, hover tint.
-component Row inherits Rectangle {
-    in property <length> row-height: 44px;
-    height: root.row-height;
-    background: t.has-hover ? Theme.hover : transparent;
-    animate background { duration: 150ms; }
-    border-radius: Theme.radius-sm;
-    t := TouchArea { }
-    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.border; }
     @children
 }
 
-component Cell inherits Text {
-    color: Theme.text-primary;
-    font-size: Theme.font-sm;
-    vertical-alignment: center;
-    overflow: elide;
+/// In place of a list with nothing in it.
+component Empty inherits Text {
+    color: Theme.text-dim;
+    font-size: Theme.body;
 }
 
-component Muted inherits Text {
-    color: Theme.text-muted;
-    font-size: Theme.font-xs;
-    vertical-alignment: center;
-    overflow: elide;
+/// A row's button.
+component RowBtn inherits Btn {
+    small: true;
 }
 
-// ── Tabs ────────────────────────────────────────────────────────────────
-// Every tab takes `compact`: the page is narrow (a phone, or a window
-// made small). Compact rows stack what a wide row lines up, and size
-// themselves to what they hold (`body.preferred-height`: a layout alone
-// under-reports wrapped text, as WarningNote's comment says).
+/// Between a row's Delete and what is beside it.
+component Apart inherits Rectangle {
+    min-width: Theme.gap-lg;
+    horizontal-stretch: 1;
+}
 
-component OnlineDot inherits Rectangle {
-    in property <bool> online;
-    width: 10px;
+component Centred inherits VerticalLayout {
+    alignment: center;
+    @children
+}
+
+// ── Sections ────────────────────────────────────────────────────────────
+// `compact`: too narrow for a row's controls beside its words.
+
+component UsersSection inherits ListSection {
+    list := RowList {
+        vertical-stretch: 1;
+        tick: root.tick;
+        count: AdminState.users.length;
+        name: AdminState.users[self.current].name;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        property <int> opening: -1;
+        activated(i) => { self.opening = i; }
+        menu(i) => { self.opening = i; }
+        if AdminState.users.length == 0 && !AdminState.busy : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-users-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for u[i] in AdminState.users : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: u.name;
+                    sub: u.roles + " · " + u.last-seen;
+                    has-dot: true;
+                    dot-on: u.online;
+                    stacked: root.compact;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    property <bool> asked: list.opening == i;
+                    changed asked => {
+                        if (self.asked) {
+                            list.opening = -1;
+                            actions.clicked();
+                        }
+                    }
+                    Centred {
+                        Picker {
+                            width: 150px;
+                            name: u.role-name;
+                            placeholder: Tr.admin-set-role;
+                            options: AdminState.role-names;
+                            current: u.role-index;
+                            // Each change goes to the server.
+                            steps: false;
+                            tab-stop: list.current == i;
+                            selected(role) => {
+                                list.hold();
+                                AdminLogic.user-set-role(u.user-id, role);
+                            }
+                        }
+                    }
+                    Centred {
+                        // Their actions, in the app's own menu, each
+                        // asked first.
+                        actions := Btn {
+                            text: Tr.admin-actions;
+                            name: u.actions-name;
+                            accessible-expandable: true;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.current = i;
+                                AdminLogic.user-actions(u.user-id, u.online,
+                                    self.absolute-position.x, self.absolute-position.y + self.height + Theme.gap-xs);
+                            }
+                        }
+                    }
+                    if root.compact : Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+}
+
+component RolesSection inherits ListSection {
+    HorizontalLayout {
+        padding-left: Theme.gap-sm;
+        vertical-stretch: 0;
+        alignment: start;
+        Btn {
+            text: Tr.admin-role-new;
+            has-icon: true;
+            icon: IconSet.Plus;
+            clicked => { AdminLogic.role-new(); }
+        }
+    }
+    list := RowList {
+        vertical-stretch: 1;
+        tick: root.tick;
+        count: AdminState.roles.length;
+        name: AdminState.roles[self.current].name;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        activated(i) => {
+            if (!AdminState.roles[i].builtin) { AdminLogic.role-select(AdminState.roles[i].id); }
+        }
+        if AdminState.roles.length == 0 && !AdminState.busy : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-roles-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for r[i] in AdminState.roles : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: r.name;
+                    ink: r.has-color ? r.color : Theme.text;
+                    has-icon: r.icon != "";
+                    icon: RoleIcons.of(r.icon);
+                    sub: r.standing + " · " + r.holders;
+                    note: r.permissions;
+                    stacked: root.compact && !r.builtin;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    if r.builtin : Text {
+                        text: Tr.admin-builtin;
+                        color: Theme.text-faint;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                    }
+                    if !r.builtin : Centred {
+                        RowBtn {
+                            text: Tr.admin-edit;
+                            description: r.name;
+                            tab-stop: list.current == i;
+                            clicked => { AdminLogic.role-select(r.id); }
+                        }
+                    }
+                    if !r.builtin : Apart { }
+                    if !r.builtin : Centred {
+                        RowBtn {
+                            text: Tr.admin-delete;
+                            description: r.name;
+                            kind: BtnKind.negative-quiet;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.hold();
+                                AdminLogic.role-delete(r.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One glyph a role may wear.
+component BadgeTile inherits Pressable {
+    in property <Icon> icon;
+    in property <bool> chosen;
+    tab-stop: false;
+    tip: root.name;
+    border-radius: Theme.radius-sm;
+    ring-corner: root.border-radius;
+    background: root.chosen ? Theme.highlight : root.down ? Theme.pressed : Theme.raised;
+    accessible-role: radio-button;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
     Rectangle {
-        width: 8px;
-        height: 8px;
-        border-radius: 4px;
-        background: root.online ? Theme.success : Theme.subtle;
+        border-radius: root.border-radius;
+        background: root.hovered ? Theme.hover : transparent;
+    }
+    IconDisplay {
+        icon: root.icon;
+        size: Theme.icon-md;
+        stroke: root.chosen ? Theme.on-highlight : Theme.text-dim;
     }
 }
 
-/// Their highest role; picking another one sets it.
-component RolePick inherits Rectangle {
-    in property <AdminUserRow> u;
-    width: 136px;
-    Dropdown {
-        y: (parent.height - self.height) / 2;
-        options: AdminState.role-names;
-        current: root.u.role-index;
-        placeholder: Tr.admin-set-role;
-        selected(i) => {
-            if (i != root.u.role-index) { AdminLogic.user-set-role(root.u.user-id, i); }
-        }
-    }
-}
-
-/// A person's actions, in the app's own menu (`menu::admin_user_menu`):
-/// Disconnect, Kick, Ban, Reset profile, Purge — each confirmed by the
-/// panel first. Drawn like the role picker beside it, a dropdown.
-component ActionsButton inherits Rectangle {
-    in property <AdminUserRow> u;
-    width: label.preferred-width + Theme.gap-md + Theme.gap-sm + Theme.gap-sm + 14px;
-    height: 36px;
-    border-radius: Theme.radius-md;
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: touch.has-hover ? Theme.accent : Theme.border;
-    animate border-color { duration: 150ms; }
-    accessible-role: button;
-    accessible-label: Tr.admin-actions + " " + root.u.name;
-    accessible-action-default => { root.open(); }
-    function open() {
-        AdminLogic.user-actions(root.u.user-id, root.u.online,
-            root.absolute-position.x, root.absolute-position.y + root.height + 4px);
-    }
-    HorizontalLayout {
-        padding-left: Theme.gap-md;
-        padding-right: Theme.gap-sm;
-        spacing: Theme.gap-sm;
-        label := Text {
-            text: Tr.admin-actions;
-            color: Theme.text-primary;
-            font-size: Theme.font-body;
-            vertical-alignment: center;
-        }
-        // The Dropdown's caret (widgets.slint): an icon, not a "▾".
-        Rectangle {
-            width: 14px;
-            IconDisplay {
-                icon: IconSet.ChevronDown;
-                size: 14px;
-                stroke: Theme.text-muted;
-            }
-        }
-    }
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.open(); }
-    }
-}
-
-/// A person on a wide page: who, then their actions and role.
-component UserLine inherits Row {
-    in property <AdminUserRow> u;
-    row-height: 56px;
-    HorizontalLayout {
-        padding-left: Theme.gap-xs;
-        padding-right: Theme.gap-xs;
-        spacing: Theme.gap-sm;
-        OnlineDot { online: root.u.online; }
-        VerticalLayout {
-            alignment: center;
-            spacing: 2px;
-            horizontal-stretch: 1;
-            Cell { text: root.u.name; font-weight: 600; }
-            Muted { text: root.u.roles + " · " + root.u.last-seen; }
-        }
-        VerticalLayout {
-            alignment: center;
-            ActionsButton { u: root.u; }
-        }
-        RolePick { u: root.u; }
-    }
-}
-
-/// A person on a narrow page: who they are across the whole width (a
-/// long name is not cut for the controls), the controls under it.
-component UserCard inherits Row {
-    in property <AdminUserRow> u;
-    row-height: body.preferred-height;
-    body := VerticalLayout {
-        padding-left: Theme.gap-xs;
-        padding-right: Theme.gap-xs;
-        padding-top: Theme.gap-sm;
-        padding-bottom: Theme.gap-sm;
-        spacing: Theme.gap-sm;
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            OnlineDot { online: root.u.online; }
-            VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-                horizontal-stretch: 1;
-                Cell { text: root.u.name; font-weight: 600; }
-                Muted { text: root.u.roles + " · " + root.u.last-seen; }
-            }
-        }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            ActionsButton { u: root.u; }
-            RolePick { u: root.u; height: 36px; }
-            Rectangle { }
-        }
-    }
-}
-
-// The people are a list a server can make long: they scroll in a
-// ListView under the tab's head, which builds only the rows in view
-// (every row, with its pickers, was built at once; review 2026-10,
-// P3-23).
-component UsersTab inherits VerticalLayout {
-    in property <bool> compact;
-    in property <length> pad;
-    /// `AdminContent`'s: the list's own right edge, and how far short
-    /// of it its rows stop.
-    in property <length> edge;
-    in property <length> inset;
-    padding: root.pad;
-    padding-right: root.edge;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-users; lead: Tr.admin-users-lead; tab: 0; padding-right: root.inset; }
-    if AdminState.users.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    ListView {
-        vertical-stretch: 1;
-        mouse-drag-pan-enabled: State.touch-host;
-        for u in AdminState.users : HorizontalLayout {
-            padding-right: root.inset;
-            VerticalLayout {
-                if !root.compact : UserLine { u: u; }
-                if root.compact : UserCard { u: u; }
-            }
-        }
-    }
-}
-
-/// Fixed tiles in rows that wrap at the width there is — a layout
-/// Slint does not have: the role badge's glyphs and colors. Tile `i`
-/// sits at `x-of(i)`, `y-of(i)`; the box is as tall as its rows.
-component TileFlow inherits Rectangle {
-    in property <int> count;
-    in property <length> tile;
-    in property <length> gap: Theme.gap-xs;
-    property <int> per-row: Math.max(1, Math.floor((root.width + root.gap) / (root.tile + root.gap)));
-    height: Math.ceil(root.count / root.per-row) * (root.tile + root.gap) - root.gap;
-    pure public function x-of(i: int) -> length {
-        return Math.mod(i, root.per-row) * (root.tile + root.gap);
-    }
-    pure public function y-of(i: int) -> length {
-        return Math.floor(i / root.per-row) * (root.tile + root.gap);
-    }
-}
-
-/// A role's editor, as a page of the Roles tab in place of the list
-/// (ANDROID-SPEC.md D76): the way back and what is being made at the
-/// top, then a name, the badge and every permission as a checkbox. Rank
-/// is derived from the set, so there is nothing else to pick. Cancel,
-/// the arrow and Escape bring the list back; a save that lands does
-/// too (`adminui`), one that fails says why under the head.
-component RoleEditor inherits VerticalLayout {
-    /// The phone's page has a top bar whose arrow does this already.
-    in property <bool> top-bar;
-    spacing: Theme.gap-md;
+/// A role's editor, in place of the list: a name, a badge, a color and
+/// every permission. Rank is derived from the set, so there is nothing
+/// else to pick. A save that lands brings the list back; one that fails
+/// says why at the top.
+component RoleEditor inherits PageScroll {
+    init => { if (!Theme.touch) { name-field.take-focus(); } }
     VerticalLayout {
-        spacing: Theme.gap-xs;
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            if !root.top-bar : Rectangle {
-                width: 32px;
-                height: 32px;
-                IconBtn {
-                    size: 32px;
-                    icon-size: 18px;
-                    icon: IconSet.ArrowLeft;
-                    idle-color: Theme.text-primary;
-                    tooltip: Tr.cancel;
-                    tooltip-below: true;
-                    clicked => { AdminLogic.role-edit-cancel(); }
+        spacing: Theme.gap-sm;
+        Note { text: Tr.admin-role-rank-hint; }
+        if AdminState.notice != "" : Problem { text: AdminState.notice; }
+    }
+    SettingRow {
+        text: Tr.name;
+        help: Tr.admin-role-name-hint;
+        stacked: self.width < 460px * Theme.scale;
+        name-field := Field {
+            name: Tr.name;
+            text <=> AdminState.role-edit-name;
+            placeholder: Tr.admin-role-name-placeholder;
+            accepted => { AdminLogic.role-save(); }
+        }
+    }
+    SettingRow {
+        text: Tr.admin-role-badge;
+        stacked: true;
+        VerticalLayout {
+            spacing: Theme.gap-md;
+            glyphs := TileGrid {
+                count: AdminState.role-icons.length + 1;
+                name: self.current == 0 ? Tr.role-icon-none : AdminState.role-icon-names[self.current - 1];
+                activated(i) => { self.pick(i); }
+                function pick(i: int) {
+                    self.current = i;
+                    AdminState.role-edit-icon = i == 0 ? "" : AdminState.role-icons[i - 1];
+                }
+                BadgeTile {
+                    x: glyphs.x-of(0);
+                    y: glyphs.y-of(0);
+                    width: glyphs.tile;
+                    height: glyphs.tile;
+                    name: Tr.role-icon-none;
+                    icon: IconSet.Ban;
+                    chosen: AdminState.role-edit-icon == "";
+                    ringed: glyphs.active && glyphs.current == 0;
+                    clicked => { glyphs.pick(0); }
+                }
+                for wire[i] in AdminState.role-icons : BadgeTile {
+                    x: glyphs.x-of(i + 1);
+                    y: glyphs.y-of(i + 1);
+                    width: glyphs.tile;
+                    height: glyphs.tile;
+                    name: AdminState.role-icon-names[i];
+                    icon: RoleIcons.of(wire);
+                    chosen: AdminState.role-edit-icon == wire;
+                    ringed: glyphs.active && glyphs.current == i + 1;
+                    clicked => { glyphs.pick(i + 1); }
                 }
             }
-            PanelHeader {
-                title: AdminState.role-edit-id < 0 ? Tr.admin-role-new : Tr.admin-role-editing;
-                lead: Tr.admin-role-rank-hint;
-                horizontal-stretch: 1;
-            }
-        }
-        if AdminState.notice != "" : Text {
-            text: AdminState.notice;
-            color: Theme.danger-text;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-    }
-    VerticalLayout {
-        spacing: Theme.gap-xs;
-        FieldLabel { text: Tr.admin-role-name; }
-        Field { text <=> AdminState.role-edit-name; placeholder: "streamer"; }
-        Hint { text: Tr.admin-role-name-hint; }
-    }
-    // The badge: a glyph and a color, both optional. Seventeen of
-    // each, so they wrap where the page is narrower than a row.
-    // A finger gets bigger tiles.
-    VerticalLayout {
-        spacing: Theme.gap-xs;
-        FieldLabel { text: Tr.admin-role-badge; }
-        glyphs := TileFlow {
-            count: AdminState.role-icons.length + 1;
-            tile: State.touch-host ? 40px : 30px;
-            Rectangle {
-                x: glyphs.x-of(0);
-                y: glyphs.y-of(0);
-                width: glyphs.tile;
-                height: glyphs.tile;
-                border-radius: Theme.radius-sm;
-                background: AdminState.role-edit-icon == "" ? Theme.accent : Theme.bg-tertiary;
-                border-width: AdminState.role-edit-icon == "" ? 2px : 0px;
-                border-color: Theme.text-primary;
-                Text { text: "—"; color: Theme.text-secondary; font-size: Theme.font-sm; }
-                TouchArea { mouse-cursor: pointer; clicked => { AdminState.role-edit-icon = ""; } }
-            }
-            for icon[i] in AdminState.role-icons : Rectangle {
-                x: glyphs.x-of(i + 1);
-                y: glyphs.y-of(i + 1);
-                width: glyphs.tile;
-                height: glyphs.tile;
-                border-radius: Theme.radius-sm;
-                background: AdminState.role-edit-icon == icon ? Theme.accent : Theme.bg-tertiary;
-                // The pick is not told by fill alone (2.19:1 from an
-                // unpicked glyph): a ring, as the swatches have.
-                border-width: AdminState.role-edit-icon == icon ? 2px : 0px;
-                border-color: Theme.text-primary;
-                animate background { duration: 100ms; }
-                RoleGlyph {
-                    name: icon;
-                    size: 16px;
-                    stroke: AdminState.role-edit-icon == icon ? Theme.on-accent : Theme.text-secondary;
+            colors := TileGrid {
+                count: AdminState.role-colors.length + 1;
+                name: self.current == 0 ? Tr.role-color-none : AdminState.role-color-names[self.current - 1];
+                activated(i) => { self.pick(i); }
+                function pick(i: int) {
+                    self.current = i;
+                    AdminState.role-edit-color = i - 1;
                 }
-                TouchArea { mouse-cursor: pointer; clicked => { AdminState.role-edit-icon = icon; } }
-            }
-        }
-        swatches := TileFlow {
-            count: AdminState.role-colors.length + 1;
-            tile: State.touch-host ? 32px : 22px;
-            Rectangle {
-                x: swatches.x-of(0);
-                y: swatches.y-of(0);
-                width: swatches.tile;
-                height: swatches.tile;
-                border-radius: self.width / 2;
-                border-width: AdminState.role-edit-color < 0 ? 2px : 1px;
-                border-color: AdminState.role-edit-color < 0 ? Theme.text-primary : Theme.border;
-                background: Theme.bg-tertiary;
-                Text { text: "—"; color: Theme.text-muted; font-size: Theme.font-xs; }
-                TouchArea { mouse-cursor: pointer; clicked => { AdminState.role-edit-color = -1; } }
-            }
-            for c[i] in AdminState.role-colors : Rectangle {
-                x: swatches.x-of(i + 1);
-                y: swatches.y-of(i + 1);
-                width: swatches.tile;
-                height: swatches.tile;
-                border-radius: self.width / 2;
-                background: c;
-                border-width: AdminState.role-edit-color == i ? 2px : 0px;
-                border-color: Theme.text-primary;
-                TouchArea { mouse-cursor: pointer; clicked => { AdminState.role-edit-color = i; } }
+                Swatch {
+                    x: colors.x-of(0);
+                    y: colors.y-of(0);
+                    width: colors.tile;
+                    height: colors.tile;
+                    none: true;
+                    name: Tr.role-color-none;
+                    chosen: AdminState.role-edit-color < 0;
+                    ringed: colors.active && colors.current == 0;
+                    clicked => { colors.pick(0); }
+                }
+                for tint[i] in AdminState.role-colors : Swatch {
+                    x: colors.x-of(i + 1);
+                    y: colors.y-of(i + 1);
+                    width: colors.tile;
+                    height: colors.tile;
+                    tint: tint;
+                    name: AdminState.role-color-names[i];
+                    chosen: AdminState.role-edit-color == i;
+                    ringed: colors.active && colors.current == i + 1;
+                    clicked => { colors.pick(i + 1); }
+                }
             }
         }
     }
-    VerticalLayout {
-        spacing: 2px;
-        for name[i] in AdminState.perm-names : CheckRow {
-            text: name;
-            checked: AdminState.perm-on[i];
-            toggled(on) => { AdminLogic.role-perm-toggled(i, on); }
-        }
+    GroupHeader { text: Tr.admin-role-permissions; }
+    for name[i] in AdminState.perm-names : CheckRow {
+        text: name;
+        checked: AdminState.perm-on[i];
+        toggled(on) => { AdminLogic.role-perm-toggled(i, on); }
     }
     HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Btn { text: Tr.cancel; clicked => { AdminLogic.role-edit-cancel(); } }
-        Btn { text: Tr.admin-role-save; accent: true; clicked => { AdminLogic.role-save(); } }
-        Rectangle { }
-    }
-}
-
-component RolesTab inherits VerticalLayout {
-    in property <bool> compact;
-    in property <bool> top-bar;
-    spacing: Theme.gap-md;
-    // The list, or the editor in its place.
-    if !AdminState.role-edit-open : VerticalLayout {
+        padding-top: Theme.gap-xl;
         spacing: Theme.gap-md;
-        TabHead { title: Tr.admin-roles; lead: Tr.admin-roles-lead; tab: 1; }
-        VerticalLayout {
-            for r in AdminState.roles : Row {
-                // Narrow: the standing goes under the name, so the name is
-                // never the part that gets cut.
-                row-height: root.compact ? role-body.preferred-height : 52px;
-                HorizontalLayout {
-                    padding-left: Theme.gap-xs;
-                    padding-right: Theme.gap-xs;
-                    spacing: Theme.gap-sm;
-                    role-body := VerticalLayout {
-                        alignment: center;
-                        padding-top: root.compact ? Theme.gap-sm : 0px;
-                        padding-bottom: root.compact ? Theme.gap-sm : 0px;
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        HorizontalLayout {
-                            spacing: Theme.gap-xs;
-                            if r.icon != "" : RoleGlyph {
-                                name: r.icon;
-                                size: 14px;
-                                stroke: r.has-color ? r.color : Theme.text-secondary;
-                            }
-                            // The name keeps its width; the rest follows it.
-                            Cell { text: r.name; font-weight: 600; horizontal-stretch: 0;
-                                color: r.has-color ? r.color : Theme.text-primary; }
-                            if !root.compact : Muted {
-                                text: "· " + r.standing + " · " + r.holders + " " + Tr.admin-holders;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        if root.compact : Muted { text: r.standing + " · " + r.holders + " " + Tr.admin-holders; }
-                        // Narrow: every permission, wrapped (the row grows).
-                        Muted {
-                            text: r.permissions;
-                            wrap: root.compact ? TextWrap.word-wrap : TextWrap.no-wrap;
-                        }
-                    }
-                    if !r.builtin : Chip { text: Tr.admin-edit; clicked => { AdminLogic.role-select(r.id); } }
-                    if !r.builtin : Chip { text: Tr.admin-delete; danger: true;
-                        clicked => { AdminLogic.role-delete(r.id); } }
-                    if r.builtin : Muted { text: Tr.admin-builtin; }
-                }
-            }
+        alignment: end;
+        Btn {
+            text: Tr.cancel;
+            clicked => { AdminLogic.role-edit-cancel(); }
         }
-        HorizontalLayout {
-            Btn { text: Tr.admin-role-new; clicked => { AdminLogic.role-new(); } }
-            Rectangle { }
+        Btn {
+            text: Tr.admin-role-save;
+            kind: BtnKind.primary;
+            clicked => { AdminLogic.role-save(); }
         }
     }
-    if AdminState.role-edit-open : RoleEditor { top-bar: root.top-bar; }
 }
 
-component RestrictionsTab inherits VerticalLayout {
-    in property <bool> compact;
-    /// As `UsersTab`'s: the list's own right edge, and how far short
-    /// of it its rows and head stop. A list of its own, building only
-    /// the rows on screen: the whole page built every row (P2-61).
-    in property <length> pad;
-    in property <length> edge;
-    in property <length> inset;
-    padding: root.pad;
-    padding-right: root.edge;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-restrictions; lead: Tr.admin-restrictions-lead; tab: 2; padding-right: root.inset; }
-    if AdminState.restrictions.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    ListView {
+component RestrictionsSection inherits ListSection {
+    list := RowList {
         vertical-stretch: 1;
-        mouse-drag-pan-enabled: State.touch-host;
-        for r in AdminState.restrictions : HorizontalLayout {
-            padding-right: root.inset;
-            Row {
-                // The reason wraps instead of being cut: it is what the
-                // person was told (up to 500 bytes).
-                row-height: Math.max(52px, lift-body.preferred-height);
-                HorizontalLayout {
-                    padding-left: Theme.gap-xs;
-                    padding-right: Theme.gap-xs;
-                    spacing: Theme.gap-sm;
-                    lift-body := VerticalLayout {
-                        alignment: center;
-                        padding-top: Theme.gap-sm;
-                        padding-bottom: Theme.gap-sm;
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        // What and for how long are never the part that
-                        // gets cut; narrow, the person has a line of their
-                        // own (a name can be 32 characters).
-                        if !root.compact : HorizontalLayout {
-                            spacing: Theme.gap-xs;
-                            Cell { text: r.kind; font-weight: 600; horizontal-stretch: 0; min-width: self.preferred-width; }
-                            Cell { text: r.who; horizontal-stretch: 0; }
-                            Muted { text: "· " + r.until; horizontal-stretch: 1; min-width: self.preferred-width; }
-                        }
-                        if root.compact : HorizontalLayout {
-                            spacing: Theme.gap-xs;
-                            Cell { text: r.kind; font-weight: 600; horizontal-stretch: 0; }
-                            Muted { text: "· " + r.until; horizontal-stretch: 1; }
-                        }
-                        if root.compact : Cell { text: r.who; wrap: word-wrap; }
-                        Muted {
-                            text: r.reason + " — " + r.by;
-                            wrap: word-wrap;
+        tick: root.tick;
+        count: AdminState.restrictions.length;
+        name: AdminState.restrictions[self.current].who;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        activated(i) => {
+            if (AdminState.restrictions[i].can-lift) {
+                AdminLogic.restriction-lift(AdminState.restrictions[i].id);
+            }
+        }
+        if AdminState.restrictions.length == 0 && !AdminState.busy : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-restrictions-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for r[i] in AdminState.restrictions : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: r.who;
+                    sub: r.kind + " · " + r.until;
+                    note: r.note;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    if r.can-lift : Centred {
+                        RowBtn {
+                            text: Tr.admin-lift;
+                            description: r.who;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.hold();
+                                AdminLogic.restriction-lift(r.id);
+                            }
                         }
                     }
-                    Chip { text: Tr.admin-lift; clicked => { AdminLogic.restriction-lift(r.id); } }
                 }
             }
         }
     }
 }
 
-component InvitesTab inherits VerticalLayout {
-    /// As `UsersTab`'s: the list's own right edge, and how far short
-    /// of it its rows and head stop. A list of its own, building only
-    /// the rows on screen: the whole page built every row (P2-61).
-    in property <length> pad;
-    in property <length> edge;
-    in property <length> inset;
-    padding: root.pad;
-    padding-right: root.edge;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-invites; lead: Tr.admin-invites-lead; tab: 3; padding-right: root.inset; }
+component InvitesSection inherits ListSection {
     HorizontalLayout {
-        padding-right: root.inset;
-        Btn { text: Tr.invite-create; clicked => { AdminLogic.invite-new(); } }
-        Rectangle { }
+        padding-left: Theme.gap-sm;
+        vertical-stretch: 0;
+        alignment: start;
+        Btn {
+            text: Tr.invite-create;
+            has-icon: true;
+            icon: IconSet.Plus;
+            clicked => { AdminLogic.invite-new(); }
+        }
     }
-    if AdminState.invites.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    ListView {
+    list := RowList {
         vertical-stretch: 1;
-        mouse-drag-pan-enabled: State.touch-host;
-        for i in AdminState.invites : HorizontalLayout {
-            padding-right: root.inset;
-            Row {
-                row-height: 48px;
-                HorizontalLayout {
-                    padding-left: Theme.gap-xs;
-                    padding-right: Theme.gap-xs;
-                    spacing: Theme.gap-sm;
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Cell { text: i.code; font-family: "monospace"; font-weight: 600;
-                            color: i.revoked ? Theme.text-muted : Theme.text-primary; }
-                        Muted { text: i.role + " · " + i.expiry + " · " + i.uses; }
+        tick: root.tick;
+        count: AdminState.invites.length;
+        name: AdminState.invites[self.current].code;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        activated(i) => {
+            if (!AdminState.invites[i].revoked) { AdminLogic.invite-revoke(AdminState.invites[i].code); }
+        }
+        if AdminState.invites.length == 0 && !AdminState.busy : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-invites-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for v[i] in AdminState.invites : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: v.code;
+                    mono: true;
+                    faded: v.revoked;
+                    sub: v.role + " · " + v.expiry + " · " + v.uses;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    if v.revoked : Text {
+                        text: Tr.admin-revoked;
+                        color: Theme.text-faint;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
                     }
-                    if i.revoked : Muted { text: Tr.admin-revoked; }
-                    if !i.revoked : Chip { text: Tr.admin-revoke; danger: true;
-                        clicked => { AdminLogic.invite-revoke(i.code); } }
+                    if !v.revoked : Centred {
+                        RowBtn {
+                            text: Tr.admin-revoke;
+                            description: v.code;
+                            kind: BtnKind.negative-quiet;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.hold();
+                                AdminLogic.invite-revoke(v.code);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-component ChannelsTab inherits VerticalLayout {
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-channels; lead: Tr.admin-channels-lead; tab: 4; }
-    VerticalLayout {
-        for c in AdminState.channels : Row {
-            row-height: 48px;
-            HorizontalLayout {
-                padding-left: Theme.gap-xs;
-                padding-right: Theme.gap-xs;
-                spacing: Theme.gap-sm;
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    Cell { text: c.name; font-weight: 600; }
-                    Muted { text: c.members + " " + Tr.admin-members + (c.owner != "" ? " · " + c.owner : ""); }
+component ChannelsSection inherits ListSection {
+    list := RowList {
+        vertical-stretch: 1;
+        tick: root.tick;
+        count: AdminState.channels.length;
+        name: AdminState.channels[self.current].name;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        activated(i) => {
+            if (!AdminState.channels[i].config-owned) { AdminLogic.channel-edit(AdminState.channels[i].id); }
+        }
+        if AdminState.channels.length == 0 : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-channels-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for c[i] in AdminState.channels : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: c.name;
+                    sub: c.members + (c.owner != "" ? " · " + c.owner : "");
+                    stacked: root.compact && !c.config-owned;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    if c.config-owned : Text {
+                        text: Tr.admin-config-owned;
+                        color: Theme.text-faint;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                    }
+                    if !c.config-owned : Centred {
+                        RowBtn {
+                            text: Tr.admin-edit;
+                            description: c.name;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.hold();
+                                AdminLogic.channel-edit(c.id);
+                            }
+                        }
+                    }
+                    if !c.config-owned : Apart { }
+                    if !c.config-owned : Centred {
+                        RowBtn {
+                            text: Tr.admin-delete;
+                            description: c.name;
+                            kind: BtnKind.negative-quiet;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.hold();
+                                AdminLogic.channel-delete(c.id);
+                            }
+                        }
+                    }
                 }
-                if c.config-owned : Muted { text: Tr.admin-config-owned; }
-                if !c.config-owned : Chip { text: Tr.admin-edit; clicked => { AdminLogic.channel-edit(c.id); } }
-                if !c.config-owned : Chip { text: Tr.admin-delete; danger: true;
-                    clicked => { AdminLogic.channel-delete(c.id); } }
             }
         }
     }
 }
 
-component FilesTab inherits VerticalLayout {
-    /// As `UsersTab`'s: the list's own right edge, and how far short
-    /// of it its rows and head stop. A list of its own, building only
-    /// the rows on screen: the whole page built every row (P2-61).
-    in property <length> pad;
-    in property <length> edge;
-    in property <length> inset;
-    padding: root.pad;
-    padding-right: root.edge;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-files; lead: Tr.admin-files-lead; tab: 5; padding-right: root.inset; }
+component FilesSection inherits ListSection {
     VerticalLayout {
         // Its own height: the list below takes the rest.
         vertical-stretch: 0;
+        padding-left: Theme.gap-sm;
         padding-right: root.inset;
-        spacing: Theme.gap-xs;
-        HorizontalLayout {
-            Cell { text: AdminState.storage-line; horizontal-stretch: 1; }
+        spacing: Theme.gap-sm;
+        Text {
+            text: AdminState.storage-line;
+            color: Theme.text;
+            font-size: Theme.body;
         }
-        Rectangle {
-            height: 6px;
-            border-radius: 3px;
-            background: Theme.subtle;
-            Rectangle {
-                x: 0;
-                width: parent.width * Math.clamp(AdminState.storage-frac, 0, 1);
-                height: parent.height;
-                border-radius: 3px;
-                background: AdminState.storage-frac > 0.9 ? Theme.danger : Theme.accent-text;
-            }
+        ProgressBar {
+            value: AdminState.storage-frac;
+            // Nearly full.
+            tone: AdminState.storage-frac > 0.9 ? Theme.danger : Theme.highlight;
         }
     }
-    if AdminState.blobs.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    ListView {
+    list := RowList {
         vertical-stretch: 1;
-        mouse-drag-pan-enabled: State.touch-host;
-        for b in AdminState.blobs : HorizontalLayout {
-            padding-right: root.inset;
-            Row {
-                // The whole name, wrapped: on a phone one line showed
-                // "Screenshot 2026-12-03 at 10.42…" and no way to the rest.
-                row-height: Math.max(48px, file-body.preferred-height);
-                file-body := HorizontalLayout {
-                    padding-left: Theme.gap-xs;
-                    padding-right: Theme.gap-xs;
-                    padding-top: Theme.gap-xs;
-                    padding-bottom: Theme.gap-xs;
-                    spacing: Theme.gap-sm;
-                    Rectangle {
-                        width: 40px;
-                        Rectangle {
-                            width: 36px;
-                            height: 24px;
-                            border-radius: Theme.radius-sm;
-                            background: Theme.bg-tertiary;
-                            Text { text: b.kind; color: Theme.text-secondary; font-size: Theme.font-xs; font-weight: 700; }
+        tick: root.tick;
+        count: AdminState.blobs.length;
+        name: AdminState.blobs[self.current].name;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        activated(i) => { AdminLogic.blob-delete(AdminState.blobs[i].blob-hex); }
+        if AdminState.blobs.length == 0 && !AdminState.busy : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-files-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for b[i] in AdminState.blobs : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: b.name;
+                    tag: b.kind;
+                    sub: b.size + " · " + b.by + " · " + b.when + " · " + b.refs;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    Centred {
+                        RowBtn {
+                            text: Tr.admin-delete;
+                            description: b.name;
+                            kind: BtnKind.negative-quiet;
+                            tab-stop: list.current == i;
+                            clicked => {
+                                list.hold();
+                                AdminLogic.blob-delete(b.blob-hex);
+                            }
                         }
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Cell {
-                            text: b.name;
-                            font-weight: 600;
-                            wrap: char-wrap;
-                        }
-                        Muted { text: b.size + " · " + b.by + " · " + b.when + " · " + b.refs + " " + Tr.admin-refs; }
-                    }
-                    Chip { text: Tr.admin-delete; danger: true;
-                        clicked => { AdminLogic.blob-delete(b.blob-hex); } }
                 }
             }
         }
     }
 }
 
-/// A column header cell for the audit table.
-component ColHead inherits Text {
-    color: Theme.text-muted;
-    font-size: Theme.font-xs;
-    font-weight: 600;
-    letter-spacing: 0.4px;
+/// A column of the audit's table: a share of the row, whatever its width
+/// and the language.
+component AuditCell inherits Text {
+    color: Theme.text-dim;
+    font-size: Theme.small;
     vertical-alignment: center;
-    overflow: elide;
+    wrap: word-wrap;
 }
 
-/// One audit entry on a narrow page: who did what to whom, then when
-/// and the details, wrapped — the table's five columns do not fit.
-component AuditCard inherits Row {
+component AuditLine inherits HorizontalLayout {
     in property <AdminAuditRow> e;
-    row-height: body.preferred-height;
-    body := VerticalLayout {
-        padding-left: Theme.gap-xs;
-        padding-right: Theme.gap-xs;
-        padding-top: Theme.gap-sm;
-        padding-bottom: Theme.gap-sm;
-        spacing: 2px;
-        HorizontalLayout {
-            spacing: Theme.gap-xs;
-            Cell { text: root.e.actor; font-weight: 600; horizontal-stretch: 0; }
-            Cell { text: root.e.action; color: Theme.accent-text; horizontal-stretch: 0; }
-            Cell { text: root.e.target; color: Theme.text-secondary; horizontal-stretch: 1; }
-        }
-        Text {
-            text: root.e.detail == "" ? root.e.when : root.e.when + " · " + root.e.detail;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
-            wrap: word-wrap;
-        }
-    }
+    in property <bool> head: false;
+    property <length> room: root.width - 2 * Theme.gap-sm - 4 * Theme.gap-md;
+    padding-left: Theme.gap-sm;
+    padding-right: Theme.gap-sm;
+    padding-top: Theme.gap-sm;
+    padding-bottom: Theme.gap-sm;
+    spacing: Theme.gap-md;
+    AuditCell { text: root.head ? Tr.admin-col-when : root.e.when; width: root.room * 0.13; font-weight: root.head ? Theme.semibold : Theme.regular; }
+    AuditCell { text: root.head ? Tr.admin-col-who : root.e.actor; width: root.room * 0.16; font-weight: Theme.semibold; color: root.head ? Theme.text-dim : Theme.text; }
+    AuditCell { text: root.head ? Tr.admin-col-what : root.e.action; width: root.room * 0.21; color: root.head ? Theme.text-dim : Theme.text; font-weight: root.head ? Theme.semibold : Theme.regular; }
+    AuditCell { text: root.head ? Tr.admin-col-target : root.e.target; width: root.room * 0.17; font-weight: root.head ? Theme.semibold : Theme.regular; }
+    AuditCell { text: root.head ? Tr.admin-col-detail : root.e.detail; horizontal-stretch: 1; font-weight: root.head ? Theme.semibold : Theme.regular; }
 }
 
-// The audit grows a page at a time: a ListView too, its column heads
-// and "load more" outside it (P3-23).
-component AuditTab inherits VerticalLayout {
-    in property <bool> compact;
-    in property <length> pad;
-    /// As `UsersTab`'s.
-    in property <length> edge;
-    in property <length> inset;
-    padding: root.pad;
-    padding-right: root.edge;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-audit; lead: Tr.admin-audit-lead; tab: 6; padding-right: root.inset; }
-    if AdminState.audit.length == 0 && !AdminState.busy : Empty { text: Tr.admin-none; }
-    if root.compact && AdminState.audit.length > 0 : ListView {
-        vertical-stretch: 1;
-        mouse-drag-pan-enabled: State.touch-host;
-        for e in AdminState.audit : HorizontalLayout {
-            padding-right: root.inset;
-            AuditCard { e: e; }
-        }
-    }
-    // A table: fixed columns for when, who and what; the target and
-    // the details share the rest. Headers say what each is.
+component AuditSection inherits ListSection {
     if !root.compact && AdminState.audit.length > 0 : VerticalLayout {
+        vertical-stretch: 0;
+        padding-right: root.inset;
+        AuditLine { head: true; }
+        Rectangle { height: 1px; background: Theme.rule; }
+    }
+    list := RowList {
         vertical-stretch: 1;
-        HorizontalLayout {
-            height: 28px;
-            padding-left: Theme.gap-xs;
-            padding-right: Theme.gap-xs + root.inset;
-            spacing: Theme.gap-sm;
-            ColHead { text: Tr.admin-col-when; width: 84px; }
-            ColHead { text: Tr.admin-col-who; width: 96px; }
-            ColHead { text: Tr.admin-col-what; width: 132px; }
-            ColHead { text: Tr.admin-col-target; width: 116px; }
-            ColHead { text: Tr.admin-col-detail; horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            padding-right: root.inset;
-            Rectangle { height: 1px; background: Theme.border; }
-        }
-        ListView {
-            vertical-stretch: 1;
-            mouse-drag-pan-enabled: State.touch-host;
-            for e in AdminState.audit : HorizontalLayout {
+        tick: root.tick;
+        count: AdminState.audit.length;
+        name: AdminState.audit[self.current].actor + " " + AdminState.audit[self.current].action
+            + " " + AdminState.audit[self.current].target;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        if AdminState.audit.length == 0 && !AdminState.busy : Empty { x: Theme.gap-sm; y: Theme.gap-sm; text: Tr.admin-audit-none; }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for e[i] in AdminState.audit : HorizontalLayout {
                 padding-right: root.inset;
-                Row {
+                if root.compact : EntryRow {
+                    text: e.actor;
+                    context: e.action + " " + e.target;
+                    sub: e.when;
+                    note: e.detail;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                }
+                if !root.compact : line := Rectangle {
+                    property <bool> here: list.active && list.current == i;
+                    property <length> at: self.here ? self.absolute-position.y : -1px;
+                    changed at => {
+                        if (self.here) { list.reached(self.absolute-position.y, self.height); }
+                    }
                     // As tall as the details need: they are the record.
-                    row-height: Math.max(44px, detail.preferred-height + 2 * Theme.gap-xs);
-                    HorizontalLayout {
-                        padding-left: Theme.gap-xs;
-                        padding-right: Theme.gap-xs;
-                        spacing: Theme.gap-sm;
-                        Muted { text: e.when; width: 84px; }
-                        Cell { text: e.actor; font-weight: 600; width: 96px; }
-                        Cell { text: e.action; color: Theme.accent-text; width: 132px; }
-                        Cell { text: e.target; color: Theme.text-secondary; width: 116px; }
-                        // In full, on as many lines as it takes.
-                        detail := Text {
-                            text: e.detail;
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-xs;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
+                    height: Math.max(Theme.row-h, cells.preferred-height);
+                    accessible-role: list-item;
+                    accessible-label: e.actor + " " + e.action + " " + e.target;
+                    accessible-description: e.when + ", " + e.detail;
+                    Ring { on: line.here; inside: true; }
+                    cells := AuditLine {
+                        x: 0;
+                        width: line.width;
+                        height: line.height;
+                        e: e;
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.rule;
                     }
                 }
             }
         }
     }
     if AdminState.audit-more : HorizontalLayout {
-        Btn { text: Tr.admin-audit-more; clicked => { AdminLogic.audit-more(); } }
-        Rectangle { }
+        vertical-stretch: 0;
+        padding-left: Theme.gap-sm;
+        padding-bottom: Theme.margin;
+        alignment: start;
+        Btn {
+            text: Tr.admin-audit-more;
+            clicked => { AdminLogic.audit-more(); }
+        }
     }
 }
 
-component ReportsTab inherits VerticalLayout {
-    in property <bool> compact;
-    /// As `UsersTab`'s: the list's own right edge, and how far short
-    /// of it its rows and head stop. A list of its own, building only
-    /// the rows on screen: the whole page built every row (P2-61).
-    in property <length> pad;
-    in property <length> edge;
-    in property <length> inset;
-    padding: root.pad;
-    padding-right: root.edge;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-reports; lead: Tr.admin-reports-lead; tab: 8; padding-right: root.inset; }
+component ReportsSection inherits ListSection {
     HorizontalLayout {
+        padding-left: Theme.gap-sm;
         padding-right: root.inset;
-        CheckRow {
+        vertical-stretch: 0;
+        SwitchRow {
             text: Tr.admin-reports-show-resolved;
             checked <=> AdminState.reports-resolved;
             toggled(on) => { AdminLogic.refresh(8); }
         }
     }
-    if AdminState.reports.length == 0 && !AdminState.busy : Empty {
-        text: AdminState.reports-resolved ? Tr.admin-none : Tr.admin-reports-none;
-    }
-    ListView {
+    list := RowList {
         vertical-stretch: 1;
-        mouse-drag-pan-enabled: State.touch-host;
-        for r in AdminState.reports : HorizontalLayout {
-            padding-right: root.inset;
-            Row {
-                // Narrow: who and when on one line, why and what on the
-                // next. The reported message in full on every width: it is
-                // the evidence (P2-38).
-                row-height: report-body.preferred-height;
-                report-body := VerticalLayout {
-                    padding-left: Theme.gap-xs;
-                    padding-right: Theme.gap-xs;
-                    padding-top: root.compact ? Theme.gap-sm : Theme.gap-xs;
-                    padding-bottom: root.compact ? Theme.gap-sm : Theme.gap-xs;
-                    spacing: root.compact ? Theme.gap-xs : 2px;
-                    if !root.compact : HorizontalLayout {
-                        spacing: Theme.gap-sm;
-                        Cell { text: r.target; font-weight: 600; horizontal-stretch: 0; }
-                        Cell { text: r.reason; color: Theme.danger-text; horizontal-stretch: 0; }
-                        Muted { text: r.what; horizontal-stretch: 1; }
-                        Muted { text: r.when; horizontal-stretch: 0; }
-                    }
-                    if root.compact : HorizontalLayout {
-                        spacing: Theme.gap-sm;
-                        Cell { text: r.target; font-weight: 600; horizontal-stretch: 1; }
-                        Muted { text: r.when; horizontal-stretch: 0; }
-                    }
-                    if root.compact : HorizontalLayout {
-                        spacing: Theme.gap-sm;
-                        Cell { text: r.reason; color: Theme.danger-text; horizontal-stretch: 0; }
-                        Muted { text: r.what; horizontal-stretch: 1; }
-                    }
-                    if r.excerpt != "" : Text {
-                        text: "“" + r.excerpt + "”";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-sm;
-                        wrap: word-wrap;
-                    }
-                    Muted {
-                        text: (r.reporter == "" ? Tr.admin-reports-by-gone : Tr.admin-reports-by + " " + r.reporter)
-                            + (r.note == "" ? "" : " — " + r.note);
-                        // The reporter's note is evidence too: whole, wrapped.
-                        wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.gap-xs;
-                        if !r.resolved : Chip { text: Tr.admin-reports-resolve;
-                            clicked => { AdminLogic.report-resolve(r.id); } }
-                        if r.msg-deletable : Chip { text: Tr.admin-reports-delete-message; danger: true;
-                            clicked => { AdminLogic.report-delete-message(r.id); } }
-                        if r.target-id != "" : Chip { text: Tr.admin-ban; danger: true;
-                            clicked => { AdminLogic.report-ban(r.id); } }
-                        Rectangle { }
+        tick: root.tick;
+        count: AdminState.reports.length;
+        name: AdminState.reports[self.current].target;
+        pos <=> lv.content-y;
+        view: lv.visible-height;
+        total: lv.content-height;
+        activated(i) => {
+            if (!AdminState.reports[i].resolved) { AdminLogic.report-resolve(AdminState.reports[i].id); }
+        }
+        if AdminState.reports.length == 0 && !AdminState.busy : Empty {
+            x: Theme.gap-sm;
+            y: Theme.gap-sm;
+            text: AdminState.reports-resolved ? Tr.admin-reports-none-handled : Tr.admin-reports-none;
+        }
+        lv := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for r[i] in AdminState.reports : HorizontalLayout {
+                padding-right: root.inset;
+                EntryRow {
+                    text: r.target;
+                    context: r.when;
+                    sub: r.reason + " · " + r.what;
+                    // The reported message and the reporter's note, whole:
+                    // they are the evidence.
+                    note: (r.excerpt == "" ? "" : "“" + r.excerpt + "”\n") + r.by
+                        + (r.note == "" ? "" : ": " + r.note);
+                    stacked: true;
+                    index: i;
+                    total: list.count;
+                    ringed: list.active && list.current == i;
+                    reached(y, h) => { list.reached(y, h); }
+                    // Too narrow for all three: what takes away goes on a
+                    // line of its own.
+                    GridLayout {
+                        horizontal-stretch: 1;
+                        spacing-horizontal: Theme.gap-sm;
+                        spacing-vertical: Theme.touch ? Theme.gap-lg : Theme.gap-sm;
+                        HorizontalLayout {
+                            row: 0;
+                            col: 0;
+                            alignment: start;
+                            if !r.resolved : RowBtn {
+                                text: Tr.admin-reports-resolve;
+                                description: r.target;
+                                tab-stop: list.current == i;
+                                clicked => {
+                                    list.hold();
+                                    AdminLogic.report-resolve(r.id);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            row: root.compact ? 1 : 0;
+                            col: root.compact ? 0 : 1;
+                            alignment: end;
+                            spacing: Theme.gap-sm;
+                            if r.msg-deletable : RowBtn {
+                                text: Tr.confirm-delete-message;
+                                description: r.target;
+                                kind: BtnKind.negative-quiet;
+                                tab-stop: list.current == i;
+                                clicked => {
+                                    list.hold();
+                                    AdminLogic.report-delete-message(r.id);
+                                }
+                            }
+                            if r.target-id != "" : RowBtn {
+                                text: Tr.admin-ban;
+                                description: r.target;
+                                kind: BtnKind.negative-quiet;
+                                tab-stop: list.current == i;
+                                clicked => {
+                                    list.hold();
+                                    AdminLogic.report-ban(r.id);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1054,138 +963,85 @@ component ReportsTab inherits VerticalLayout {
     }
 }
 
-component StatLine inherits HorizontalLayout {
+component Stat inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
-    in property <length> label-width: 140px;
-    spacing: Theme.gap-md;
-    Muted { text: root.label; width: root.label-width; }
-    Cell { text: root.value; horizontal-stretch: 1; }
-}
-
-component ServerTab inherits VerticalLayout {
-    in property <bool> compact;
-    spacing: Theme.gap-md;
-    TabHead { title: Tr.admin-server; lead: Tr.admin-server-lead; tab: 7; }
-    VerticalLayout {
-        spacing: Theme.gap-xs;
-        StatLine { label: Tr.admin-stat-version;     value: AdminState.stat-version; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-uptime;      value: AdminState.stat-uptime; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-online;      value: AdminState.stat-online; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-users;       value: AdminState.stat-users; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-messages;    value: AdminState.stat-messages; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-blobs;       value: AdminState.stat-blobs; label-width: root.compact ? 112px : 140px; }
-        Sep { }
-        StatLine { label: Tr.admin-stat-persistence; value: AdminState.stat-persistence; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-queue;       value: AdminState.stat-queue; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-dropped;     value: AdminState.stat-dropped; label-width: root.compact ? 112px : 140px; }
-        StatLine { label: Tr.admin-stat-errors;      value: AdminState.stat-errors; label-width: root.compact ? 112px : 140px; }
+    min-height: Theme.row-h;
+    spacing: Theme.gap-lg;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.label + ": " + root.value;
+    Text {
+        text: root.label;
+        color: Theme.text-dim;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        horizontal-alignment: right;
     }
 }
 
-// ── The panel ───────────────────────────────────────────────────────────
-
-/// The tabs: the wide panel's left column, the narrow page's first
-/// list (which highlights nothing — a row there opens its tab).
-component AdminNav inherits VerticalLayout {
-    in property <int> tab;
-    in property <bool> narrow: false;
-    callback picked(int);
-    padding: Theme.gap-md;
-    spacing: Theme.gap-xs;
-    NavItem { text: Tr.admin-users;        icon: IconSet.Users;      tall: root.narrow; active: !root.narrow && root.tab == 0; clicked => { root.picked(0); } }
-    NavItem { text: Tr.admin-reports;      icon: IconSet.Flag;       tall: root.narrow; active: !root.narrow && root.tab == 8; clicked => { root.picked(8); } }
-    NavItem { text: Tr.admin-roles;        icon: IconSet.Shield;     tall: root.narrow; active: !root.narrow && root.tab == 1; clicked => { root.picked(1); } }
-    NavItem { text: Tr.admin-restrictions; icon: IconSet.Ban;        tall: root.narrow; active: !root.narrow && root.tab == 2; clicked => { root.picked(2); } }
-    NavItem { text: Tr.admin-invites;      icon: IconSet.Ticket;     tall: root.narrow; active: !root.narrow && root.tab == 3; clicked => { root.picked(3); } }
-    NavItem { text: Tr.admin-channels;     icon: IconSet.Hash;       tall: root.narrow; active: !root.narrow && root.tab == 4; clicked => { root.picked(4); } }
-    NavItem { text: Tr.admin-files;        icon: IconSet.Paperclip;  tall: root.narrow; active: !root.narrow && root.tab == 5; clicked => { root.picked(5); } }
-    NavItem { text: Tr.admin-audit;        icon: IconSet.ScrollText; tall: root.narrow; active: !root.narrow && root.tab == 6; clicked => { root.picked(6); } }
-    // The server's own figures: their own group, at the bottom of the
-    // column, a group gap under the rest in the phone's list.
-    if !root.narrow : Rectangle { }
-    if root.narrow : Rectangle { height: Theme.gap-lg; }
-    NavItem { text: Tr.admin-server;       icon: IconSet.Server;     tall: root.narrow; active: !root.narrow && root.tab == 7; clicked => { root.picked(7); } }
-    if root.narrow : Rectangle { }
-}
-
-/// The selected tab: the wide panel's right column, the narrow page's
-/// second page. The long lists (people, the audit) scroll in a list of
-/// their own under the tab's head; the other tabs scroll whole.
-component AdminContent inherits Rectangle {
-    in property <int> tab;
-    in property <bool> compact;
-    in property <length> pad: Theme.gap-xl;
-    /// The wide panel's measure: the tab's content stops this far from
-    /// its left edge while its lists' scroll bars stay at the window's
-    /// edge (ANDROID-SPEC.md D75). 0: no measure (the phone's page).
-    in property <length> max-column: 0px;
-    /// The phone's page: a top bar above with its own way back.
-    in property <bool> top-bar;
-    // The lists' own right padding, and how much further in their rows,
-    // the head and a whole-scrolling tab's content end.
-    property <length> edge: root.max-column > 0 ? 0px : root.pad;
-    property <length> inset: root.max-column > 0
-        ? Math.max(0px, root.width - root.max-column) + root.pad : 0px;
-    vertical-stretch: 1;
-    if root.tab == 0 : UsersTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab == 6 : AuditTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab == 2 : RestrictionsTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab == 3 : InvitesTab { pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab == 5 : FilesTab { pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab == 8 : ReportsTab { compact: root.compact; pad: root.pad; edge: root.edge; inset: root.inset; }
-    if root.tab == 1 || root.tab == 4 || root.tab == 7 : ScrollView {
-        width: 100%;
-        height: 100%;
-        // The roles' list and its editor swap in place: each starts at
-        // the top, not where the other was scrolled to.
-        property <bool> role-editing: AdminState.role-edit-open;
-        changed role-editing => { self.content-y = 0; }
-        // Fluent's ScrollView does not pan on a drag; a finger needs it
-        // to (ANDROID-SPEC.md D27).
-        mouse-drag-pan-enabled: State.touch-host;
-        VerticalLayout {
-            padding: root.pad;
-            padding-right: root.edge + root.inset;
-            alignment: start;
-            if root.tab == 1 : RolesTab { compact: root.compact; top-bar: root.top-bar; }
-            if root.tab == 4 : ChannelsTab { }
-            if root.tab == 7 : ServerTab { compact: root.compact; }
-        }
+component ServerSection inherits PageScroll {
+    in property <string> lead;
+    Head { lead: root.lead; }
+    Stat { label: Tr.admin-stat-version; value: AdminState.stat-version; }
+    Stat { label: Tr.admin-stat-uptime; value: AdminState.stat-uptime; }
+    Stat { label: Tr.admin-stat-online; value: AdminState.stat-online; }
+    Stat { label: Tr.admin-stat-users; value: AdminState.stat-users; }
+    Stat { label: Tr.messages; value: AdminState.stat-messages; }
+    Stat { label: Tr.admin-stat-blobs; value: AdminState.stat-blobs; }
+    HorizontalLayout {
+        padding-top: Theme.gap-sm;
+        padding-bottom: Theme.gap-sm;
+        Rectangle { height: 1px; background: Theme.rule; }
     }
+    Stat { label: Tr.admin-stat-persistence; value: AdminState.stat-persistence; }
+    Stat { label: Tr.admin-stat-queue; value: AdminState.stat-queue; }
+    Stat { label: Tr.admin-stat-dropped; value: AdminState.stat-dropped; }
+    Stat { label: Tr.admin-stat-errors; value: AdminState.stat-errors; }
 }
 
-/// The admin panel as a page of the main window (`State.admin-open`):
-/// wide, the tabs where the sidebar was and the tab beside them; narrow
-/// (a phone), the tab list and one tab as two pages, as Settings.
+// ── The page ────────────────────────────────────────────────────────────
+
+/// The admin panel, inside whatever rectangle the window gives it.
 export component AdminPanel inherits Rectangle {
-    /// 0 users, 1 roles, 2 restrictions, 3 invites, 4 channels,
-    /// 5 files, 6 audit, 7 server, 8 reports (`adminui::TAB_*`).
+    /// 0 users, 1 roles, 2 restrictions, 3 invites, 4 channels, 5 files,
+    /// 6 audit, 7 server, 8 reports (`adminui::TAB_*`).
     in-out property <int> tab: 0;
     in property <bool> narrow: false;
-    /// Narrow only: a tab's page is showing, not the list.
+    /// Narrow only: a section is showing, not the list.
     in-out property <bool> section-open: false;
-    // The tab keeps to a column beside the tabs, at most 960 px wide
-    // (`AdminContent.max-column`): on a maximized window a row's
-    // controls stay within reach of its name. Its lists' scroll bars and
-    // the Close bar under it reach the window's edge (ANDROID-SPEC.md D75).
-    property <length> column: Math.min(root.width - 188px, 960px);
-    // The column is narrower than a wide row needs (the Users row's
-    // Actions and role pickers beside the name; the audit table's
-    // columns): rows stack instead.
-    property <bool> compact: root.narrow || root.column - 2 * Theme.gap-xl < 600px;
+    /// As `PageShell`'s.
+    in property <bool> rail: false;
+    in property <bool> ends-window: true;
+    in property <bool> starts-window: true;
 
-    function open-tab(t: int) {
-        root.tab = t;
-        AdminLogic.refresh(t);
+    property <bool> editing: root.tab == 1 && AdminState.role-edit-open;
+    changed editing => { if (!self.editing) { self.tick += 1; } }
+    /// Bumped to give the keyboard back to the open section's list.
+    property <int> tick: 0;
+
+    /// The keyboard to where it was: the open section's list when a row
+    /// of it asked something, the section list otherwise.
+    public function take-focus() {
+        if (shell.content-shown && !root.editing && root.tab != 7
+            && FocusRing.shown && FocusRing.x >= shell.absolute-position.x + shell.content-x) {
+            root.tick += 1;
+        } else {
+            shell.take-focus();
+        }
     }
 
-    /// One step back: out of the role editor to the roles, from a tab
-    /// to the list (narrow), else out of the panel. The top bar's arrow,
-    /// Escape and Android's Back.
+    /// One step back: out of the role editor to the roles, from a
+    /// section to the list (narrow), else out of the panel. The header's
+    /// arrow, Escape and Android's Back.
     public function back() {
-        if (root.tab == 1 && AdminState.role-edit-open
-            && (!root.narrow || root.section-open)) {
+        if (root.editing && shell.content-shown) {
             AdminLogic.role-edit-cancel();
         } else if (root.narrow && root.section-open) {
             root.section-open = false;
@@ -1194,133 +1050,90 @@ export component AdminPanel inherits Rectangle {
         }
     }
 
-    if !root.narrow : HorizontalLayout {
-        Rectangle {
-            width: 188px;
-            background: Theme.surface;
-            NavScroll {
-                width: 100%;
-                height: 100%;
-                AdminNav {
-                    tab: root.tab;
-                    picked(t) => { root.open-tab(t); }
-                }
-            }
+    shell := PageShell {
+        width: 100%;
+        height: 100%;
+        name: Tr.admin-title;
+        // In the order of `adminui::SECTIONS`.
+        listed: AdminState.sections;
+        entries: [
+            { id: 0, icon: IconSet.Users, text: Tr.admin-users },
+            { id: 8, icon: IconSet.Flag, text: Tr.admin-reports },
+            { id: 1, icon: IconSet.Shield, text: Tr.admin-roles },
+            { id: 2, icon: IconSet.Ban, text: Tr.admin-restrictions },
+            { id: 3, icon: IconSet.Ticket, text: Tr.admin-invites },
+            { id: 4, icon: IconSet.Hash, text: Tr.channels },
+            { id: 5, icon: IconSet.Paperclip, text: Tr.files },
+            { id: 6, icon: IconSet.ScrollText, text: Tr.admin-audit },
+            { id: 7, icon: IconSet.Server, text: Tr.server, apart: true },
+        ];
+        chosen: root.tab;
+        narrow: root.narrow;
+        section-open: root.section-open;
+        rail: root.rail;
+        ends-window: root.ends-window;
+        starts-window: root.starts-window;
+        title: root.editing ? (AdminState.role-edit-id < 0 ? Tr.admin-role-new : Tr.admin-role-editing)
+            : root.tab == 0 ? Tr.admin-users
+            : root.tab == 1 ? Tr.admin-roles
+            : root.tab == 2 ? Tr.admin-restrictions
+            : root.tab == 3 ? Tr.admin-invites
+            : root.tab == 4 ? Tr.channels
+            : root.tab == 5 ? Tr.files
+            : root.tab == 6 ? Tr.admin-audit
+            : root.tab == 7 ? Tr.server
+            : Tr.admin-reports;
+        lead: root.editing ? ""
+            : root.tab == 0 ? Tr.admin-users-lead
+            : root.tab == 1 ? Tr.admin-roles-lead
+            : root.tab == 2 ? Tr.admin-restrictions-lead
+            : root.tab == 3 ? Tr.admin-invites-lead
+            : root.tab == 4 ? Tr.admin-channels-lead
+            : root.tab == 5 ? Tr.admin-files-lead
+            : root.tab == 6 ? Tr.admin-audit-lead
+            : root.tab == 7 ? Tr.admin-server-lead
+            : Tr.admin-reports-lead;
+        deeper: root.editing;
+        deeper-back: Tr.admin-roles-back;
+        has-action: !root.editing;
+        action-icon: IconSet.RefreshCw;
+        action-name: Tr.admin-refresh;
+        busy: AdminState.busy;
+        busy-name: Tr.loading;
+        action => { AdminLogic.refresh(root.tab); }
+        picked(id) => {
+            root.tab = id;
+            root.section-open = true;
+            AdminLogic.refresh(id);
         }
-        VerticalLayout {
-            AdminContent {
-                tab: root.tab;
-                compact: root.compact;
-                max-column: 960px;
-            }
-            Rectangle {
-                height: 64px;
-                background: Theme.bg-primary;
-                Rectangle { y: 0; height: 1px; width: 100%; background: Theme.border; }
-                HorizontalLayout {
-                    padding: Theme.gap-md;
-                    spacing: Theme.gap-sm;
-                    Rectangle { }
-                    Btn { text: Tr.invite-close; clicked => { AdminLogic.close(); } }
-                }
-            }
-        }
+        back => { root.back(); }
     }
-
-    if root.narrow : VerticalLayout {
-        // The way back, and where you are.
-        Rectangle {
-            height: 52px;
-            background: Theme.surface;
-            HorizontalLayout {
-                padding-left: Theme.gap-sm;
-                padding-right: Theme.gap-md;
-                spacing: Theme.gap-xs;
-                Rectangle {
-                    width: 40px;
-                    IconBtn {
-                        size: 40px;
-                        icon-size: 20px;
-                        icon: IconSet.ArrowLeft;
-                        idle-color: Theme.text-primary;
-                        clicked => { root.back(); }
-                    }
-                }
-                Text {
-                    text: Tr.admin-title;
-                    color: Theme.text-primary;
-                    font-size: Theme.font-md;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-            }
+    if shell.content-shown : Rectangle {
+        x: shell.content-x;
+        y: shell.content-y;
+        width: shell.content-width;
+        height: shell.content-height;
+        // On a wide window a row's controls stay within reach of its
+        // name: past this the rows stop short of the scroll bar.
+        property <length> inset: Theme.margin + Math.max(0px, self.width - 960px);
+        property <bool> compact: self.width - self.inset < 520px * Theme.scale;
+        if root.tab == 0 : UsersSection { inset: parent.inset; compact: parent.compact; tick: root.tick; lead: shell.lead-under; }
+        if root.tab == 1 : RolesSection {
+            // Under the editor rather than gone, so that it comes back
+            // where it was.
+            visible: !root.editing;
+            inset: parent.inset;
+            compact: parent.compact;
+            tick: root.tick;
+            lead: shell.lead-under;
         }
-        if !root.section-open : NavScroll {
-            vertical-stretch: 1;
-            AdminNav {
-                narrow: true;
-                tab: root.tab;
-                picked(t) => {
-                    root.open-tab(t);
-                    root.section-open = true;
-                }
-            }
-        }
-        if root.section-open : AdminContent {
-            tab: root.tab;
-            compact: true;
-            pad: Theme.gap-lg;
-            top-bar: true;
-        }
-    }
-
-    // ── Confirmation (every action that bites goes through it) ─────
-    // What it is about, what it does, a reason when the action takes
-    // one (kept in the audit and shown to the person), Escape, Back or
-    // Cancel to back out (the page's key handler hands Back here). The
-    // app's own dialog, as every other one (review 2026-10, P3-21):
-    // centred in the panel, which is the page.
-    if AdminState.confirm-open : Modal {
-        card-width: 420px;
-        dismissed => { AdminLogic.confirm-cancel(); }
-        key(ev) => {
-            if (ev.text == Key.Return) { AdminLogic.confirm-accept(); return accept; }
-            reject
-        }
-        Text {
-            text: AdminState.confirm-title;
-            color: Theme.text-primary;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            wrap: word-wrap;
-        }
-        Text {
-            text: AdminState.confirm-text;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-        if AdminState.confirm-asks-reason : VerticalLayout {
-            spacing: Theme.gap-xs;
-            FieldLabel { text: Tr.admin-reason; }
-            Field {
-                text <=> AdminState.confirm-reason;
-                placeholder: Tr.admin-reason-placeholder;
-                accepted => { AdminLogic.confirm-accept(); }
-            }
-        }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Rectangle { }
-            Btn { text: Tr.cancel; clicked => { AdminLogic.confirm-cancel(); } }
-            Btn {
-                text: AdminState.confirm-label;
-                // Every action asked takes something away.
-                danger: true;
-                clicked => { AdminLogic.confirm-accept(); }
-            }
-        }
+        if root.editing : RoleEditor { }
+        if root.tab == 2 : RestrictionsSection { inset: parent.inset; compact: parent.compact; tick: root.tick; lead: shell.lead-under; }
+        if root.tab == 3 : InvitesSection { inset: parent.inset; compact: parent.compact; tick: root.tick; lead: shell.lead-under; }
+        if root.tab == 4 : ChannelsSection { inset: parent.inset; compact: parent.compact; tick: root.tick; lead: shell.lead-under; }
+        if root.tab == 5 : FilesSection { inset: parent.inset; compact: parent.compact; tick: root.tick; lead: shell.lead-under; }
+        if root.tab == 6 : AuditSection { inset: parent.inset; compact: self.width - parent.inset < 600px * Theme.scale; tick: root.tick; lead: shell.lead-under; }
+        if root.tab == 7 : ServerSection { lead: shell.lead-under; }
+        if root.tab == 8 : ReportsSection { inset: parent.inset; compact: parent.compact; tick: root.tick; lead: shell.lead-under; }
     }
 }

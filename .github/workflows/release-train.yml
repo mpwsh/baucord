@@ -1,0 +1,294 @@
+# One release, start to finish: checks and notices once, the four builds,
+# then everything is published together.
+#
+# Runs when a release is published on GitHub. *Run workflow* with a tag
+# does the same again for a release that exists, whole or one part of it:
+# for a run that failed, or to rebuild one platform.
+#
+#   plan ─ check, licenses ─┬─ desktop ─┐
+#                           ├─ android ─┼─ publish ─ web
+#                           ├─ ios ─────┘
+#                           └─ docker
+#
+# `publish` puts up the files first and the version file last, so no app
+# is told of a version whose files are not there. A pre-release
+# (v2.0.0-beta.1) publishes its files and leaves the version file, the
+# image's `latest` and the site alone.
+name: Release train
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag (v2.0.0). The release has to exist on GitHub"
+        type: string
+        required: true
+      part:
+        description: "What to build and publish again"
+        type: choice
+        options: [everything, desktop, android, ios, docker]
+        default: everything
+      stores:
+        description: "Also send the phone builds to Play's internal track and TestFlight"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Two runs for one tag would write over each other's files.
+concurrency:
+  group: release-train-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  # What is being released. Checked first, before an hour of builds.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    outputs:
+      tag: ${{ env.TAG }}
+      version: ${{ steps.plan.outputs.version }}
+      newest: ${{ steps.plan.outputs.newest }}
+      build: ${{ steps.plan.outputs.build }}
+      part: ${{ inputs.part || 'everything' }}
+      stores: ${{ github.event_name == 'release' || inputs.stores == true }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+      - name: The tag, the version and the release agree
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$TAG' is not a release tag (v2.0.0, v2.0.0-beta.1)"
+            exit 1
+          fi
+          VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::release tag $TAG, but Cargo.toml says $VERSION: bump [workspace.package], then tag v$VERSION"
+            exit 1
+          fi
+          if ! PRERELEASE=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq '.isPrerelease'); then
+            echo "::error::no release $TAG on GitHub: create it for the tag first, then run this again"
+            exit 1
+          fi
+          # The version file, the image's `latest` and the site follow the
+          # newest stable release only, never a backport or a rebuilt
+          # older tag.
+          NEWEST=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
+          if [ "$PRERELEASE" != "true" ] && [ "$TAG" = "$NEWEST" ]; then
+            IS_NEWEST=true
+          else
+            IS_NEWEST=false
+            echo "::notice::$TAG is not the newest stable release (${NEWEST:-none}): the version file, the image's latest and the site stay"
+          fi
+          {
+            echo "version=$VERSION"
+            echo "newest=$IS_NEWEST"
+            # The phones' build number: minutes since 1970, about 30
+            # million today. The stores refuse a number that is not above
+            # the last one, and a workflow's run number starts again at 1
+            # with every new workflow, as this one did. Play allows up to
+            # 2.1 billion.
+            echo "build=$(( $(date +%s) / 60 ))"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    uses: ./.github/workflows/pr-check.yaml
+    with:
+      ref: ${{ needs.plan.outputs.tag }}
+
+  licenses:
+    needs: plan
+    uses: ./.github/workflows/licenses.yml
+    with:
+      ref: ${{ needs.plan.outputs.tag }}
+
+  desktop:
+    needs: [plan, check, licenses]
+    if: ${{ needs.plan.outputs.part == 'everything' || needs.plan.outputs.part == 'desktop' }}
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+    secrets: inherit
+
+  android:
+    needs: [plan, check, licenses]
+    if: ${{ needs.plan.outputs.part == 'everything' || needs.plan.outputs.part == 'android' }}
+    uses: ./.github/workflows/android-release.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      build: ${{ needs.plan.outputs.build }}
+      play: ${{ needs.plan.outputs.stores == 'true' }}
+    secrets: inherit
+
+  ios:
+    needs: [plan, check, licenses]
+    if: ${{ needs.plan.outputs.part == 'everything' || needs.plan.outputs.part == 'ios' }}
+    uses: ./.github/workflows/ios-release.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      build: ${{ needs.plan.outputs.build }}
+      testflight: ${{ needs.plan.outputs.stores == 'true' }}
+    secrets: inherit
+
+  docker:
+    needs: [plan, check]
+    if: ${{ needs.plan.outputs.part == 'everything' || needs.plan.outputs.part == 'docker' }}
+    uses: ./.github/workflows/docker.yaml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      latest: ${{ needs.plan.outputs.newest == 'true' }}
+    secrets: inherit
+
+  # The release's files and the site's go up together, or not at all: a
+  # platform whose build failed stops this, and *Run workflow* on the tag
+  # tries again. What is not held back: the phone builds go to Play's
+  # internal track and to TestFlight as each is made (testers only; the
+  # build number lets a second run send them again), and the image pushes
+  # itself.
+  publish:
+    needs: [plan, desktop, android, ios]
+    if: >-
+      ${{ !cancelled() && !failure() && needs.plan.result == 'success' &&
+      (needs.desktop.result == 'success' || needs.android.result == 'success' || needs.ios.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # the release's files
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      # For the upload steps, which differ in SOURCE_DIR only.
+      AWS_S3_BUCKET: baucord
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_S3_ENDPOINT: https://6bcc35de83e46a771896026baf11b4ac.r2.cloudflarestorage.com
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+          sparse-checkout: scripts
+      - name: Download what was built
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: baucord-*
+          merge-multiple: true
+      - name: Choose what is published
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p out
+          # Not the bundle (Play has it), the debug symbols, nor what no
+          # release key signed: those stay workflow artifacts.
+          for FILE in artifacts/*.zip artifacts/*.dmg artifacts/*.apk artifacts/*.ipa; do
+            case "$FILE" in
+              *-unsigned.*|*-dSYMs.zip) echo "::notice::not published: $(basename "$FILE")" ;;
+              *) cp "$FILE" out/ ;;
+            esac
+          done
+          FILES=(out/*)
+          if [ "${#FILES[@]}" = 0 ]; then
+            echo "::error::nothing to publish"
+            exit 1
+          fi
+          ls -la out
+      # One line per file of the release. A run for one part keeps the
+      # lines of the files it did not build.
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          HAS=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | index("SHA256SUMS") != null')
+          if [ "$HAS" = true ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output old-sums
+          else
+            : > old-sums
+          fi
+          python3 scripts/sha256sums.py out old-sums > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attach the files to the release
+        run: gh release upload "$TAG" out/* SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+      # The updater reads the sums by version, so a rebuilt older tag
+      # never replaces the newest release's.
+      - name: Stage the files for the site
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p r2-files r2-apk r2-sums r2-version
+          cp SHA256SUMS "r2-sums/baucord-v$VERSION-SHA256SUMS"
+          echo "$VERSION" > r2-version/version
+          for FILE in out/*; do
+            case "$FILE" in
+              *.apk) cp "$FILE" r2-apk/ ;;
+              *.ipa) ;; # an Ad Hoc build is only on the release
+              *) cp "$FILE" r2-files/ ;;
+            esac
+          done
+          DESKTOP=(r2-files/*) APKS=(r2-apk/*)
+          {
+            echo "FILES=${#DESKTOP[@]}"
+            echo "APKS=${#APKS[@]}"
+          } >> "$GITHUB_ENV"
+      - name: Upload the desktop files
+        if: env.FILES != '0'
+        uses: jakejarvis/s3-sync-action@v0.5.1
+        env:
+          SOURCE_DIR: r2-files
+      - name: Upload the Android app
+        if: env.APKS != '0'
+        uses: jakejarvis/s3-sync-action@v0.5.1
+        with:
+          args: --content-type application/vnd.android.package-archive
+        env:
+          SOURCE_DIR: r2-apk
+      - name: Upload the checksums
+        uses: jakejarvis/s3-sync-action@v0.5.1
+        with:
+          args: --content-type 'text/plain; charset=utf-8'
+        env:
+          SOURCE_DIR: r2-sums
+      # Last: every installed copy reads this file, and what it names has
+      # to be there already, checksums included. A run for
+      # one part writes it only when the release's other files are up.
+      - name: Is every desktop file there?
+        id: whole
+        if: needs.plan.outputs.newest == 'true'
+        run: |
+          set -euo pipefail
+          for SUFFIX in win-x64.zip linux-x64.zip macos-arm64.zip macos-intel.zip macos.zip macos.dmg; do
+            if ! grep -q "  baucord-v$VERSION-$SUFFIX\$" SHA256SUMS; then
+              echo "::warning::baucord-v$VERSION-$SUFFIX is not published: the version file stays as it is"
+              exit 0
+            fi
+          done
+          echo "whole=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the version file
+        if: steps.whole.outputs.whole == 'true'
+        uses: jakejarvis/s3-sync-action@v0.5.1
+        env:
+          SOURCE_DIR: r2-version
+
+  # The site last: it names the version that can be downloaded.
+  web:
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.newest == 'true' }}
+    uses: ./.github/workflows/web.yaml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+    secrets: inherit

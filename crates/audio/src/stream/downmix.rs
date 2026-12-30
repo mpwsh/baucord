@@ -84,7 +84,7 @@ impl Downmix {
     /// Interleaved stereo in; the mono that is ready appended to `out`
     /// (a whole number of hops: it trails the input by up to a window).
     pub(crate) fn process(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
-        for pair in stereo.chunks_exact(2) {
+        for pair in stereo.as_chunks::<2>().0 {
             let at = N - HOP + self.filled;
             self.left[at] = pair[0];
             self.right[at] = pair[1];
@@ -243,7 +243,9 @@ mod tests {
         let inverted: Vec<f32> = a.iter().map(|v| -v).collect();
         let stereo = interleave(&a, &inverted);
         let old: Vec<f32> = stereo
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| (p[0] + p[1]) * 0.5)
             .collect();
         assert!(rms(&old) < 1e-6, "the old downmix cancels it");

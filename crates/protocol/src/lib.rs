@@ -17,7 +17,7 @@
 //!   changes ride on [`features`] bits (new messages, never new fields).
 
 // A published crate: every public item says what it is for
-// (Google's Rust style guide; SESSION-GUIDE.md §4).
+// (Google's Rust style guide; docs/rules/build.md).
 #![warn(missing_docs)]
 
 pub mod admin;
@@ -86,7 +86,7 @@ pub use voice::{
 /// bytes; `None` for anything else. The one parser the server's CLI and
 /// the client's commands share. It reads bytes, not `str` slices: the
 /// two copies it replaces sliced by byte offset and panicked on a
-/// 64-byte input holding a multi-byte character (review P2-15).
+/// 64-byte input holding a multi-byte character.
 #[must_use]
 pub fn parse_hex_id(text: &str) -> Option<[u8; 32]> {
     let digits = text.trim().as_bytes();
@@ -94,7 +94,7 @@ pub fn parse_hex_id(text: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
         let high = char::from(pair[0]).to_digit(16)?;
         let low = char::from(pair[1]).to_digit(16)?;
         *byte = u8::try_from(high * 16 + low).ok()?;

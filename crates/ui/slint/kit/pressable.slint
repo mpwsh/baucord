@@ -1,0 +1,378 @@
+// kit/pressable.slint — the base of everything clickable.
+
+import { Theme } from "../theme.slint";
+import { State } from "../globals.slint";
+import { Tip } from "tip.slint";
+
+/// Whether the keyboard is what moves the focus: the ring is for it
+/// alone. A Tab or an arrow turns it on, a press of the pointer off.
+export global FocusRing {
+    out property <bool> shown: false;
+    public function keyboard() { self.shown = true; }
+    public function pointer() { self.shown = false; }
+
+    /// What took the keyboard last, in window coordinates: a page that
+    /// scrolls brings it into view.
+    out property <length> x;
+    out property <length> y;
+    out property <length> h;
+    out property <int> moved: 0;
+    public function at(x: length, y: length, h: length) {
+        self.x = x;
+        self.y = y;
+        self.h = h;
+        self.moved += 1;
+    }
+
+    // ── Back to what opened it ─────────────────────────────────────
+    // The window is a stack: the main screen, a page over it (Settings,
+    // Admin, a stream), a menu or a dialog over either. A control that
+    // the keyboard is on when something opens over it is remembered, one
+    // per floor, and has the keyboard again when that closes
+    // (`MainWindow.focus-composer`). With the pointer nothing is: a
+    // click leaves the keyboard where it was.
+
+    /// The floor on top: 0 the main screen, 1 a page, 2 a menu or a
+    /// dialog.
+    out property <int> floor: State.menu-open || State.profile-open || State.staff-open
+        || State.viewer-open || State.preview-open || State.share-open || State.confirm-open
+        || State.moderation-open || State.report-open || State.channel-prompt-open
+        || State.channel-dialog-open || State.invite-dialog-open ? 2
+        : State.settings-open || State.admin-open || State.watch-open ? 1 : 0;
+    property <int> tickets: 0;
+    /// Who waits on the main screen, and on a page.
+    property <int> below: 0;
+    property <int> on-page: 0;
+    /// Who is to take the keyboard now, and on which floor. Something
+    /// may open again before it does.
+    out property <int> wanted: 0;
+    out property <int> wanted-floor: 0;
+
+    /// A number to be remembered by.
+    public function ticket() -> int {
+        self.tickets += 1;
+        return self.tickets;
+    }
+    /// A control has the keyboard: nobody else waits here for it.
+    public function took() {
+        if (self.floor == 0) { self.below = 0; }
+        if (self.floor < 2) { self.on-page = 0; }
+        self.wanted = 0;
+    }
+    /// A control of floor `at` lost the keyboard.
+    public function lost(ticket: int, at: int) {
+        if (!self.shown || self.floor <= at) { return; }
+        if (at == 0) { self.below = ticket; } else { self.on-page = ticket; }
+    }
+    /// Something opened before the one asked for had the keyboard: it
+    /// waits on.
+    public function opened() {
+        if (self.wanted > 0) {
+            if (self.wanted-floor == 0) { self.below = self.wanted; } else { self.on-page = self.wanted; }
+            self.wanted = 0;
+        }
+    }
+    /// Asks for the control the keyboard was on; `false` when there is
+    /// none, and whoever asks finds it a place.
+    public function give-back() -> bool {
+        self.wanted = 0;
+        let who = !self.shown || self.floor == 2 ? 0 : self.floor == 1 ? self.on-page : self.below;
+        if (self.floor < 2) { self.on-page = 0; }
+        if (self.floor == 0) { self.below = 0; }
+        if (who == 0) { return false; }
+        self.wanted-floor = self.floor;
+        self.wanted = who;
+        return true;
+    }
+    /// It is not there any more.
+    public function give-up() { self.wanted = 0; }
+
+    /// The control with the keyboard goes away with what it did (Undo):
+    /// the page takes it over (`PageShell`).
+    out property <int> left-tick: 0;
+    public function leaving() { if (self.shown) { self.left-tick += 1; } }
+}
+
+/// The focus ring: outside its control, with ground between.
+export component Ring inherits Rectangle {
+    in property <bool> on;
+    /// Within its bounds: a row that fills a list, which cuts off what
+    /// is drawn past its edges.
+    in property <bool> inside: false;
+    in property <length> corner: Theme.radius-md;
+    property <length> out: root.inside ? 0px : Theme.ring-gap + Theme.ring-w;
+    if root.on && FocusRing.shown : Rectangle {
+        x: -root.out;
+        y: -root.out;
+        width: root.width + 2 * root.out;
+        height: root.height + 2 * root.out;
+        border-radius: root.corner + root.out;
+        border-width: Theme.ring-w;
+        border-color: Theme.highlight-text;
+    }
+}
+
+/// Pointer, focus, Enter and Space, the ring, the accessible name, the
+/// tooltip and the least size a target may have. What inherits it draws
+/// itself from `hovered`, `down` and `enabled`.
+export component Pressable inherits Rectangle {
+    in property <bool> enabled: true;
+    /// What a screen reader says. An icon-only control must set it.
+    in property <string> name;
+    in property <string> description;
+    /// The tooltip, when there is more to say than the visible words.
+    in property <string> tip;
+    in property <bool> tip-below: false;
+    /// Off for a row whose list moves one ring over all of them, and for
+    /// a control the system would not stop at either (caption buttons).
+    in property <bool> tab-stop: true;
+    in property <length> ring-corner: Theme.radius-md;
+    /// The list this is a row of has its ring here.
+    in property <bool> ringed: false;
+    in property <MouseCursor> cursor: MouseCursor.pointer;
+
+    callback clicked();
+    /// Right click, the Menu key, Shift+F10, or a finger held still.
+    callback menu(x: length, y: length);
+    /// A key the control itself has no use for: arrows, mostly.
+    callback key(KeyEvent) -> EventResult;
+    /// The pointer moved with the button down: how far from the press.
+    callback dragged(dx: length, dy: length);
+    callback double-clicked();
+
+    out property <bool> hovered: touch.has-hover && !Theme.touch;
+    out property <bool> down: (touch.pressed && !touch.held) || scope.key-down;
+    out property <bool> focused: scope.has-focus;
+    out property <length> pointer-x: touch.mouse-x + touch.x;
+    out property <length> pointer-y: touch.mouse-y + touch.y;
+
+    public function take-focus() { scope.focus(); }
+
+    /// See `FocusRing`: who this is to it, and where it had the keyboard.
+    property <int> ticket: 0;
+    property <int> floor: 0;
+    property <bool> wanted: root.ticket > 0 && FocusRing.wanted == root.ticket
+        && FocusRing.floor == FocusRing.wanted-floor;
+    changed wanted => { if (root.wanted && root.enabled) { scope.focus(); } }
+
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-description: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    function post-tip() {
+        if (root.tip == "") { return; }
+        if (root.hovered || (scope.has-focus && FocusRing.shown)) {
+            Tip.show(root.tip, root.absolute-position.x, root.absolute-position.y,
+                root.width, root.height, root.tip-below);
+        } else {
+            Tip.hide(root.tip);
+        }
+    }
+    // The words change under the pointer: Mute becomes Unmute.
+    changed tip => {
+        if (root.hovered) {
+            Tip.hide(Tip.text);
+            root.post-tip();
+        }
+    }
+    changed hovered => { root.post-tip(); }
+
+    scope := FocusScope {
+        property <bool> key-down: false;
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-on-tab-navigation: root.tab-stop;
+        focus-gained(reason) => {
+            if (reason == FocusReason.tab-navigation) { FocusRing.keyboard(); }
+            FocusRing.at(root.absolute-position.x, root.absolute-position.y, root.height);
+            if (root.ticket == 0) { root.ticket = FocusRing.ticket(); }
+            root.floor = FocusRing.floor;
+            FocusRing.took();
+            root.post-tip();
+        }
+        focus-lost(reason) => {
+            self.key-down = false;
+            FocusRing.lost(root.ticket, root.floor);
+            Tip.hide(root.tip);
+        }
+        // Down on the press and done on the release, as a button is: a
+        // key held down repeats the press and must not repeat the act.
+        key-pressed(ev) => {
+            FocusRing.keyboard();
+            if (ev.text == Key.Return || ev.text == " ") {
+                // A key still held from what opened this is not a press
+                // of its own: it answered the question it had asked.
+                if (!ev.repeat) { self.key-down = true; }
+                return accept;
+            }
+            if (ev.text == Key.Menu || (ev.text == Key.F10 && ev.modifiers.shift)) {
+                root.menu(0px, root.height);
+                return accept;
+            }
+            return root.key(ev);
+        }
+        key-released(ev) => {
+            if (self.key-down && (ev.text == Key.Return || ev.text == " ")) {
+                self.key-down = false;
+                Tip.hide(root.tip);
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // The target grows past a small mark; the mark keeps its look.
+    touch := TouchArea {
+        /// A finger stayed down long enough to be the menu: letting go
+        /// is then not a tap as well.
+        property <bool> held: false;
+        width: Math.max(root.width, Theme.target);
+        height: Math.max(root.height, Theme.target);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? root.cursor : MouseCursor.default;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                self.held = false;
+                FocusRing.pointer();
+                if (ev.button == PointerEventButton.right) {
+                    root.menu(root.pointer-x, root.pointer-y);
+                }
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.dragged(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+            }
+        }
+        double-clicked => { root.double-clicked(); }
+        clicked => {
+            if (self.held) { return; }
+            Tip.hide(root.tip);
+            // Android: a word the keyboard is still composing reaches its
+            // field only when that field loses the focus, so the tap
+            // takes it first.
+            if (Platform.os == OperatingSystemType.android) { scope.focus(); }
+            root.clicked();
+        }
+    }
+    Timer {
+        interval: 500ms;
+        running: Theme.touch && touch.pressed && !touch.held;
+        triggered => {
+            touch.held = true;
+            root.menu(root.pointer-x, root.pointer-y);
+        }
+    }
+
+    Ring {
+        on: scope.has-focus || root.ringed;
+        corner: root.ring-corner;
+    }
+}
+
+/// A list as one Tab stop: arrows, Home and End move `current`, Enter
+/// and Space act on it, the Menu key opens its menu. The rows draw the
+/// ring where `current` is, so a list that only holds the rows in view
+/// works like any other. Put it around the list. Controls inside a row
+/// are Tab stops of the current row alone (`tab-stop: list.current == i`).
+export component RovingList inherits FocusScope {
+    in property <int> count;
+    in-out property <int> current: 0;
+    /// Left and right move, not up and down: a toolbar, a tab bar.
+    in property <bool> horizontal: false;
+    /// A grid: up and down move by a row of this many.
+    in property <int> columns: 1;
+    /// Space acts as Enter does. Off where it is a character to type.
+    in property <bool> space-acts: true;
+    /// The current row's words, for a screen reader.
+    in property <string> name;
+    out property <bool> active: self.has-focus && FocusRing.shown;
+    callback activated(index: int);
+    callback menu(index: int);
+    /// Tab brought the focus here: the time to say which row is current.
+    callback entered();
+    /// A row the ring passes over: a divider.
+    pure callback skips(index: int) -> bool;
+    /// Scroll this row into view.
+    callback reveal(index: int);
+    /// A key the list has no use for.
+    callback key(KeyEvent) -> EventResult;
+
+    accessible-role: list;
+    accessible-label: root.name;
+    focus-on-click: false;
+
+    /// As in `Pressable`.
+    property <int> ticket: 0;
+    property <int> floor: 0;
+    property <bool> wanted: root.ticket > 0 && FocusRing.wanted == root.ticket
+        && FocusRing.floor == FocusRing.wanted-floor;
+    changed wanted => { if (root.wanted) { root.focus(); } }
+
+    function move-to(index: int) {
+        FocusRing.keyboard();
+        // An arrow pressed on a control inside a row moves the ring over
+        // the rows again.
+        if (!root.has-focus) { root.focus(); }
+        root.current = Math.clamp(index, 0, Math.max(0, root.count - 1));
+        root.reveal(root.current);
+    }
+    /// The next row that way, past one the ring does not stop at.
+    function step(by: int) {
+        let next = root.current + by;
+        let to = next >= 0 && next < root.count && root.skips(next) ? next + by : next;
+        root.move-to(to >= 0 && to < root.count ? to : root.current);
+    }
+    changed count => {
+        if (root.current >= root.count) { root.current = Math.max(0, root.count - 1); }
+    }
+    focus-gained(reason) => {
+        FocusRing.at(root.absolute-position.x, root.absolute-position.y, root.height);
+        if (root.ticket == 0) { root.ticket = FocusRing.ticket(); }
+        root.floor = FocusRing.floor;
+        FocusRing.took();
+        if (reason == FocusReason.tab-navigation) {
+            root.entered();
+            root.move-to(root.current);
+        }
+    }
+    focus-lost(reason) => { FocusRing.lost(root.ticket, root.floor); }
+    key-pressed(ev) => {
+        if (root.count > 0) {
+            if (ev.text == Key.Home) { root.move-to(0); return accept; }
+            if (ev.text == Key.End) { root.move-to(root.count - 1); return accept; }
+            if (root.horizontal || root.columns > 1) {
+                if (ev.text == Key.LeftArrow) { root.step(-1); return accept; }
+                if (ev.text == Key.RightArrow) { root.step(1); return accept; }
+            }
+            if (!root.horizontal) {
+                if (root.columns == 1 && ev.text == Key.UpArrow) { root.step(-1); return accept; }
+                if (root.columns == 1 && ev.text == Key.DownArrow) { root.step(1); return accept; }
+                if (ev.text == Key.UpArrow) {
+                    if (root.current >= root.columns) { root.move-to(root.current - root.columns); }
+                    return accept;
+                }
+                if (ev.text == Key.DownArrow) {
+                    if (root.current + root.columns < root.count) { root.move-to(root.current + root.columns); }
+                    return accept;
+                }
+            }
+            if ((ev.text == Key.Return || (root.space-acts && ev.text == " ")) && !ev.repeat) {
+                FocusRing.keyboard();
+                root.activated(root.current);
+                return accept;
+            }
+            if (ev.text == Key.Menu || (ev.text == Key.F10 && ev.modifiers.shift)) {
+                FocusRing.keyboard();
+                root.menu(root.current);
+                return accept;
+            }
+        }
+        return root.key(ev);
+    }
+}

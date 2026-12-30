@@ -319,7 +319,7 @@ impl Source for Keys {
             return Woke::Other;
         }
         // Any message wakes this wait — a kick, another key, one for a
-        // window — and none of them is the time running out (P2-34).
+        // window — and none of them is the time running out.
         if self.drain() {
             Woke::Key
         } else {

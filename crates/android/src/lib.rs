@@ -92,16 +92,17 @@ fn android_main(app: AndroidApp) {
             log::warn!("no internal data path; settings will not persist");
         }
 
+        // Files and links (the picker, Downloads, ACTION_VIEW), and the
+        // answers to the prompts below, so it comes first.
+        host::install();
+
         // Voice needs the microphone and Android only grants it on
         // request. Asking at startup is the M0 shortcut; M3 moves the
-        // request to the first voice join (spec §4.4). NativeActivity
-        // never delivers the answer to native code — the next
+        // request to the first voice join (spec §4.4). Nothing here
+        // waits for the answer: the next
         // `Resume` re-checks and the voice worker's device-open error
         // path covers a refusal in the meantime.
         request_missing_permissions();
-
-        // Files and links (the picker, Downloads, ACTION_VIEW).
-        host::install();
 
         frontend::app::run();
     }
@@ -132,7 +133,10 @@ fn on_poll_event(event: &PollEvent<'_>) {
             // On screen again: the stats lines, GIFs and the device
             // poll resume (ANDROID-SPEC.md D43).
             #[cfg(feature = "app")]
-            frontend::app::set_host_visible(true);
+            {
+                host::follow_the_screen();
+                frontend::app::set_host_visible(true);
+            }
         }
         MainEvent::Resume { .. } => {
             log::info!("lifecycle: resume");
@@ -149,15 +153,22 @@ fn on_poll_event(event: &PollEvent<'_>) {
             log::info!("lifecycle: stop");
             // Off screen (home, another app, the screen locked); voice
             // goes on under the foreground service, the UI-only work
-            // pauses.
+            // pauses. The system may end the process from here on.
             #[cfg(feature = "app")]
-            frontend::app::set_host_visible(false);
+            {
+                frontend::app::persist_for_background();
+                frontend::app::set_host_visible(false);
+            }
         }
         MainEvent::Destroy => log::info!("lifecycle: destroy"),
         MainEvent::LowMemory => log::warn!("lifecycle: low memory"),
         MainEvent::GainedFocus => log::debug!("lifecycle: focus gained"),
         MainEvent::LostFocus => log::debug!("lifecycle: focus lost"),
-        MainEvent::ConfigChanged { .. } => log::info!("lifecycle: configuration changed"),
+        MainEvent::ConfigChanged { .. } => {
+            log::info!("lifecycle: configuration changed");
+            #[cfg(feature = "app")]
+            host::follow_the_screen();
+        }
         _ => {}
     }
 }

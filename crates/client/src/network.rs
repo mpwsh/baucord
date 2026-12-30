@@ -33,12 +33,10 @@ use crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError};
 use log::{debug, info, warn};
 use protocol::{
     features, pack_system_audio, pack_video_frame, pack_voice_into, parse_system_audio,
-    parse_voice, split_sender, AdminError, AdminOutcome, AudioSample, Auth, ChannelDenyReason,
-    ChannelInfo, ChannelUiDenyReason, ClientId, ClientInfo, ClientKeyProof, ClientMessage, ConvRef,
-    DenyReason, HistoryMessage, InviteDenyReason, InviteInvalidReason, Lane, NeedInviteReason,
-    PathSample, RefusedReason, RemovedKind, RestrictionKind, RoleId, ServerMessage, ShareScope,
-    SharingSample, TelemetryEvent, TelemetrySample, UserId, VideoReassembler, ViewingSample,
-    VOICE_FLAG_RED,
+    parse_voice, split_sender, AudioSample, Auth, ClientId, ClientInfo, ClientKeyProof,
+    ClientMessage, InviteInvalidReason, Lane, NeedInviteReason, PathSample, RefusedReason,
+    RemovedKind, ServerMessage, SharingSample, TelemetryEvent, TelemetrySample, UserId,
+    VideoReassembler, ViewingSample, VOICE_FLAG_RED,
 };
 use transport::identity::{CLIENT_AUTH_EXPORTER_BYTES, CLIENT_AUTH_EXPORTER_LABEL};
 use transport::{
@@ -53,7 +51,7 @@ use crate::voice::VoiceControl;
 use crate::WakeFn;
 
 // The voice encoder keeps its packets within what the relay accepts:
-// the two crates must agree on the size (review 2026-10, P2-7).
+// the two crates must agree on the size.
 const _: () = assert!(audio::MAX_VOICE_PAYLOAD == protocol::VOICE_MAX_FRAME_SIZE);
 
 /// The loop's tick where nothing announces a datagram (the inbound
@@ -87,7 +85,7 @@ const TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// …and how often at least when nothing is going on: no share, nothing
 /// watched, next to no traffic. Every 10 s from a hidden app in the
-/// lobby said the same thing six times a minute (review 2026-10, P3-40).
+/// lobby said the same thing six times a minute.
 const QUIET_TELEMETRY_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Traffic either way under this, in kbit/s, is a link at rest: QUIC's
@@ -248,7 +246,7 @@ pub enum LossKind {
     /// deploy). It will be back in seconds.
     ServerRestart,
     /// The server, or its waiting room, was full: tried again later,
-    /// with a longer wait (review 2026-10, P2-16).
+    /// with a longer wait.
     Full,
 }
 
@@ -268,7 +266,7 @@ fn hex_short(bytes: &[u8]) -> String {
 /// What the session produces for the other worker threads, not for the
 /// app: media to play and the link feedback the encoders steer by. They
 /// were variants of [`NetworkMessage`], which the app then had to name
-/// in an arm that never ran (review P2-53).
+/// in an arm that never ran.
 enum Hot {
     VoiceData {
         client_id: ClientId,
@@ -371,27 +369,22 @@ impl Outbox {
 
 #[derive(Debug, Clone)]
 pub enum NetworkMessage {
+    /// What the server said, as it said it. Only the messages that need
+    /// nothing from the session come this way; the rest of this type is
+    /// what the session adds, joins or decides itself.
+    Server(ServerMessage),
     /// Progress of one of our uploads, 0–100, named so the UI moves the
-    /// ring on that upload's own card (review P1-17). 100 means the
+    /// ring on that upload's own card. 100 means the
     /// transport has taken every byte.
-    UploadProgress {
-        upload: UploadKey,
-        pct: u8,
-    },
-    /// Admitted by the server (`Welcome` received).
-    /// Admitted. `lobby`: the server runs the default channel as a
-    /// lobby (spec §12, 1.1.5) — hide it and render "joined <room>".
+    UploadProgress { upload: UploadKey, pct: u8 },
+    /// Admitted by the server (`Welcome` received). The general chat's
+    /// last messages follow `Init` as one `History` page.
     Connected {
-        lobby: bool,
-        /// The server takes blocks, reports and account deletion
-        /// (1.2, `features::SAFETY`): the UI offers them only then.
-        safety: bool,
-        /// The server relays cameras (1.5, `features::CAMERA`).
+        /// The server relays cameras (`features::CAMERA`).
         cameras: bool,
-        /// The general chat's last messages follow `Init` as one
-        /// `History` page (1.1, `features::HISTORY`): the UI waits for
-        /// them before it shows the chat.
-        history: bool,
+        /// A recording is of whoever was there when it started
+        /// (`features::FIXED_RECORDINGS`).
+        fixed_recordings: bool,
     },
     /// The server presented `fingerprint`. `first_use` when we had no
     /// pin for this server (trust on first use): the app stores it on
@@ -405,10 +398,7 @@ pub enum NetworkMessage {
     /// successor proof vouched for it. Nothing was sent to it. The app
     /// asks the user; connecting again with `fingerprint = observed`
     /// accepts the new key.
-    IdentityChanged {
-        expected: String,
-        observed: String,
-    },
+    IdentityChanged { expected: String, observed: String },
     /// The session ended and will not come back on its own. `kind` is
     /// what the UI shows (a short localized sentence per kind);
     /// `detail` is the transport's own wording, for the log and the
@@ -422,106 +412,17 @@ pub enum NetworkMessage {
     /// reconnect with the same parameters after a short backoff rather
     /// than send the user back to the connect screen. Same split:
     /// `kind` for the UI, `detail` for the log.
-    ConnectionLost {
-        kind: LossKind,
-        detail: String,
-    },
+    ConnectionLost { kind: LossKind, detail: String },
     /// This device's key is unknown to the server (or was unlinked):
     /// the UI shows the invite-code field. `KeyRetired` needs an admin
     /// to re-link the key; a code will not help.
-    NeedInvite {
-        why: NeedInviteReason,
-    },
+    NeedInvite { why: NeedInviteReason },
     /// The code we sent did not admit: the UI says which and keeps the
     /// field.
-    InviteInvalid {
-        why: InviteInvalidReason,
-    },
+    InviteInvalid { why: InviteInvalidReason },
     /// Someone online already has that nickname (or a member holds it
     /// and we are a guest): pick another.
     NameInUse,
-    /// Who we are on this server, right after `Welcome` (spec §10).
-    Session {
-        user_id: UserId,
-        /// Bitset from `protocol::permissions`.
-        permissions: u64,
-        /// `false`: the server forgets roles, bans and invites when it
-        /// restarts; the UI shows a standing notice.
-        persistent: bool,
-    },
-    /// Answer to `ClientMessage::CreateInvite`.
-    InviteCreated {
-        code: String,
-        grants_role: RoleId,
-        /// Milliseconds since the Unix epoch; `None` = never.
-        expires_at: Option<u64>,
-        max_uses: Option<u32>,
-    },
-    InviteDenied {
-        reason: InviteDenyReason,
-    },
-    /// Who a session is, for the roster (spec §8): after each
-    /// `UserJoined` and once per user after `Init`.
-    UserDetails {
-        client_id: ClientId,
-        user_id: UserId,
-        roles: Vec<RoleId>,
-        level: u16,
-    },
-    /// A restriction now applies to us (spec §4.2).
-    Restricted {
-        kind: RestrictionKind,
-        until: Option<u64>,
-        reason: String,
-    },
-    /// A restriction on us ended.
-    RestrictionLifted {
-        kind: RestrictionKind,
-    },
-    /// The answer to `NetworkControl::Admin`.
-    AdminResult {
-        request_id: u32,
-        result: Result<AdminOutcome, AdminError>,
-    },
-    /// A page of stored messages, oldest first (spec §6).
-    History {
-        conv: ConvRef,
-        messages: Vec<HistoryMessage>,
-        more: bool,
-    },
-    HistoryUnavailable {
-        conv: ConvRef,
-        retry_secs: u16,
-    },
-    MessageEdited {
-        msg_id: u64,
-        text: String,
-    },
-    MessageDeleted {
-        msg_id: u64,
-    },
-    ChatRateLimited {
-        retry_ms: u32,
-    },
-    /// Our xp crossed a level (spec §9.1).
-    ProgressUpdate {
-        xp: u64,
-        level: u16,
-    },
-    /// Where a session's user stands (spec §9.1), for the card's bar.
-    UserProgress {
-        client_id: u64,
-        xp: u64,
-        level: u16,
-    },
-    /// The server's role table (spec §4), custom roles included.
-    RoleList {
-        roles: Vec<protocol::RoleInfo>,
-    },
-    /// An audit line as it happens (spec §8), for the admin channel.
-    AuditLine {
-        entry: protocol::AuditEntry,
-    },
     /// A file in a conversation (spec §7): a card, from `username`.
     FileMessage {
         conv: protocol::ConvRef,
@@ -533,68 +434,11 @@ pub enum NetworkMessage {
         attachment: protocol::Attachment,
     },
     /// A blob fetch is `pct` of the way in (a Save's download).
-    BlobProgress {
-        blob_id: protocol::BlobId,
-        pct: u8,
-    },
+    BlobProgress { blob_id: protocol::BlobId, pct: u8 },
     /// A blob fetch cannot complete: too large for the reassembler,
     /// or the bytes did not match their hash.
-    BlobFailed {
-        blob_id: protocol::BlobId,
-    },
-    /// The cards of a history page, by message id.
-    HistoryAttachments {
-        conv: protocol::ConvRef,
-        items: Vec<(u64, protocol::Attachment)>,
-    },
-    /// Per-channel facts `ChannelInfo` cannot carry (spec §5).
-    ChannelDetails {
-        channel_id: u16,
-        stable_id: u64,
-        owner: Option<UserId>,
-        min_role: Option<RoleId>,
-        permanent: bool,
-        afk_after_min: Option<u16>,
-        is_afk: bool,
-    },
-    ChannelDenied {
-        reason: ChannelUiDenyReason,
-    },
-    /// The server moved us to the AFK channel.
-    MovedIdle {
-        after_min: u16,
-    },
-    InitClient {
-        users: HashMap<ClientId, String>,
-        client_id: u64,
-        server_name: String,
-        greeting: String,
-        /// Voice channels this server defines, in id order.
-        channels: Vec<ChannelInfo>,
-        /// Which channel every connected user (including us) is in.
-        memberships: HashMap<ClientId, u16>,
-    },
-    UserJoined {
-        client_id: ClientId,
-        username: String,
-        channel_id: u16,
-    },
-    /// A user (possibly us — the echo is authoritative) moved channel.
-    UserMovedChannel {
-        client_id: ClientId,
-        channel_id: u16,
-    },
-    /// The server refused our channel join.
-    ChannelJoinDenied {
-        channel_id: u16,
-        reason: ChannelDenyReason,
-    },
-    /// The server hot-reloaded its channel list. Ids are renumbered, so
-    /// this carries the full new list plus authoritative memberships.
-    ChannelListUpdated {
-        channels: Vec<ChannelInfo>,
-        memberships: HashMap<ClientId, u16>,
-    },
+    BlobFailed { blob_id: protocol::BlobId },
+    /// Someone left; `username` is what their session was called.
     UserLeft {
         client_id: ClientId,
         username: String,
@@ -623,16 +467,6 @@ pub enum NetworkMessage {
         username: String,
         data: Vec<u8>,
     },
-    UserSpeaking {
-        client_id: ClientId,
-        is_speaking: bool,
-    },
-    /// Another user changed their mute/deafen state.
-    UserAudioState {
-        client_id: ClientId,
-        muted: bool,
-        deafened: bool,
-    },
     /// Periodic link statistics for the UI. `loss_pct` is the
     /// transport's own accounting and informational only — the media
     /// paths get their loss from receiver reports and group resets.
@@ -645,108 +479,13 @@ pub enum NetworkMessage {
         /// Inbound throughput in kbit/s.
         kbps_down: f64,
     },
-
-    // ── Screen share events ─────────────────────────────────────────
-    /// A remote user started sharing their screen.
-    ScreenShareStarted {
-        client_id: ClientId,
-        width: u32,
-        height: u32,
-        scope: ShareScope,
-    },
-    /// A remote user stopped sharing their screen.
-    ScreenShareStopped {
-        client_id: ClientId,
-    },
-    /// The server refused our screen share request (limits/validation).
-    ShareDenied {
-        reason: DenyReason,
-    },
-    /// The server refused our subscribe request (limits/not sharing).
-    SubscribeDenied {
-        target_id: ClientId,
-        reason: DenyReason,
-    },
-
-    // ── 1.1.2: profiles and blobs (spec §7, §7.1) ────────────────────
-    /// A session's look, with the roster (after its `UserDetails`).
-    UserProfile {
-        client_id: ClientId,
-        profile: protocol::Profile,
-    },
-    /// A profile changed (ours included, as the server's echo).
-    ProfileUpdated {
-        user_id: UserId,
-        profile: protocol::Profile,
-    },
-    ProfileDenied {
-        reason: protocol::ProfileDenyReason,
-    },
-    UserRenamed {
-        client_id: ClientId,
-        name: String,
-    },
-    RenameDenied {
-        reason: protocol::RenameDenyReason,
-    },
-    /// The server has the announced bytes already, or took them:
-    /// either way the hash is usable now.
-    UploadDone {
-        upload_id: u32,
-        blob_id: protocol::BlobId,
-    },
-    UploadRejected {
-        upload_id: u32,
-        reason: protocol::UploadRejectReason,
-    },
     /// A fetched blob, whole and hash-verified.
     Blob {
         blob_id: protocol::BlobId,
         data: Vec<u8>,
     },
-
-    // ── 1.5: the channel timer, recordings, large files, cameras ─────
-    /// A channel's timer: running for `running_ms` as of now, or empty.
-    ChannelClock {
-        channel_id: u16,
-        running_ms: Option<u64>,
-    },
-    RecordingStarted {
-        channel_id: u16,
-        rec_id: u64,
-        elapsed_ms: u64,
-        by_name: String,
-    },
-    RecordingStopped {
-        channel_id: u16,
-        rec_id: u64,
-        duration_ms: u64,
-        reason: protocol::recording::RecordingStopReason,
-        by_name: Option<String>,
-    },
-    RecordingDenied {
-        channel_id: u16,
-        reason: protocol::recording::RecordingDenyReason,
-    },
-    /// A recording we were in, from Server.
-    RecordingReady {
-        item: protocol::recording::RecordingItem,
-    },
-    /// Our recordings, newest first.
-    Recordings {
-        items: Vec<protocol::recording::RecordingItem>,
-        more: bool,
-    },
-    /// A recording's transcript files (1.7.0).
-    RecordingTranscript {
-        rec_id: u64,
-        files: Vec<protocol::recording::TranscriptFile>,
-    },
     /// A streamed download moved (`DownloadBlob`), 0–100.
-    DownloadProgress {
-        blob_id: protocol::BlobId,
-        pct: u8,
-    },
+    DownloadProgress { blob_id: protocol::BlobId, pct: u8 },
     /// Every byte is on disk at `path` and it is the file asked for.
     DownloadDone {
         blob_id: protocol::BlobId,
@@ -754,33 +493,7 @@ pub enum NetworkMessage {
     },
     /// The download failed: missing on the server, a write error, or
     /// bytes that do not hash to the file.
-    DownloadFailed {
-        blob_id: protocol::BlobId,
-    },
-    CameraStarted {
-        client_id: ClientId,
-        width: u16,
-        height: u16,
-    },
-    CameraStopped {
-        client_id: ClientId,
-    },
-    CameraDenied {
-        target_id: Option<ClientId>,
-        reason: protocol::DenyReason,
-    },
-    /// A viewer of our camera asked for a keyframe.
-    CameraKeyframeRequested,
-    /// How our camera's viewers are doing, once a second while it is on.
-    CameraHealth {
-        worst_loss: f32,
-        viewers: u16,
-    },
-    BlobMissing {
-        blob_id: protocol::BlobId,
-    },
-
-    // ── 1.1.1: direct messages (spec §6) ─────────────────────────────
+    DownloadFailed { blob_id: protocol::BlobId },
     /// A live DM; `username` is the sender's session name.
     Direct {
         from: UserId,
@@ -789,47 +502,95 @@ pub enum NetworkMessage {
         ts: u64,
         text: String,
     },
-    /// Our DM `client_ref` has its id.
-    MessageAck {
-        client_ref: u32,
-        msg_id: u64,
-    },
-    MessageFailed {
-        client_ref: u32,
-        reason: protocol::DmFailReason,
-    },
-    /// Our DM conversations with unread counts (after the general
-    /// replay on join).
-    Conversations {
-        dms: Vec<protocol::DmSummary>,
-    },
-    /// The newest line of each, for the Messages inbox (1.5).
-    ConversationPreviews {
-        previews: Vec<protocol::DmPreview>,
-    },
+}
 
-    // ── 1.2: blocks, reports, deleting one's account ─────────────────
-    /// Everyone we block, whole (on join and after every change, from
-    /// any of our devices).
-    Blocks {
-        users: Vec<protocol::BlockedUser>,
-    },
-    /// The answer to `NetworkControl::Report`.
-    ReportAck {
-        result: Result<(), protocol::ReportRefusal>,
-    },
-    /// Our account is gone; the session ends right after.
-    AccountDeleted,
-    AccountDeleteRefused {
-        reason: protocol::DeleteRefusal,
-    },
-    /// Who wrote what is about to arrive, for authors with no roster
-    /// row: someone in the lobby (their session's name is learned here
-    /// too, so the post that follows carries it), or the people behind
-    /// a history page or the DM list.
-    Authors {
-        authors: Vec<protocol::AuthorInfo>,
-    },
+/// The log's line for a message the session only hands on, where there
+/// is something to say: refusals, what an admin did to us, recordings.
+fn log_forwarded(msg: &ServerMessage) {
+    match msg {
+        ServerMessage::JoinChannelDenied { channel_id, reason } => warn!(
+            "Server denied joining channel {channel_id}: {}",
+            reason.describe()
+        ),
+        ServerMessage::ShareDenied { reason } => {
+            warn!("Server denied our screen share: {}", reason.describe());
+        }
+        ServerMessage::SubscribeDenied { target_id, reason } => warn!(
+            "Server denied subscribe to {target_id:#x}: {}",
+            reason.describe()
+        ),
+        ServerMessage::Session {
+            user_id,
+            permissions,
+            persistent,
+        } => info!(
+            "Session: user {}, permissions {permissions:#x}, persistent {persistent}",
+            hex_short(user_id)
+        ),
+        ServerMessage::InviteCreated {
+            code, grants_role, ..
+        } => {
+            // A prefix only: the log is what users send for help, and
+            // the code is a key to the server.
+            let shown: String = code.chars().take(4).collect();
+            info!("Invite created: {shown}… (role {grants_role})");
+        }
+        ServerMessage::InviteDenied { reason } => warn!("Invite refused: {reason:?}"),
+        ServerMessage::Restricted {
+            kind,
+            until,
+            reason,
+        } => warn!("Restricted ({}) until {until:?}: {reason}", kind.name()),
+        ServerMessage::RestrictionLifted { kind } => {
+            info!("Restriction lifted: {}", kind.name());
+        }
+        ServerMessage::HistoryUnavailable { retry_secs, .. } => {
+            warn!("History unavailable; retry in {retry_secs} s");
+        }
+        ServerMessage::ChatRateLimited { retry_ms } => {
+            warn!("Chat rate limited; retry in {retry_ms} ms");
+        }
+        ServerMessage::ProgressUpdate { xp, level } => info!("Progress: {xp} xp, level {level}"),
+        ServerMessage::ChannelDenied { reason } => {
+            warn!("Channel request refused: {}", reason.describe());
+        }
+        ServerMessage::MovedIdle { after_min } => {
+            info!("Moved to the AFK channel after {after_min} idle minutes");
+        }
+        ServerMessage::ProfileDenied { reason } => {
+            info!("Profile refused: {}", reason.describe());
+        }
+        ServerMessage::RenameDenied { reason } => info!("Rename refused: {}", reason.describe()),
+        ServerMessage::MessageFailed { client_ref, reason } => {
+            info!("DM {client_ref} failed: {}", reason.describe());
+        }
+        ServerMessage::ReportAck {
+            result: Err(refusal),
+        } => info!("Report not filed: {refusal:?}"),
+        ServerMessage::AccountDeleted => info!("The server deleted our account"),
+        ServerMessage::AccountDeleteRefused { reason } => {
+            info!("Account deletion refused: {reason:?}");
+        }
+        ServerMessage::RecordingStarted {
+            channel_id,
+            rec_id,
+            by_name,
+            ..
+        } => info!("Recording #{rec_id} in channel {channel_id} (by {by_name})"),
+        ServerMessage::RecordingStopped { rec_id, reason, .. } => {
+            info!("Recording #{rec_id} ended ({})", reason.describe());
+        }
+        ServerMessage::RecordingDenied { reason, .. } => {
+            info!("Recording refused: {}", reason.describe());
+        }
+        ServerMessage::CameraDenied { reason, .. } => {
+            info!("Camera refused: {}", reason.describe());
+        }
+        ServerMessage::CameraKeyframeRequested { viewer_id } => {
+            debug!("camera keyframe asked by {viewer_id:#x}");
+        }
+        _ => {}
+    }
 }
 
 /// The name a post gets when its session was never named to us: what
@@ -847,8 +608,7 @@ pub fn fallback_username(client_id: ClientId) -> String {
 /// one stream — in order, so they are appended to one buffer and hashed
 /// as they come. Each chunk used to be kept apart and the whole joined
 /// and hashed at the end: a 50 MB file was held twice at that moment.
-/// One type for both; images and files each had a copy of this (review
-/// P3-14).
+/// One type for both; images and files each had a copy of this.
 struct Reassembly {
     count: u32,
     /// The chunk that comes next.
@@ -866,7 +626,7 @@ struct Reassembly {
 /// Relayed images being put back together, by sender and content hash.
 /// Every sender numbers its images 0 (`send_image`): keyed by that, a
 /// second image's first chunk landed on the first one's entry, the
-/// hash differed, and both were lost (review 2026-10, P2-51). At most
+/// hash differed, and both were lost. At most
 /// [`IMAGES_PER_SENDER`] at once from one sender: a new one pushes out
 /// the one that has gone longest without a chunk.
 #[derive(Default)]
@@ -927,7 +687,7 @@ impl RelayedImages {
 
     /// Forget images whose chunks stopped coming, counted from the last
     /// chunk: a big one on a slow link was cut off mid-way at two
-    /// minutes from its first (review 2026-10, P2-51).
+    /// minutes from its first.
     fn prune(&mut self, now: Instant) {
         self.0
             .retain(|_, image| now.duration_since(image.last_chunk) < IMAGE_PARTIAL_TTL);
@@ -948,7 +708,7 @@ enum Folded {
 impl Reassembly {
     /// `expect`: about how many bytes the whole will be (chunks times
     /// their size, capped): allocated once, so the whole is not grown by
-    /// doubling to up to twice its size (review 2026-10, P2-42).
+    /// doubling to up to twice its size.
     fn new(count: u32, hash: [u8; 32], now: Instant, expect: usize) -> Self {
         Self {
             count,
@@ -1003,8 +763,7 @@ struct PendingBlob {
 
 /// What an upload worker hands back to the network thread (`announce_blob`,
 /// `continue_blob_upload`): the file hashed, then its frames built — the
-/// two passes over a whole file that held this thread before (review
-/// 2026-10, P2-39). Internal to the network thread.
+/// two passes over a whole file that held this thread before. Internal to the network thread.
 #[derive(Debug)]
 pub enum BlobPrep {
     #[doc(hidden)]
@@ -1119,12 +878,11 @@ pub(crate) struct NetworkClient {
     /// The chat image on the Media lane — the UI's token for it, and
     /// the stream as the transport tracks it — until the transport
     /// retires it: what `CancelImage` resets. Its own slot, so a blob
-    /// upload never hides it (review P1-17).
+    /// upload never hides it.
     image_upload: Option<(u64, UploadId)>,
     /// Our images waiting for the one before them: they go one at a
     /// time, so a receiver never reassembles two of ours interleaved,
-    /// and a second send no longer takes the first one's slot and card
-    /// (review 2026-10, P3-2 and P2-51).
+    /// and a second send no longer takes the first one's slot and card.
     image_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     /// Blob uploads on the Media lane, by our upload id, until the
     /// transport retires them: `CancelUpload` resets that stream and
@@ -1193,16 +951,13 @@ pub(crate) struct NetworkClient {
     /// When the last voice receiver report arrived (admission counts as
     /// the first), for the stall detector.
     last_report: Instant,
-    /// The server sends no report for an interval without our voice
-    /// (`features::QUIET_REPORTS`): silence from it then means nothing.
-    quiet_reports: bool,
     /// When voice last left, and when the run of it began: reports are
     /// only missed while we have been sending for a while.
     voice_sent: Option<Instant>,
     /// When our share or camera last sent a frame: the 2 s sample
     /// measures the uplink for it.
     video_sent: Option<Instant>,
-    /// Receive errors in a row, logged once (P3-13).
+    /// Receive errors in a row, logged once.
     recv_errors: u64,
     /// Where each voice packet is packed (`send_voice_frame`).
     voice_buf: Vec<u8>,
@@ -1306,7 +1061,6 @@ impl NetworkClient {
             datagrams_blocked: 0,
             backlog: false,
             last_report: now,
-            quiet_reports: false,
             voice_sent: None,
             video_sent: None,
             recv_errors: 0,
@@ -1325,7 +1079,7 @@ impl NetworkClient {
             return;
         }
         let now = Instant::now();
-        // The socket can give up on GSO at any send (review P1-14).
+        // The socket can give up on GSO at any send.
         self.driver
             .set_max_gso_segments(self.udp.max_gso_segments());
         match self.udp.recv_batch(|d| self.driver.handle_datagram(now, d)) {
@@ -1343,7 +1097,7 @@ impl NetworkClient {
             }
             Err(e) => {
                 // The first of a run is said; the rest are counted and
-                // said when receiving works again (P3-13): a warning per
+                // said when receiving works again: a warning per
                 // loop pass filled the log.
                 if self.recv_errors == 0 {
                     warn!("UDP receive error: {e}");
@@ -1375,7 +1129,7 @@ impl NetworkClient {
     /// the UI on screen, our voice (a stalled report holds its ladder
     /// down), our video (its uplink line), or a transfer to watch for a
     /// stall. Hidden and idle, the thread woke every 2 s for a sample
-    /// nobody took (P2-50).
+    /// nobody took.
     fn stats_wanted(&self, now: Instant) -> bool {
         let recent =
             |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < VOICE_RUN_GAP);
@@ -1403,7 +1157,7 @@ impl NetworkClient {
     /// command or (with the inbound wake) a datagram comes first: until
     /// the transport's next deadline (its timers, the video deadlines,
     /// the upload pacer) or our own 2 s link stats and 10 s telemetry,
-    /// whichever is first (review P1-2). A quiet connection wakes a few
+    /// whichever is first. A quiet connection wakes a few
     /// times a second, a share or an upload only when something is due.
     /// Without the inbound wake nothing announces a datagram, and the
     /// socket is polled every [`BUSY_TICK`].
@@ -1662,17 +1416,16 @@ impl NetworkClient {
         // No receiver report for a while: the control stream is stalled
         // under loss. Feed the ladder a "bad link" reading so it holds
         // its lowest rung instead of decaying to clean and climbing.
-        // Unless none was due: a server with `QUIET_REPORTS` reports
-        // only on voice it expected, so its silence counts once we have
-        // been sending for as long as a stall takes to show.
+        // Unless none was due: the server reports only on voice it
+        // expected, so its silence counts once we have been sending for
+        // as long as a stall takes to show.
         let since_report = now.duration_since(self.last_report);
-        let due = !self.quiet_reports
-            || (self
-                .voice_sent
-                .is_some_and(|at| now.duration_since(at) < VOICE_RUN_GAP)
-                && self
-                    .voice_since
-                    .is_some_and(|at| now.duration_since(at) >= REPORT_STALL));
+        let due = self
+            .voice_sent
+            .is_some_and(|at| now.duration_since(at) < VOICE_RUN_GAP)
+            && self
+                .voice_since
+                .is_some_and(|at| now.duration_since(at) >= REPORT_STALL);
         if since_report >= REPORT_STALL && due {
             if !self.reports_stalled {
                 warn!(
@@ -1820,7 +1573,7 @@ impl NetworkClient {
             while let Some(message) = self.driver.recv(self.server, lane) {
                 let Some(msg) = protocol::decode_server_message(&message) else {
                     // A newer server's variant, or one over the size bound:
-                    // skipped, but never silently (review P0-1).
+                    // skipped, but never silently.
                     debug!(
                         "skipped an undecodable {lane} message ({} bytes)",
                         message.len()
@@ -1846,21 +1599,23 @@ impl NetworkClient {
                 if self.phase != Phase::AwaitingWelcome {
                     return;
                 }
+                if !features::has_all(server_features, features::FLOOR) {
+                    log::error!("The server is older than 1.5 (features {server_features:#x})");
+                    self.phase = Phase::Closed;
+                    self.message_queue.push(NetworkMessage::Disconnected {
+                        kind: DisconnectKind::Outdated,
+                        detail: "the server is older than 1.5".to_string(),
+                    });
+                    self.driver.close(now, self.server, "outdated");
+                    return;
+                }
                 self.phase = Phase::Admitted;
-                self.telemetry_enabled = features::has(
-                    features::negotiate(features::CLIENT_1_0, server_features),
-                    features::TELEMETRY,
-                );
-                self.camera_events = features::has(
-                    features::negotiate(features::CLIENT_1_1, server_features),
-                    features::CAMERA,
-                );
+                // What a server may do without (`features::FLOOR`).
+                let cameras = features::has(server_features, features::CAMERA);
+                self.telemetry_enabled = features::has(server_features, features::TELEMETRY);
+                self.camera_events = cameras;
                 self.last_telemetry = now;
                 self.last_report = now;
-                self.quiet_reports = features::has(
-                    features::negotiate(features::CLIENT_1_1, server_features),
-                    features::QUIET_REPORTS,
-                );
                 self.stats_baseline = self.driver.stats(self.server);
                 self.telemetry_baseline = self.stats_baseline;
                 info!(
@@ -1878,13 +1633,8 @@ impl NetworkClient {
                     });
                 }
                 self.message_queue.push(NetworkMessage::Connected {
-                    lobby: features::has(server_features, features::LOBBY),
-                    safety: features::has(server_features, features::SAFETY),
-                    cameras: features::has(server_features, features::CAMERA),
-                    history: features::has(
-                        features::negotiate(features::CLIENT_1_1, server_features),
-                        features::HISTORY,
-                    ),
+                    cameras,
+                    fixed_recordings: features::has(server_features, features::FIXED_RECORDINGS),
                 });
             }
             ServerMessage::Refused { reason } => {
@@ -1911,62 +1661,87 @@ impl NetworkClient {
                 self.message_queue.push(verdict);
                 self.driver.close(now, self.server, "refused");
             }
-            ServerMessage::Init {
-                usernames,
-                client_id,
-                server_name,
-                greeting,
-                channels,
-                memberships,
-            } => {
-                self.usernames.clone_from(&usernames);
-                self.message_queue.push(NetworkMessage::InitClient {
-                    client_id,
-                    users: usernames,
-                    server_name,
-                    greeting,
-                    channels,
-                    memberships,
-                });
+            // ── The session keeps names, partial frames, transfers and
+            // admin pages of its own: it takes its share, then forwards ──
+            ServerMessage::Init { ref usernames, .. } => {
+                self.usernames.clone_from(usernames);
+                self.forward(msg);
             }
             ServerMessage::UserJoined {
                 client_id,
-                username,
-                channel_id,
+                ref username,
+                ..
             } => {
                 self.usernames.insert(client_id, username.clone());
-                self.message_queue.push(NetworkMessage::UserJoined {
-                    client_id,
-                    username,
-                    channel_id,
-                });
+                self.forward(msg);
             }
-            ServerMessage::UserMovedChannel {
+            ServerMessage::UserRenamed {
                 client_id,
-                channel_id,
+                ref name,
             } => {
-                self.message_queue.push(NetworkMessage::UserMovedChannel {
-                    client_id,
-                    channel_id,
-                });
+                self.usernames.insert(client_id, name.clone());
+                self.forward(msg);
             }
-            ServerMessage::JoinChannelDenied { channel_id, reason } => {
-                warn!(
-                    "Server denied joining channel {channel_id}: {}",
-                    reason.describe()
-                );
-                self.message_queue
-                    .push(NetworkMessage::ChannelJoinDenied { channel_id, reason });
+            ServerMessage::Authors { ref authors } => {
+                // A session in the lobby was never in `Init` or a
+                // `UserJoined`: its name comes from here, before its post.
+                for author in authors {
+                    if let Some(client_id) = author.client_id {
+                        self.usernames.insert(client_id, author.name.clone());
+                    }
+                }
+                self.forward(msg);
             }
-            ServerMessage::ChannelListUpdated {
-                channels,
-                memberships,
+            ServerMessage::ScreenShareStopped { client_id } => {
+                // Forget any partial frames from that stream, and that
+                // its viewer was out of sight: the next share with this
+                // id starts seen.
+                self.reassembler.forget_sender(client_id);
+                self.keyframe_requests_sent.remove(&client_id);
+                set_stream_hidden(client_id, false);
+                self.forward(msg);
+            }
+            ServerMessage::CameraStopped { client_id } => {
+                self.reassembler
+                    .forget_sender(client_id | protocol::recording::CAMERA_TRACK_BIT);
+                self.forward(msg);
+            }
+            ServerMessage::AdminRows { request_id, rows } => {
+                self.admin_rows.hold(request_id, rows);
+            }
+            ServerMessage::AdminResult {
+                request_id,
+                mut result,
             } => {
-                self.message_queue.push(NetworkMessage::ChannelListUpdated {
-                    channels,
-                    memberships,
-                });
+                self.admin_rows.close(request_id, &mut result);
+                self.forward(ServerMessage::AdminResult { request_id, result });
             }
+            ServerMessage::UploadAccept { upload_id, needed } => {
+                self.continue_blob_upload(now, upload_id, needed);
+            }
+            ServerMessage::UploadDone { upload_id, .. } => {
+                self.forward(msg);
+                self.end_blob_turn(now, upload_id);
+            }
+            ServerMessage::UploadRejected { upload_id, reason } => {
+                info!("Upload {upload_id} rejected: {}", reason.describe());
+                // The server drops whatever else comes for it.
+                self.cancel_blob_upload(now, upload_id);
+                self.forward(msg);
+            }
+            ServerMessage::BlobMissing { blob_id } => {
+                self.forget_incoming_blob(&blob_id);
+                // A streamed download the server cannot (or will not)
+                // serve ends here: it waited for ever.
+                if let Some(d) = self.downloads.running.remove(&blob_id) {
+                    d.abandon();
+                    self.message_queue
+                        .push(NetworkMessage::DownloadFailed { blob_id });
+                }
+                self.forward(msg);
+            }
+
+            // ── The session names the author, or joins the pieces ────
             ServerMessage::UserLeft { client_id } => {
                 let username = self
                     .usernames
@@ -1977,17 +1752,8 @@ impl NetworkClient {
                     username,
                 });
             }
-            ServerMessage::Chat(msg) => {
-                let username = self.username_of(msg.client_id);
-                self.message_queue.push(NetworkMessage::TextMessage {
-                    client_id: msg.client_id,
-                    id: msg.id,
-                    ts: msg.ts,
-                    username,
-                    text: msg.text,
-                    author: None,
-                });
-            }
+            ServerMessage::Chat(msg) => self.push_text(msg, None),
+            ServerMessage::ChatFrom { from, msg } => self.push_text(msg, Some(from)),
             ServerMessage::ChatImageChunk {
                 client_id,
                 // Every sender numbers its images 0: the hash tells
@@ -2015,62 +1781,64 @@ impl NetworkClient {
                     });
                 }
             }
-            ServerMessage::Speaking {
-                client_id,
-                is_speaking,
+            ServerMessage::FileMessage {
+                conv,
+                from,
+                msg,
+                attachment,
             } => {
-                self.message_queue.push(NetworkMessage::UserSpeaking {
-                    client_id,
-                    is_speaking,
+                let username = self.username_of(msg.client_id);
+                self.message_queue.push(NetworkMessage::FileMessage {
+                    conv,
+                    from,
+                    username,
+                    id: msg.id,
+                    ts: msg.ts,
+                    client_id: msg.client_id,
+                    attachment,
                 });
             }
-            ServerMessage::AudioState {
-                client_id,
-                muted,
-                deafened,
-            } => {
-                self.message_queue.push(NetworkMessage::UserAudioState {
-                    client_id,
-                    muted,
-                    deafened,
+            ServerMessage::Direct { from, msg } => {
+                let username = self.username_of(msg.client_id);
+                self.message_queue.push(NetworkMessage::Direct {
+                    from,
+                    username,
+                    id: msg.id,
+                    ts: msg.ts,
+                    text: msg.text,
                 });
             }
-            ServerMessage::ScreenShareStarted {
-                client_id,
-                width,
-                height,
-                scope,
+            ServerMessage::BlobChunk {
+                blob_id,
+                index,
+                count,
+                data,
             } => {
-                self.message_queue.push(NetworkMessage::ScreenShareStarted {
-                    client_id,
-                    width: u32::from(width),
-                    height: u32::from(height),
-                    scope,
+                if let Some(data) = self.accept_blob_chunk(now, blob_id, index, count, &data) {
+                    self.message_queue
+                        .push(NetworkMessage::Blob { blob_id, data });
+                }
+            }
+            ServerMessage::BlobPart {
+                blob_id,
+                offset,
+                total: _,
+                data,
+            } => self.accept_blob_part(blob_id, offset, &data),
+            ServerMessage::Removed { kind, reason, by } => {
+                // The verdict is the message; the server closes 300 ms
+                // later, but there is nothing to wait for.
+                warn!("Removed from the server ({kind:?}) by {by}: {reason}");
+                self.phase = Phase::Closed;
+                let detail = format!("{kind:?} by {by}: {reason}");
+                self.message_queue.push(NetworkMessage::Disconnected {
+                    kind: DisconnectKind::Removed { kind, reason, by },
+                    detail,
                 });
+                self.driver.close(now, self.server, "removed");
             }
-            ServerMessage::ScreenShareStopped { client_id } => {
-                // Forget any partial frames from that stream, and that
-                // its viewer was out of sight: the next share with this
-                // id starts seen (P1-2).
-                self.reassembler.forget_sender(client_id);
-                self.keyframe_requests_sent.remove(&client_id);
-                set_stream_hidden(client_id, false);
-                self.message_queue
-                    .push(NetworkMessage::ScreenShareStopped { client_id });
-            }
-            ServerMessage::ShareDenied { reason } => {
-                warn!("Server denied our screen share: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::ShareDenied { reason });
-            }
-            ServerMessage::SubscribeDenied { target_id, reason } => {
-                warn!(
-                    "Server denied subscribe to {target_id:#x}: {}",
-                    reason.describe()
-                );
-                self.message_queue
-                    .push(NetworkMessage::SubscribeDenied { target_id, reason });
-            }
+
+            // ── For the voice and screen threads ─────────────────────
             ServerMessage::KeyframeRequested { viewer_id } => {
                 self.message_queue
                     .push(Hot::KeyframeRequested { viewer_id });
@@ -2112,435 +1880,89 @@ impl NetworkClient {
                     exercised,
                 });
             }
-            // ── 1.1: session, removal, invites ───────────────────────
-            ServerMessage::Session {
-                user_id,
-                permissions,
-                persistent,
-            } => {
-                info!(
-                    "Session: user {}, permissions {permissions:#x}, persistent {persistent}",
-                    hex_short(&user_id)
-                );
-                self.message_queue.push(NetworkMessage::Session {
-                    user_id,
-                    permissions,
-                    persistent,
-                });
-            }
-            ServerMessage::Removed { kind, reason, by } => {
-                // The verdict is the message; the server closes 300 ms
-                // later, but there is nothing to wait for.
-                warn!("Removed from the server ({kind:?}) by {by}: {reason}");
-                self.phase = Phase::Closed;
-                let detail = format!("{kind:?} by {by}: {reason}");
-                self.message_queue.push(NetworkMessage::Disconnected {
-                    kind: DisconnectKind::Removed { kind, reason, by },
-                    detail,
-                });
-                self.driver.close(now, self.server, "removed");
-            }
-            ServerMessage::InviteCreated {
-                code,
-                grants_role,
-                expires_at,
-                max_uses,
-            } => {
-                // A prefix only: the log is what users send for help, and
-                // the code is a key to the server (review 2026-10, P3-45).
-                let shown: String = code.chars().take(4).collect();
-                info!("Invite created: {shown}… (role {grants_role})");
-                self.message_queue.push(NetworkMessage::InviteCreated {
-                    code,
-                    grants_role,
-                    expires_at,
-                    max_uses,
-                });
-            }
-            ServerMessage::InviteDenied { reason } => {
-                warn!("Invite refused: {reason:?}");
-                self.message_queue
-                    .push(NetworkMessage::InviteDenied { reason });
-            }
-            ServerMessage::UserDetails {
-                client_id,
-                user_id,
-                roles,
-                level,
-            } => {
-                self.message_queue.push(NetworkMessage::UserDetails {
-                    client_id,
-                    user_id,
-                    roles,
-                    level,
-                });
-            }
-            ServerMessage::Restricted {
-                kind,
-                until,
-                reason,
-            } => {
-                warn!("Restricted ({}) until {until:?}: {reason}", kind.name());
-                self.message_queue.push(NetworkMessage::Restricted {
-                    kind,
-                    until,
-                    reason,
-                });
-            }
-            ServerMessage::RestrictionLifted { kind } => {
-                info!("Restriction lifted: {}", kind.name());
-                self.message_queue
-                    .push(NetworkMessage::RestrictionLifted { kind });
-            }
-            ServerMessage::AdminRows { request_id, rows } => {
-                self.admin_rows.hold(request_id, rows);
-            }
-            ServerMessage::AdminResult {
-                request_id,
-                mut result,
-            } => {
-                self.admin_rows.close(request_id, &mut result);
-                self.message_queue
-                    .push(NetworkMessage::AdminResult { request_id, result });
-            }
-            ServerMessage::History {
-                conv,
-                messages,
-                more,
-            } => {
-                self.message_queue.push(NetworkMessage::History {
-                    conv,
-                    messages,
-                    more,
-                });
-            }
-            ServerMessage::HistoryUnavailable { conv, retry_secs } => {
-                warn!("History unavailable; retry in {retry_secs} s");
-                self.message_queue
-                    .push(NetworkMessage::HistoryUnavailable { conv, retry_secs });
-            }
-            ServerMessage::MessageEdited { msg_id, text } => {
-                self.message_queue
-                    .push(NetworkMessage::MessageEdited { msg_id, text });
-            }
-            ServerMessage::MessageDeleted { msg_id } => {
-                self.message_queue
-                    .push(NetworkMessage::MessageDeleted { msg_id });
-            }
-            ServerMessage::ChatRateLimited { retry_ms } => {
-                warn!("Chat rate limited; retry in {retry_ms} ms");
-                self.message_queue
-                    .push(NetworkMessage::ChatRateLimited { retry_ms });
-            }
-            ServerMessage::ProgressUpdate { xp, level } => {
-                info!("Progress: {xp} xp, level {level}");
-                self.message_queue
-                    .push(NetworkMessage::ProgressUpdate { xp, level });
-            }
-            ServerMessage::UserProgress {
-                client_id,
-                xp,
-                level,
-            } => {
-                self.message_queue.push(NetworkMessage::UserProgress {
-                    client_id,
-                    xp,
-                    level,
-                });
-            }
-            ServerMessage::RoleList { roles } => {
-                self.message_queue.push(NetworkMessage::RoleList { roles });
-            }
-            ServerMessage::AuditLine { entry } => {
-                self.message_queue.push(NetworkMessage::AuditLine { entry });
-            }
-            ServerMessage::FileMessage {
-                conv,
-                from,
-                msg,
-                attachment,
-            } => {
-                let username = self.username_of(msg.client_id);
-                self.message_queue.push(NetworkMessage::FileMessage {
-                    conv,
-                    from,
-                    username,
-                    id: msg.id,
-                    ts: msg.ts,
-                    client_id: msg.client_id,
-                    attachment,
-                });
-            }
-            ServerMessage::HistoryAttachments { conv, items } => {
-                self.message_queue
-                    .push(NetworkMessage::HistoryAttachments { conv, items });
-            }
-            ServerMessage::ChannelDetails {
-                channel_id,
-                stable_id,
-                owner,
-                min_role,
-                permanent,
-                afk_after_min,
-                is_afk,
-            } => {
-                self.message_queue.push(NetworkMessage::ChannelDetails {
-                    channel_id,
-                    stable_id,
-                    owner,
-                    min_role,
-                    permanent,
-                    afk_after_min,
-                    is_afk,
-                });
-            }
-            ServerMessage::ChannelDenied { reason } => {
-                warn!("Channel request refused: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::ChannelDenied { reason });
-            }
-            ServerMessage::MovedIdle { after_min } => {
-                info!("Moved to the AFK channel after {after_min} idle minutes");
-                self.message_queue
-                    .push(NetworkMessage::MovedIdle { after_min });
-            }
-            ServerMessage::UserProfile { client_id, profile } => {
-                self.message_queue
-                    .push(NetworkMessage::UserProfile { client_id, profile });
-            }
-            ServerMessage::ProfileUpdated { user_id, profile } => {
-                self.message_queue
-                    .push(NetworkMessage::ProfileUpdated { user_id, profile });
-            }
-            ServerMessage::ProfileDenied { reason } => {
-                info!("Profile refused: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::ProfileDenied { reason });
-            }
-            ServerMessage::UserRenamed { client_id, name } => {
-                self.usernames.insert(client_id, name.clone());
-                self.message_queue
-                    .push(NetworkMessage::UserRenamed { client_id, name });
-            }
-            ServerMessage::RenameDenied { reason } => {
-                info!("Rename refused: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::RenameDenied { reason });
-            }
-            ServerMessage::UploadAccept { upload_id, needed } => {
-                self.continue_blob_upload(now, upload_id, needed);
-            }
-            ServerMessage::UploadDone { upload_id, blob_id } => {
-                self.message_queue
-                    .push(NetworkMessage::UploadDone { upload_id, blob_id });
-                self.end_blob_turn(now, upload_id);
-            }
-            ServerMessage::UploadRejected { upload_id, reason } => {
-                info!("Upload {upload_id} rejected: {}", reason.describe());
-                // The server drops whatever else comes for it.
-                self.cancel_blob_upload(now, upload_id);
-                self.message_queue
-                    .push(NetworkMessage::UploadRejected { upload_id, reason });
-            }
-            ServerMessage::BlobChunk {
-                blob_id,
-                index,
-                count,
-                data,
-            } => {
-                if let Some(data) = self.accept_blob_chunk(now, blob_id, index, count, &data) {
-                    self.message_queue
-                        .push(NetworkMessage::Blob { blob_id, data });
-                }
-            }
-            ServerMessage::BlobMissing { blob_id } => {
-                self.forget_incoming_blob(&blob_id);
-                // A streamed download the server cannot (or will not)
-                // serve ends here: it waited for ever (P2-19).
-                if let Some(d) = self.downloads.running.remove(&blob_id) {
-                    d.abandon();
-                    self.message_queue
-                        .push(NetworkMessage::DownloadFailed { blob_id });
-                }
-                self.message_queue
-                    .push(NetworkMessage::BlobMissing { blob_id });
-            }
-            ServerMessage::Direct { from, msg } => {
-                let username = self.username_of(msg.client_id);
-                self.message_queue.push(NetworkMessage::Direct {
-                    from,
-                    username,
-                    id: msg.id,
-                    ts: msg.ts,
-                    text: msg.text,
-                });
-            }
-            ServerMessage::MessageAck { client_ref, msg_id } => {
-                self.message_queue
-                    .push(NetworkMessage::MessageAck { client_ref, msg_id });
-            }
-            ServerMessage::MessageFailed { client_ref, reason } => {
-                info!("DM {client_ref} failed: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::MessageFailed { client_ref, reason });
-            }
-            ServerMessage::Conversations { dms } => {
-                self.message_queue
-                    .push(NetworkMessage::Conversations { dms });
-            }
-            ServerMessage::ConversationPreviews { previews } => {
-                self.message_queue
-                    .push(NetworkMessage::ConversationPreviews { previews });
-            }
-            ServerMessage::Blocks { users } => {
-                self.message_queue.push(NetworkMessage::Blocks { users });
-            }
-            ServerMessage::ReportAck { result } => {
-                if let Err(refusal) = result {
-                    info!("Report not filed: {refusal:?}");
-                }
-                self.message_queue
-                    .push(NetworkMessage::ReportAck { result });
-            }
-            ServerMessage::AccountDeleted => {
-                info!("The server deleted our account");
-                self.message_queue.push(NetworkMessage::AccountDeleted);
-            }
-            ServerMessage::AccountDeleteRefused { reason } => {
-                info!("Account deletion refused: {reason:?}");
-                self.message_queue
-                    .push(NetworkMessage::AccountDeleteRefused { reason });
-            }
-            ServerMessage::ChatFrom { from, msg } => {
-                let username = self.username_of(msg.client_id);
-                self.message_queue.push(NetworkMessage::TextMessage {
-                    client_id: msg.client_id,
-                    id: msg.id,
-                    ts: msg.ts,
-                    username,
-                    text: msg.text,
-                    author: Some(from),
-                });
-            }
-            ServerMessage::Authors { authors } => {
-                // A session in the lobby was never in `Init` or a
-                // `UserJoined`: its name comes from here, before its post.
-                for author in &authors {
-                    if let Some(client_id) = author.client_id {
-                        self.usernames.insert(client_id, author.name.clone());
-                    }
-                }
-                self.message_queue.push(NetworkMessage::Authors { authors });
-            }
-            // ── 1.5 ─────────────────────────────────────────────────
-            ServerMessage::ChannelClock {
-                channel_id,
-                running_ms,
-            } => {
-                self.message_queue.push(NetworkMessage::ChannelClock {
-                    channel_id,
-                    running_ms,
-                });
-            }
-            ServerMessage::RecordingStarted {
-                channel_id,
-                rec_id,
-                elapsed_ms,
-                by_name,
-                ..
-            } => {
-                info!("Recording #{rec_id} in channel {channel_id} (by {by_name})");
-                self.message_queue.push(NetworkMessage::RecordingStarted {
-                    channel_id,
-                    rec_id,
-                    elapsed_ms,
-                    by_name,
-                });
-            }
-            ServerMessage::RecordingStopped {
-                channel_id,
-                rec_id,
-                duration_ms,
-                reason,
-                by_name,
-            } => {
-                info!("Recording #{rec_id} ended ({})", reason.describe());
-                self.message_queue.push(NetworkMessage::RecordingStopped {
-                    channel_id,
-                    rec_id,
-                    duration_ms,
-                    reason,
-                    by_name,
-                });
-            }
-            ServerMessage::RecordingDenied { channel_id, reason } => {
-                info!("Recording refused: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::RecordingDenied { channel_id, reason });
-            }
-            ServerMessage::RecordingReady { item } => {
-                self.message_queue
-                    .push(NetworkMessage::RecordingReady { item });
-            }
-            ServerMessage::Recordings { items, more } => {
-                self.message_queue
-                    .push(NetworkMessage::Recordings { items, more });
-            }
-            ServerMessage::RecordingTranscript { rec_id, files } => {
-                self.message_queue
-                    .push(NetworkMessage::RecordingTranscript { rec_id, files });
-            }
-            ServerMessage::BlobPart {
-                blob_id,
-                offset,
-                total: _,
-                data,
-            } => self.accept_blob_part(blob_id, offset, &data),
-            ServerMessage::CameraStarted {
-                client_id,
-                width,
-                height,
-            } => {
-                self.message_queue.push(NetworkMessage::CameraStarted {
-                    client_id,
-                    width,
-                    height,
-                });
-            }
-            ServerMessage::CameraStopped { client_id } => {
-                self.reassembler
-                    .forget_sender(client_id | protocol::recording::CAMERA_TRACK_BIT);
-                self.message_queue
-                    .push(NetworkMessage::CameraStopped { client_id });
-            }
-            ServerMessage::CameraDenied { target_id, reason } => {
-                info!("Camera refused: {}", reason.describe());
-                self.message_queue
-                    .push(NetworkMessage::CameraDenied { target_id, reason });
-            }
-            // For our camera: to the UI, which hands them to the camera
-            // thread (one a second at most, and a keyframe now and then:
-            // the hop costs nothing that matters).
-            ServerMessage::CameraKeyframeRequested { viewer_id } => {
-                debug!("camera keyframe asked by {viewer_id:#x}");
-                self.message_queue
-                    .push(NetworkMessage::CameraKeyframeRequested);
-            }
-            ServerMessage::CameraHealth {
-                worst_loss,
-                viewers,
-                ..
-            } => {
-                self.message_queue.push(NetworkMessage::CameraHealth {
-                    worst_loss,
-                    viewers,
-                });
+
+            // ── The app's alone ──────────────────────────────────────
+            // `CameraKeyframeRequested` and `CameraHealth` are for our
+            // camera: the UI hands them to the camera thread (one a
+            // second at most, and a keyframe now and then: the hop costs
+            // nothing that matters).
+            ServerMessage::UserMovedChannel { .. }
+            | ServerMessage::JoinChannelDenied { .. }
+            | ServerMessage::ChannelListUpdated { .. }
+            | ServerMessage::ChannelDetails { .. }
+            | ServerMessage::ChannelDenied { .. }
+            | ServerMessage::MovedIdle { .. }
+            | ServerMessage::ChannelClock { .. }
+            | ServerMessage::Speaking { .. }
+            | ServerMessage::AudioState { .. }
+            | ServerMessage::ScreenShareStarted { .. }
+            | ServerMessage::ShareDenied { .. }
+            | ServerMessage::SubscribeDenied { .. }
+            | ServerMessage::CameraStarted { .. }
+            | ServerMessage::CameraDenied { .. }
+            | ServerMessage::CameraKeyframeRequested { .. }
+            | ServerMessage::CameraHealth { .. }
+            | ServerMessage::Session { .. }
+            | ServerMessage::InviteCreated { .. }
+            | ServerMessage::InviteDenied { .. }
+            | ServerMessage::UserDetails { .. }
+            | ServerMessage::RoleList { .. }
+            | ServerMessage::Restricted { .. }
+            | ServerMessage::RestrictionLifted { .. }
+            | ServerMessage::AuditLine { .. }
+            | ServerMessage::History { .. }
+            | ServerMessage::HistoryUnavailable { .. }
+            | ServerMessage::HistoryAttachments { .. }
+            | ServerMessage::MessageEdited { .. }
+            | ServerMessage::MessageDeleted { .. }
+            | ServerMessage::ChatRateLimited { .. }
+            | ServerMessage::MessageAck { .. }
+            | ServerMessage::MessageFailed { .. }
+            | ServerMessage::Conversations { .. }
+            | ServerMessage::ConversationPreviews { .. }
+            | ServerMessage::ProgressUpdate { .. }
+            | ServerMessage::UserProgress { .. }
+            | ServerMessage::UserProfile { .. }
+            | ServerMessage::ProfileUpdated { .. }
+            | ServerMessage::ProfileDenied { .. }
+            | ServerMessage::RenameDenied { .. }
+            | ServerMessage::Blocks { .. }
+            | ServerMessage::ReportAck { .. }
+            | ServerMessage::AccountDeleted
+            | ServerMessage::AccountDeleteRefused { .. }
+            | ServerMessage::RecordingStarted { .. }
+            | ServerMessage::RecordingStopped { .. }
+            | ServerMessage::RecordingDenied { .. }
+            | ServerMessage::RecordingReady { .. }
+            | ServerMessage::Recordings { .. }
+            | ServerMessage::RecordingTranscript { .. } => {
+                log_forwarded(&msg);
+                self.forward(msg);
             } // No catch-all: the match is exhaustive on purpose, so a
               // new ServerMessage variant is a compile error here (a
               // reminder to handle it) instead of a silent log line.
               // Truly unknown wire data never reaches this match — it
               // fails deserialization above and is skipped.
         }
+    }
+
+    /// To the app, as the server said it.
+    fn forward(&mut self, msg: ServerMessage) {
+        self.message_queue.push(NetworkMessage::Server(msg));
+    }
+
+    /// A post in the general chat, under its author's name. `author` is
+    /// their account, when the server says.
+    fn push_text(&mut self, msg: protocol::ChatMessage, author: Option<UserId>) {
+        let username = self.username_of(msg.client_id);
+        self.message_queue.push(NetworkMessage::TextMessage {
+            client_id: msg.client_id,
+            id: msg.id,
+            ts: msg.ts,
+            username,
+            text: msg.text,
+            author,
+        });
     }
 
     fn username_of(&self, client_id: ClientId) -> String {
@@ -2869,7 +2291,7 @@ impl NetworkClient {
         };
         // Closed, synced and checked on a worker: a sync of a third of
         // a gigabyte can take hundreds of milliseconds on a phone, and
-        // the network thread carries voice (P2-51).
+        // the network thread carries voice.
         let spawned = thread::Builder::new()
             .name("download-check".into())
             .spawn(move || {
@@ -2961,7 +2383,7 @@ impl NetworkClient {
                 .push(NetworkMessage::BlobFailed { blob_id });
         }
         // A streamed download with nothing for a minute has stalled:
-        // failed, so Save works again, instead of a ring for ever (P2-19).
+        // failed, so Save works again, instead of a ring for ever.
         let stalled: Vec<[u8; 32]> = self
             .downloads
             .running
@@ -3008,8 +2430,7 @@ impl NetworkClient {
     /// paced Media stream.
     ///
     /// The file is hashed on a worker first: hashing a large one here
-    /// held this thread — voice included — for 25–100 ms (review
-    /// 2026-10, P2-39). The announcement goes when the hash comes back
+    /// held this thread — voice included — for 25–100 ms. The announcement goes when the hash comes back
     /// ([`Self::blob_prepared`]).
     fn announce_blob(&mut self, now: Instant, blob: QueuedBlob) {
         let upload_id = blob.upload_id;
@@ -3102,7 +2523,7 @@ impl NetworkClient {
         if !needed {
             // Known hash: the server's `UploadDone` will not come; the
             // announcement was the whole exchange.
-            self.message_queue.push(NetworkMessage::UploadDone {
+            self.forward(ServerMessage::UploadDone {
                 upload_id,
                 blob_id: pending.blob_id,
             });
@@ -3110,7 +2531,7 @@ impl NetworkClient {
             return;
         }
         // Framed on a worker too: every chunk copied and encoded, the
-        // whole file over again, was on this thread (P2-39).
+        // whole file over again, was on this thread.
         let Some(tx) = self.self_tx.clone() else {
             let prep = BlobPrep::frame(upload_id, &pending.data);
             self.blob_prepared(now, prep);
@@ -3187,7 +2608,7 @@ impl NetworkClient {
         payload: &[u8],
     ) {
         // Into one buffer kept for it: a packet was a new `Vec`, fifty
-        // a second (review 2026-10, P3-41).
+        // a second.
         if !pack_voice_into(&mut self.voice_buf, seq, ts_48k, flags, payload) {
             log::debug!(
                 "Dropping voice packet seq={seq}: invalid size {} bytes",
@@ -3348,7 +2769,7 @@ impl NetworkClient {
     pub fn send_unsubscribe_screen(&mut self, now: Instant, target_id: u64) {
         self.reassembler.forget_sender(target_id);
         // Not watched: not hidden either, or watching again later
-        // starts black (P1-2).
+        // starts black.
         set_stream_hidden(target_id, false);
         self.send_control(now, &ClientMessage::UnsubscribeScreen { target_id });
     }
@@ -3375,8 +2796,7 @@ impl NetworkClient {
 
     /// What the session produced this pass. The caller drains it and
     /// gives it back ([`Self::return_messages`]), so its room is reused:
-    /// a fresh `Vec` every pass was an allocation per wake (review
-    /// 2026-10, P3-41).
+    /// a fresh `Vec` every pass was an allocation per wake.
     fn poll_messages(&mut self) -> Vec<Routed> {
         std::mem::take(&mut self.message_queue.0)
     }
@@ -3433,7 +2853,7 @@ fn chunk_upload(
 // ════════════════════════════════════════════════════════════════════════
 
 /// The running voice engine's packet handles, which the voice thread
-/// hands over at each start (review P1-5): received voice goes straight
+/// hands over at each start: received voice goes straight
 /// into the engine, stamped at the socket read, and the encoder's
 /// packets straight out — no hop through the voice thread either way.
 pub struct VoiceLink {
@@ -3472,7 +2892,7 @@ pub enum NetworkControl {
         portable: bool,
     },
     /// Announce and, if the server wants it, send a blob. Ends in
-    /// `NetworkMessage::UploadDone` / `UploadRejected`.
+    /// `ServerMessage::UploadDone` / `UploadRejected`.
     UploadBlob {
         upload_id: u32,
         name: String,
@@ -3523,7 +2943,7 @@ pub enum NetworkControl {
     /// Send a message that needs nothing else from the network thread:
     /// an edit, a channel change, an admin command, a block. Each of
     /// these was a variant here restating the wire message field for
-    /// field, and an arm passing it on (review P2-53).
+    /// field, and an arm passing it on.
     Send(ClientMessage),
     SendMessage(String),
     /// Send a chat image (encoded PNG; the UI caps it at
@@ -3590,7 +3010,7 @@ impl NetworkThreadHandle {
     /// The caller creates channels externally so that `network_tx` can be
     /// shared with the voice thread before the network thread starts
     /// (resolving the circular dependency). `msg_tx` must be unbounded:
-    /// the network thread never waits for the UI (review P1-16).
+    /// the network thread never waits for the UI.
     ///
     /// # Panics
     /// If the OS refuses to create the thread.
@@ -3763,7 +3183,7 @@ fn handle_control(
             {
                 // Asked again from its end, the server's download reads
                 // nothing more and ends: without this the rest of the
-                // file came down for nothing (P1-23). Every server that
+                // file came down for nothing. Every server that
                 // streams downloads answers it so.
                 let offset = d.abandon();
                 c.send_control(now, &ClientMessage::FetchBlobFrom { blob_id, offset });
@@ -3787,7 +3207,7 @@ fn handle_control(
         NetworkControl::CancelFetch { blob_id } => {
             if let Some(c) = client {
                 // The server stops sending it too: it went on to the
-                // end, for nothing (review 2026-10, P3-44).
+                // end, for nothing.
                 if let Some(stream) = c.blob_streams.get(&blob_id).copied() {
                     c.driver.stop_media(now, c.server, stream);
                 }
@@ -3893,7 +3313,7 @@ static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Streams whose viewer nobody can see (a minimized window): their
 /// video goes no further than this thread. The screen thread dropped
-/// it, after the hop and a copy (review 2026-10, P1-2). Their sound
+/// it, after the hop and a copy. Their sound
 /// still goes on.
 static HIDDEN_STREAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 /// Any stream in [`HIDDEN_STREAMS`]: a frame looks at the list only then.
@@ -3922,7 +3342,7 @@ fn stream_hidden(client_id: u64) -> bool {
 /// A new session: nothing of the old one's viewers is hidden. The list
 /// is process-wide, and a sharer's next stream reuses their `client_id`
 /// — minimized once, their picture was dropped here for the rest of the
-/// run (review 2026-10-27, P1-2).
+/// run.
 fn forget_hidden_streams() {
     if let Ok(mut list) = HIDDEN_STREAMS.lock() {
         list.clear();
@@ -3932,7 +3352,7 @@ fn forget_hidden_streams() {
 
 /// Streams whose sound this thread hands to the decoder itself: it went
 /// through the screen thread, a wake there per 20 ms packet of every
-/// watched stream (review 2026-10, P2-45). The screen thread adds a
+/// watched stream. The screen thread adds a
 /// stream when it starts its decoder and takes it out before the decoder
 /// goes; until then packets go its way, which starts the decoder.
 static STREAM_AUDIO: std::sync::Mutex<Vec<(u64, audio::stream::StreamAudioSender)>> =
@@ -3993,8 +3413,7 @@ fn routed_stream_audio(
 
 /// The app went off screen (a phone in the background) or came back.
 /// Off screen the link stats are not handed to the UI: they were a wake
-/// of its thread every two seconds to redraw a line nobody could see
-/// (review P2-48). Any thread.
+/// of its thread every two seconds to redraw a line nobody could see. Any thread.
 pub fn set_ui_visible(visible: bool) {
     UI_VISIBLE.store(visible, Ordering::Relaxed);
 }
@@ -4043,49 +3462,19 @@ fn route_message(
         }
         Routed::App(msg) => msg,
     };
-    match msg {
-        // Screen share signaling → screen thread + app
-        NetworkMessage::ScreenShareStarted {
-            client_id,
-            width,
-            height,
-            scope,
-        } => {
-            // The app tells the screen thread, on its own channel: a
-            // `try_send` here could be dropped, and a viewer stayed open
-            // on a frozen frame with its decoder (review 2026-10, P2-13).
-            let _ = msg_tx.send(NetworkMessage::ScreenShareStarted {
-                client_id,
-                width,
-                height,
-                scope,
-            });
-            wake();
-        }
-        NetworkMessage::ScreenShareStopped { client_id } => {
-            let _ = msg_tx.send(NetworkMessage::ScreenShareStopped { client_id });
-            wake();
-        }
-
-        // Link stats → app (UI only): nothing to show them on while
-        // the app is off screen.
-        NetworkMessage::NetworkStats { .. } => {
-            if UI_VISIBLE.load(Ordering::Relaxed) {
-                let _ = msg_tx.send(msg);
-                wake();
-            }
-        }
-
-        // Everything else → app. These carry state (join / leave, init,
-        // chat, mute states, denials, identity) — losing one desyncs
-        // the UI until reconnect, so never `try_send`. The app's channel
-        // is unbounded (review P1-16), so this never blocks the network
-        // thread either; the app drains it every event-loop pass.
-        other => {
-            let _ = msg_tx.send(other);
-            wake();
-        }
+    // Link stats are for the UI only: nothing to show them on while the
+    // app is off screen.
+    if matches!(msg, NetworkMessage::NetworkStats { .. }) && !UI_VISIBLE.load(Ordering::Relaxed) {
+        return;
     }
+    // The rest carries state (join / leave, init, chat, mute states,
+    // denials, identity) — losing one desyncs the UI until reconnect, so
+    // never `try_send`. The app's channel is unbounded, so
+    // this never blocks the network thread either; the app drains it
+    // every event-loop pass. A share that starts or stops reaches the
+    // screen thread through the app too, for the same reason.
+    let _ = msg_tx.send(msg);
+    wake();
 }
 
 /// Media and link feedback, straight to the thread that uses them.
@@ -4097,8 +3486,7 @@ fn route_hot(
     frames_dropped: &mut Tally,
 ) {
     match hot {
-        // Voice → the engine, stamped here at the socket read (review
-        // P1-5). No engine (it is starting, or stopped): dropped.
+        // Voice → the engine, stamped here at the socket read. No engine (it is starting, or stopped): dropped.
         Hot::VoiceData {
             client_id,
             seq,
@@ -4142,7 +3530,7 @@ fn route_hot(
                 data,
             }) {
                 // Once, then counted: a screen thread that is behind
-                // drops every frame, and each was a line (review P3-15).
+                // drops every frame, and each was a line.
                 log::debug!("Screen channel: dropped frame seq={seq} keyframe={is_keyframe}: {e}");
                 if let Some(n) = frames_dropped.note(Instant::now()) {
                     warn!("The screen thread is behind: {n} video frame(s) dropped before it");
@@ -4163,7 +3551,7 @@ fn route_hot(
 
         // Keyframe request from a viewer → screen thread
         Hot::KeyframeRequested { viewer_id } => {
-            // The sharer's summary line counts these (review P3-15).
+            // The sharer's summary line counts these.
             debug!("Keyframe requested by viewer {viewer_id:#x}");
             let _ = screen_tx.try_send(ScreenControl::ForceKeyframe);
         }
@@ -4222,7 +3610,7 @@ fn route_hot(
 /// and the system-audio encoder hand the network thread. It has its
 /// own bounded channel ([`MEDIA_QUEUE`]), filled by `try_send`, so a
 /// burst of frames can drop frames but can never sit in front of the
-/// UI's commands or make a sender wait (review P1-16).
+/// UI's commands or make a sender wait.
 #[derive(Debug)]
 pub enum MediaOut {
     /// An encoded H.264 frame for the video lane.
@@ -4308,12 +3696,12 @@ fn run_network_loop(
     while running {
         LOOP_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Block on what can have work for us: a command, our share's
-        // next frame or sound packet (review P1-16), the voice encoder's
-        // next packet (review P1-5), an arriving datagram through the inbound
+        // next frame or sound packet, the voice encoder's
+        // next packet, an arriving datagram through the inbound
         // wake (`inbound_wake.rs`). The timeout is `loop_wait`: until the
         // transport's next deadline or our own periodic stats, so acks,
         // keep-alives, video deadlines and the upload pacer are never
-        // late and nothing ticks for nothing (review P1-2); 1 ms only
+        // late and nothing ticks for nothing; 1 ms only
         // when nothing announces datagrams and the socket must be
         // polled. Disconnected there is no deadline, so no timeout.
         let outgoing = voice.as_ref().map_or(&no_voice, |v| &v.outgoing);

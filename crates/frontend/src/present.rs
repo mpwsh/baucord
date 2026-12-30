@@ -62,7 +62,7 @@ pub(crate) fn attach_screen(tx: ScreenTx) {
 /// Tell the screen thread whether a stream's picture can be seen:
 /// `None` for the whole app (a phone's background), a peer for its
 /// viewer window (minimized). Unseen frames are not decoded at all; a
-/// stream seen again asks for a keyframe (review P1-7). A blocking
+/// stream seen again asks for a keyframe. A blocking
 /// send: a lost "visible" would leave the picture frozen, and the
 /// screen thread drains its channel constantly.
 pub(crate) fn set_stream_visible(client_id: Option<u64>, visible: bool) {
@@ -421,7 +421,7 @@ mod tests {
     }
 
     /// iOS's decoder hands BGRA on; it becomes RGBA as it is written
-    /// into the picture the UI draws (review P2-43).
+    /// into the picture the UI draws.
     #[test]
     fn bgra_is_swapped_into_the_ui_buffer() {
         let pixels = [1u8, 2, 3, 0, 4, 5, 6, 0];
@@ -447,7 +447,7 @@ mod tests {
             video::yuv::BandPool::new(4).as_ref(),
         )
         .unwrap();
-        for px in out.chunks_exact(4) {
+        for px in out.as_chunks::<4>().0 {
             assert_eq!(px[3], 255);
             assert!(px[..3].iter().all(|&c| (120..=140).contains(&c)), "{px:?}");
         }

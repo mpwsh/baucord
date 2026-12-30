@@ -29,15 +29,7 @@ use crate::wire::{conv_json, hex, Action, Outbound};
 /// reads. The server then sends no camera, admin, inbox-preview,
 /// transcript or large-download traffic to a bot. `RECORDING` stays:
 /// the server records only rooms whose members can all show it.
-pub const BOT_FEATURES: u64 = features::CLIENT_1_1
-    & !(features::TELEMETRY
-        | features::CAMERA
-        | features::DM_PREVIEW
-        | features::TRANSCRIPTS
-        | features::LARGE_BLOBS
-        | features::ADMIN_PANEL
-        | features::ADMIN_FEED
-        | features::ADMIN_PAGES);
+pub const BOT_FEATURES: u64 = features::FLOOR;
 
 /// One Opus frame: 20 ms at 48 kHz.
 pub const VOICE_FRAME_SAMPLES: u32 = 960;
@@ -169,8 +161,8 @@ impl Session {
     }
 
     /// Drive the state machine: the driver's events, then every
-    /// control message it has. The caller has fed it datagrams and
-    /// timeouts for `now` already.
+    /// control message it has; the voices it is sent are dropped. The
+    /// caller has fed it datagrams and timeouts for `now` already.
     pub fn tick(&mut self, now: Instant) {
         if self.phase == Phase::Closed {
             return;
@@ -196,6 +188,12 @@ impl Session {
         }
         if self.phase == Phase::Closed {
             return;
+        }
+        // A bot does not listen, and is not shown deafened for it, so the
+        // server sends it the room's voices all the same. The driver
+        // keeps what nobody reads.
+        for lane in [Lane::Voice, Lane::SystemAudio] {
+            while self.driver.recv(self.server, lane).is_some() {}
         }
         for lane in [Lane::Control, Lane::Signal, Lane::Media] {
             while let Some(raw) = self.driver.recv(self.server, lane) {
@@ -253,7 +251,7 @@ impl Session {
         let was_up = self.phase == Phase::Admitted;
         self.phase = Phase::Closed;
         // A server stopping for a restart says so, and comes back: the
-        // gateway ended for good there, on every deploy (P1-28). A Hello
+        // gateway ended for good there, on every deploy. A Hello
         // lost on a bad link is closed as "no hello", also worth a retry.
         let comes_back = matches!(reason, DisconnectReason::ApplicationClosed { reason, .. }
             if reason == protocol::SERVER_RESTART_REASON || (!was_up && reason == "no hello"));
@@ -339,7 +337,7 @@ impl Session {
             Action::MarkRead { conv, id } => ClientMessage::MarkRead { conv, msg_id: id },
         };
         // Too long for one message: the bot hears why, and the log gets
-        // the size, not the text (P3-38).
+        // the size, not the text.
         let Some(encoded) = protocol::encode_client_message(&msg) else {
             warn!("an action of {} did not fit one message", msg.lane());
             return Err(format!(

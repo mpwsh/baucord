@@ -46,7 +46,7 @@ pub struct Block<'a> {
 /// The redundant blocks of one bundle, oldest first: at most
 /// [`MAX_BLOCKS`], so they live in the bundle itself. They were a `Vec`
 /// — an allocation per packet received, as the two lists [`encode`]
-/// built were per packet sent (review P3-21). Reads as a slice.
+/// built were per packet sent. Reads as a slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blocks<'a> {
     blocks: [Block<'a>; MAX_BLOCKS],
@@ -139,7 +139,12 @@ pub fn decode(payload: &[u8]) -> Option<Bundle<'_>> {
         }; MAX_BLOCKS],
         len: 0,
     };
-    for (i, h) in headers.chunks_exact(HEADER_BYTES_PER_BLOCK).enumerate() {
+    for (i, h) in headers
+        .as_chunks::<HEADER_BYTES_PER_BLOCK>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let ts_offset = u32::from(u16::from_be_bytes([h[0], h[1]]));
         let len = usize::from(u16::from_be_bytes([h[2], h[3]]));
         if body.len() < len || len == 0 {

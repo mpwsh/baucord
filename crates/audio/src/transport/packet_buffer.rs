@@ -170,7 +170,7 @@ pub struct PacketBuffer {
     /// The last decoded real frame was silence ([`SILENT_PEAK`]):
     /// continuing it is continuing nothing, so [`Self::comfort_noise`]
     /// does not run the decoder for it — it did, fifty times a second
-    /// for every peer sitting quiet in the room (review P2-34).
+    /// for every peer sitting quiet in the room.
     last_real_silent: bool,
     /// Decoded PCM for the current slot, consumed by `fill`.
     staging: [f32; MAX_FRAME],
@@ -200,7 +200,7 @@ impl PacketBuffer {
     /// Whether [`Self::push`] would accept a packet numbered `seq`: not
     /// behind the playhead, not held already. Asked before a RED
     /// bundle's redundant block is copied out — nearly every one is of
-    /// a packet that arrived (review P3-21).
+    /// a packet that arrived.
     #[must_use]
     pub fn wants(&self, seq: u32) -> bool {
         if self.started {
@@ -323,6 +323,15 @@ impl PacketBuffer {
         self.pos = 0;
     }
 
+    /// Whether a pause here has a noise floor to continue: the last real
+    /// frame was quiet, but not silence. The refreshes of a closed gate
+    /// or a silent microphone decode to silence and leave none, so
+    /// between two of them there is nothing to play.
+    #[must_use]
+    pub fn has_noise_floor(&self) -> bool {
+        self.started && self.last_real_quiet && !self.last_real_silent
+    }
+
     /// Comfort-noise continuation for a peer in a DTX pause.
     ///
     /// Opus DTX sends one refresh frame every 400 ms; between them the
@@ -336,8 +345,7 @@ impl PacketBuffer {
     /// applicable (the caller then contributes nothing) — which includes
     /// a last frame that was silence: there is no floor to continue.
     pub fn comfort_noise(&mut self, out: &mut [f32]) -> bool {
-        if !self.started || !self.last_real_quiet || self.last_real_silent || !self.slots.is_empty()
-        {
+        if !self.has_noise_floor() || !self.slots.is_empty() {
             return false;
         }
         let mut filled = 0;
@@ -352,6 +360,15 @@ impl PacketBuffer {
             filled += take;
         }
         true
+    }
+
+    /// The floor stopped (the refreshes no longer come): the half of its
+    /// last frame that no hop took is not something to play, and left
+    /// here it kept the buffer from ever being empty.
+    pub fn end_comfort_noise(&mut self) {
+        if self.slots.is_empty() {
+            self.pos = self.staged;
+        }
     }
 
     // ── Playout ─────────────────────────────────────────────────────
@@ -627,7 +644,7 @@ mod tests {
     /// Comfort noise continues a quiet floor — not silence: after a
     /// frame that decoded to nothing the decoder is not run at all,
     /// where it produced 20 ms of zeros fifty times a second for every
-    /// peer sitting quiet (review P2-34).
+    /// peer sitting quiet.
     #[test]
     fn comfort_noise_does_not_continue_silence() {
         let mut e = enc();

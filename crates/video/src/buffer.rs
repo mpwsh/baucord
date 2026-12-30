@@ -280,7 +280,7 @@ impl VideoJitterBuffer {
     /// still to resolve, the end of the request cooldown while a request
     /// waits. `None` while there is nothing to wait for — a new frame
     /// arriving is what changes that. The screen thread sleeps until
-    /// the earliest of these over its streams (review P1-7).
+    /// the earliest of these over its streams.
     #[must_use]
     pub fn next_due(&self, now: Instant) -> Option<Instant> {
         let release = match (self.next_seq, self.pending.front()) {
@@ -1223,10 +1223,7 @@ mod tests {
             let later = t0 + OFFSET_BUCKET * (OFFSET_BUCKETS as u32 + 1);
             buf.push(pkt_at(3, false, later, 3000));
             // Exactly zero by construction: nothing was late.
-            #[expect(clippy::float_cmp)]
-            {
-                assert_eq!(buf.playout.late_peak_ms(), 0.0);
-            }
+            assert_eq!(buf.playout.late_peak_ms(), 0.0);
         }
 
         #[test]
@@ -1269,10 +1266,7 @@ mod tests {
             let before = clock.unwrap_ts(u32::MAX - 5);
             let after = clock.unwrap_ts(10);
             // Sixteen ticks apart across the wrap: exact, no rounding.
-            #[expect(clippy::float_cmp)]
-            {
-                assert_eq!(after - before, 16.0);
-            }
+            assert_eq!(after - before, 16.0);
         }
 
         #[test]

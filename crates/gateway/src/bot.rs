@@ -139,10 +139,11 @@ impl Bot {
 
     /// A handle on the voice sink for another thread (a decoder's):
     /// [`Feeder::feed`] is [`Self::play`], [`Feeder::stop`] is
-    /// [`Self::stop_playing`], and every handle shares the one queue.
+    /// [`Self::stop_playing`], and every handle shares the one queue: a
+    /// stop through any of them cuts what all of them queued.
     #[must_use]
     pub fn voice(&self) -> Feeder {
-        self.feeder.another()
+        self.feeder.handle()
     }
 
     /// Play samples (f32, 48 kHz, mono, in `[-1, 1]`) in the voice

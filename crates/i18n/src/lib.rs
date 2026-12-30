@@ -123,7 +123,8 @@ fn build_bundle(locale: &Locale) -> Bundle {
         .unwrap_or_else(|_| LanguageIdentifier::default());
     let mut bundle = Bundle::new_concurrent(vec![langid]);
     // Fluent wraps placeables in Unicode bidi isolation marks by
-    // default; FLTK renders those as visible garbage, so keep them off.
+    // default: none of the languages here needs them, and a copied line
+    // would carry them along.
     bundle.set_use_isolating(false);
     match FluentResource::try_new(locale.ftl.to_owned()) {
         Ok(resource) => {

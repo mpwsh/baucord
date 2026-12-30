@@ -21,7 +21,7 @@ use crate::driver::{InboundDatagram, Transmit};
 /// Buffers offered per `recv` call: as many as the platform fills.
 /// Linux `recvmmsg` takes up to sixteen; macOS and Windows return
 /// **one** datagram per call regardless, and sixteen 64 KiB buffers
-/// there were a megabyte nothing ever wrote to (review P3-2).
+/// there were a megabyte nothing ever wrote to.
 const RECV_BATCH: usize = if quinn_udp::BATCH_SIZE < 16 {
     quinn_udp::BATCH_SIZE
 } else {
@@ -118,7 +118,7 @@ impl UdpIo {
             // On Linux and Android quinn-udp sends every packet with an
             // `IP_TOS` / `IPV6_TCLASS` control message carrying its ECN
             // bits, which replaces the socket's whole byte: the mark is
-            // set and never reaches the wire (P2-15). Said, not hidden.
+            // set and never reaches the wire. Said, not hidden.
             // Marking for real means sending `(dscp << 2) | ecn` from
             // quinn-udp's `prepare_msg`.
             let inert = cfg!(any(target_os = "linux", target_os = "android"));
@@ -151,8 +151,7 @@ impl UdpIo {
 
     /// Segments one transmit may carry with GSO (1 without). It can
     /// drop to 1 at any send: `quinn-udp` gives up on GSO when the
-    /// device refuses it, so a loop hands it to the driver every pass
-    /// (review P1-14).
+    /// device refuses it, so a loop hands it to the driver every pass.
     #[must_use]
     pub fn max_gso_segments(&self) -> usize {
         self.state.max_gso_segments()
@@ -207,8 +206,7 @@ impl UdpIo {
                     // Windows hands an ICMP "port unreachable" for an
                     // earlier send back as a failed receive: one per
                     // packet a peer that left was still sent. It is not
-                    // this socket's failure, and the batch goes on
-                    // (P2-55).
+                    // this socket's failure, and the batch goes on.
                     Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::ConnectionReset => {
                         continue;
                     }
@@ -286,7 +284,7 @@ impl UdpIo {
     /// kernel refusal is counted and swallowed.
     ///
     /// A device that refuses segmentation offload makes `quinn-udp`
-    /// halt GSO and report the failed batch as sent (review P1-14).
+    /// halt GSO and report the failed batch as sent.
     /// That batch, and any batch built before the driver learned the
     /// new segment count, goes out one datagram at a time instead.
     pub fn send(&mut self, t: &Transmit) {
@@ -414,7 +412,7 @@ fn wait_readable(socket: &UdpSocket, timeout: Duration) -> io::Result<bool> {
 }
 
 /// `WSAPoll` for `POLLRDNORM` (a datagram queued), the Winsock twin of
-/// `poll(2)` (review P1-1). Its timeout is whole milliseconds, rounded
+/// `poll(2)`. Its timeout is whole milliseconds, rounded
 /// up for the same reason as above; the voice engine's 1 ms timer
 /// resolution keeps it that precise while connected.
 #[cfg(windows)]

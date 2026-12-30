@@ -6,7 +6,7 @@ name: PR check
 #
 # It runs in a Debian 13 container with the distro's FFmpeg 7.1 and
 # PipeWire, which is the environment these exact commands were last run
-# in by hand (PRODUCTION-PLAN §8). It is a check, not a release build:
+# in by hand. It is a check, not a release build:
 # release.yml's ubuntu:22.04 container, static FFmpeg and glibc floor
 # are not reproduced here. Windows-only code is type-checked by a cross
 # check from Linux (`windows`); the phones' apps by `android` and
@@ -17,8 +17,7 @@ name: PR check
 # The release workflows call it (`workflow_call`) and publish nothing
 # until it passed: a tag is never checked by the push and pull-request
 # runs, and a push's run is cancelled by the next push, so a tag on a
-# commit whose check never finished released untested (review
-# 2026-10-27, P1-4). Called, it checks out the caller's commit, or the
+# commit whose check never finished released untested. Called, it checks out the caller's commit, or the
 # tag the caller was given (`ref`).
 on:
   pull_request:
@@ -49,11 +48,10 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
-  # ── Formatting: seconds ────────────────────────────────────────────
+  # ── Formatting and colours: seconds ────────────────────────────────
   # .rustfmt.toml uses options only the nightly rustfmt has, so this is
   # a nightly's `cargo fmt`, as on a developer's machine. A dated one:
-  # a rustfmt that changed overnight failed every open pull request
-  # (review 2026-10, P3-59). Move it on purpose, with a format commit.
+  # a rustfmt that changed overnight failed every open pull request. Move it on purpose, with a format commit.
   fmt:
     runs-on: ubuntu-24.04
     steps:
@@ -66,6 +64,11 @@ jobs:
           components: rustfmt
       - name: Format check
         run: cargo +nightly-2026-10-10 fmt --all -- --check
+      # Every pair of the interface's colours, in every theme and
+      # highlight, against what WCAG 2.2 asks of it. Here because it
+      # reads theme.slint and takes a second.
+      - name: Contrast of the interface's colours
+        run: python3 scripts/contrast.py
 
   # ── Everything else ────────────────────────────────────────────────
   check:
@@ -134,7 +137,7 @@ jobs:
         # The workspace's default members (every crate but the phone
         # hosts, `android` and `ios`, which build only for their
         # targets), all targets: the type-check, once — a separate
-        # `cargo check` ran the same compile again (P3-59). Warnings are
+        # `cargo check` ran the same compile again. Warnings are
         # reported; only what the workspace denies fails.
         run: cargo clippy --locked --all-targets
       - name: Check the desktop with the release feature set
@@ -152,17 +155,17 @@ jobs:
       - name: Tests of the app's state (no window)
         run: cargo test --locked -p frontend --lib
       - name: Tests of the vendored Linux camera binding
-        # Outside the workspace (`exclude`), so its tests ran nowhere
-        # (P3-23); its own resolution, as BAUCORD-PATCH.md says.
+        # Outside the workspace (`exclude`), so its tests ran nowhere; its own resolution, as BAUCORD-PATCH.md says.
         run: cargo test --manifest-path third_party/nokhwa-bindings-linux/Cargo.toml --lib
-      - name: Tests of the zips' server (no transcripts)
-        # The release zips build the server without `transcribe`; the
-        # step above tests the Docker image's build only.
-        run: cargo test --locked --no-fail-fast -p server --no-default-features
+      - name: Tests of the Docker image's server (with transcripts)
+        # The step above tests the server as the zips carry it.
+        run: |
+          cargo clippy --locked --all-targets -p server --features transcribe
+          cargo test --locked --no-fail-fast -p server --features transcribe
 
   # ── The chat pane's scrolling ──────────────────────────────────────
   # The real `ChatPane` driven frame by frame (ANDROID-SPEC D66): the
-  # checks the hand-run harness made, on every change (P3-59). Its own
+  # checks the hand-run harness made, on every change. Its own
   # workspace and lock file, with Slint's software renderer only.
   chat-scroll-sim:
     runs-on: ubuntu-24.04
@@ -189,6 +192,37 @@ jobs:
       - name: Run the checks
         run: cargo run --locked --manifest-path tools/chat-scroll-sim/Cargo.toml
 
+  # ── The keyboard, the names and the sizes ──────────────────────────
+  # The real window on every screen, at a desktop's and a phone's size:
+  # where Tab goes, ten tasks done with keys alone, that Escape steps
+  # out and the focus returns, that nothing is nameless or too small to
+  # press. Its own workspace and lock file, with Slint's software
+  # renderer only.
+  ui-harness:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev
+      - name: Read the pinned Rust toolchain
+        id: toolchain
+        run: |
+          echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ui-harness
+          workspaces: tools/ui-harness
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run the tests
+        run: cargo test --locked --no-fail-fast --manifest-path tools/ui-harness/Cargo.toml
+
   # ── The Android app, type-checked for Android ──────────────────────
   # The release build's NDK, SDK platform and cargo-ndk, and its exact
   # environment (android/app/build.gradle.kts, `cargoNdkEnvironment`),
@@ -214,13 +248,13 @@ jobs:
         with:
           packages: platform-tools
       - name: Install SDK packages
-        # The release's: NDK 29, the newest cmake (it brings ninja), and
+        # The release's: NDK 30, the newest cmake (it brings ninja), and
         # the platform Slint's build script compiles against.
         run: |
           set -eux
           yes | sdkmanager --licenses >/dev/null || true
           LIST=$(sdkmanager --list 2>/dev/null)
-          NDK=$(echo "$LIST" | grep -oE 'ndk;29\.[0-9.]+' | sort -V | tail -1)
+          NDK=$(echo "$LIST" | grep -oE 'ndk;30\.[0-9.]+' | sort -V | tail -1)
           BT=$(echo "$LIST"  | grep -oE 'build-tools;36\.[0-9.]+' | sort -V | tail -1)
           CM=$(echo "$LIST"  | grep -oE 'cmake;[0-9.]+' | sort -V | tail -1)
           sdkmanager "platforms;android-36" "$BT" "$NDK" "$CM"
@@ -342,11 +376,7 @@ jobs:
           echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=/usr/x86_64-w64-mingw32 -I/usr/x86_64-w64-mingw32/include" >> "$GITHUB_ENV"
       - name: Type-check and lint for Windows
         # The frontend is not here: Skia has no prebuilt for windows-gnu.
-        # The server without transcripts: ONNX Runtime has no prebuilt
-        # library for windows-gnu (the release builds it for MSVC).
         run: |
           cargo clippy --locked --target x86_64-pc-windows-gnu \
             -p protocol -p transport -p client \
-            -p app-core -p audio -p video -p keywatch
-          cargo clippy --locked --target x86_64-pc-windows-gnu \
-            -p server --no-default-features
+            -p app-core -p audio -p video -p keywatch -p server

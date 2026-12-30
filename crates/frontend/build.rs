@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::{env, fs};
 
 /// `Tr` properties `fill_tr` sets by hand, from per-platform messages
-/// (`audio-output-hint-android`): there is no message of their name.
+/// (`audio-output-hint-phone`): there is no message of their name.
 const BY_HAND: &[&str] = &["audio-output-hint"];
 
 fn main() {

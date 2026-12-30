@@ -14,6 +14,34 @@
 // Previews (`slint-viewer`) show these empty unless given data.
 
 export global Tr {
+    // Everywhere
+    in property <string> close;
+    in property <string> back;
+    in property <string> undo;
+    // The person menu, Moderate and the picture viewer
+    in property <string> volume-reset;
+    in property <string> staff-move-to;
+    in property <string> staff-change-role;
+    in property <string> moderation-reason-hint;
+    in property <string> image-previous;
+    in property <string> image-next;
+    // The call card, the connection line and Channel view
+    in property <string> not-in-a-call;
+    in property <string> camera-flip;
+    in property <string> is-muted;
+    in property <string> is-deafened;
+    in property <string> link-rtt;
+    in property <string> link-audio;
+    in property <string> link-rates;
+    in property <string> link-cpu;
+    in property <string> link-memory;
+    in property <string> stage-more-hint;
+    in property <string> view-call;
+    in property <string> dm-remove;
+    in property <string> watch-stream;
+    in property <string> channel-flag-temporary;
+    in property <string> channel-flag-password;
+
     // Connect view
     in property <string> app-tagline;
     in property <string> nickname;
@@ -22,53 +50,53 @@ export global Tr {
     in property <string> connect;
     in property <string> settings;
     in property <string> quit;
-    // Quitting with unsaved Settings changes
-    in property <string> quit-unsaved-title;
-    in property <string> quit-unsaved-body;
-    in property <string> quit-unsaved-save;
-    in property <string> quit-unsaved-discard;
 
     // Sidebar
     in property <string> voice-header;
     in property <string> lobby-banner;
     in property <string> drop-to-send;
     in property <string> lobby-mic-hint;
-    in property <string> invite-button;
     // Invite dialog
-    in property <string> invite-dialog-title;
+    in property <string> invite-people;
     in property <string> invite-role;
     in property <string> invite-expiry;
     in property <string> invite-uses-label;
     in property <string> invite-create;
     in property <string> invite-copy;
-    in property <string> invite-close;
-    in property <string> file-save;
+    in property <string> save;
     in property <string> file-open;
     in property <string> file-save-again;
     in property <string> file-cancel;
     // Admin panel
     in property <string> admin-title;
-    in property <string> admin-button;
     in property <string> admin-refresh;
-    in property <string> admin-loading;
-    in property <string> admin-none;
+    in property <string> loading;
+    in property <string> admin-users-none;
+    in property <string> admin-roles-none;
+    in property <string> admin-restrictions-none;
+    in property <string> admin-invites-none;
+    in property <string> admin-channels-none;
+    in property <string> admin-files-none;
+    in property <string> admin-audit-none;
+    in property <string> admin-reports-none-handled;
 
     in property <string> admin-users;
     in property <string> admin-users-lead;
-    in property <string> admin-reason;
-    in property <string> admin-reason-placeholder;
     in property <string> admin-ban;
     in property <string> admin-set-role;
     in property <string> admin-actions;
     in property <string> admin-roles;
     in property <string> admin-roles-lead;
-    in property <string> admin-holders;
     in property <string> admin-builtin;
     in property <string> admin-edit;
     in property <string> admin-delete;
     in property <string> admin-role-new;
     in property <string> admin-role-editing;
-    in property <string> admin-role-name;
+    in property <string> admin-role-name-placeholder;
+    in property <string> admin-role-permissions;
+    in property <string> admin-roles-back;
+    in property <string> role-icon-none;
+    in property <string> role-color-none;
     in property <string> admin-role-name-hint;
     in property <string> admin-role-rank-hint;
     in property <string> admin-role-save;
@@ -79,13 +107,9 @@ export global Tr {
     in property <string> admin-invites-lead;
     in property <string> admin-revoke;
     in property <string> admin-revoked;
-    in property <string> admin-channels;
     in property <string> admin-channels-lead;
-    in property <string> admin-members;
     in property <string> admin-config-owned;
-    in property <string> admin-files;
     in property <string> admin-files-lead;
-    in property <string> admin-refs;
     in property <string> admin-audit;
     in property <string> admin-audit-lead;
     in property <string> admin-audit-more;
@@ -94,17 +118,13 @@ export global Tr {
     in property <string> admin-reports-lead;
     in property <string> admin-reports-show-resolved;
     in property <string> admin-reports-none;
-    in property <string> admin-reports-by;
-    in property <string> admin-reports-by-gone;
+    in property <string> confirm-delete-message;
     in property <string> admin-reports-resolve;
-    in property <string> admin-reports-delete-message;
-    in property <string> admin-server;
     in property <string> admin-server-lead;
     in property <string> admin-stat-version;
     in property <string> admin-stat-uptime;
     in property <string> admin-stat-online;
     in property <string> admin-stat-users;
-    in property <string> admin-stat-messages;
     in property <string> admin-stat-blobs;
     in property <string> admin-stat-persistence;
     in property <string> admin-stat-queue;
@@ -116,8 +136,6 @@ export global Tr {
     in property <string> admin-col-what;
     in property <string> admin-col-target;
     in property <string> admin-col-detail;
-    in property <string> file-uploading-pct;
-    in property <string> file-downloading-pct;
     in property <string> invite-share-hint;
     in property <string> invite-expiry-note;
     in property <string> mute;
@@ -131,7 +149,6 @@ export global Tr {
     in property <string> live;
     // A sharer's tile while we watch their stream, and the badges' tips.
     in property <string> tile-watching;
-    in property <string> tile-watch-tip;
     in property <string> tile-watching-tip;
 
     // Per-user popover (the menu strings live in the host: app-core's
@@ -139,25 +156,20 @@ export global Tr {
 
     // Moderation dialog
     in property <string> moderation-duration;
-    in property <string> moderation-reason;
-    in property <string> moderation-reason-placeholder;
+    in property <string> optional;
     // Settings → Licenses (1.2)
     in property <string> tab-licenses;
     in property <string> licenses-title;
     in property <string> licenses-lead;
     // The connect card's terms line (1.2): the lead-in, then the link.
-    in property <string> terms-notice;
     in property <string> terms-link;
     // Report dialog (1.2)
     in property <string> report-hint;
-    in property <string> report-reason;
+    in property <string> reason;
     in property <string> report-reason-placeholder;
     in property <string> report-note;
-    in property <string> report-note-placeholder;
     in property <string> report-also-block;
     in property <string> report-also-block-hint;
-    in property <string> report-send;
-    in property <string> server-not-persistent-note;
 
     // Chat
     in property <string> send;
@@ -167,9 +179,7 @@ export global Tr {
     in property <string> channel-password-title;
     in property <string> channel-join;
     in property <string> channel-new;
-    in property <string> channel-name;
     in property <string> channel-name-placeholder;
-    in property <string> channel-password-placeholder;
     in property <string> channel-limit;
     in property <string> channel-limit-placeholder;
     in property <string> channel-afk;
@@ -179,44 +189,46 @@ export global Tr {
     in property <string> channel-members-only;
     in property <string> channel-members-only-hint;
     in property <string> channel-create;
-    in property <string> channel-save;
     in property <string> channel-not-persistent-note;
     in property <string> share-visibility;
     in property <string> share-channel-only;
     in property <string> share-everyone;
     in property <string> chat-emoji-tooltip;
+    in property <string> chat-emoji;
     in property <string> chat-attach-tooltip;
-    in property <string> chat-clear-tooltip;
+    in property <string> chat-clear;
+    in property <string> chat-clear-hint;
     in property <string> image-preview-title;
     in property <string> menu-save-image;
     in property <string> menu-copy-image;
     in property <string> chat-edited-mark;
     in property <string> chat-deleted-placeholder;
     in property <string> chat-editing;
+    in property <string> chat-edit-cancel;
+    in property <string> chat-placeholder;
+    in property <string> chat-newest;
+    in property <string> chat-show-more;
+    in property <string> chat-show-less;
+    in property <string> menu-open-image;
     in property <string> chat-load-earlier;
-    in property <string> chat-loading;
     in property <string> banner-not-persistent;
     // Direct messages
-    in property <string> dm-general;
     // 1.5: recording, the places, Channel view, the inbox
     in property <string> rec-label;
+    in property <string> recording-not-in-it;
     in property <string> recording-stop;
     in property <string> recording-start;
-    in property <string> view-list;
+    in property <string> channels;
     in property <string> view-stage;
     in property <string> view-stage-none;
-    in property <string> chat-hide;
-    in property <string> view-chat;
-    in property <string> view-dms;
-    in property <string> stage-back;
+    in property <string> chat;
+    in property <string> messages;
     in property <string> stage-empty;
     in property <string> inbox-search;
-    in property <string> inbox-back;
-    in property <string> in-a-call;
     in property <string> dm-pick;
-    in property <string> tab-camera;
+    in property <string> camera;
     in property <string> camera-lead;
-    in property <string> camera-device;
+    in property <string> camera-preview-header;
     in property <string> camera-none;
     in property <string> camera-starting;
     in property <string> camera-preview-hint;
@@ -224,17 +236,15 @@ export global Tr {
     in property <string> camera-preview-stop;
     in property <string> camera-mirror;
     in property <string> camera-mirror-hint;
-    in property <string> camera-quality;
     in property <string> camera-quality-hint;
     in property <string> camera-on;
     in property <string> camera-off;
     in property <string> dm-list-empty;
     in property <string> dm-direct-message;
     in property <string> dm-note-memory;
-    in property <string> chat-placeholder-dm;
 
     // Screen share dialog
-    in property <string> monitor;
+    in property <string> share-screen-source;
     in property <string> quality;
     in property <string> start-sharing;
 
@@ -248,27 +258,33 @@ export global Tr {
     in property <string> viewer-camera-show;
     in property <string> viewer-rotate;
     in property <string> viewer-unrotate;
-    in property <string> viewer-mic-mute;
-    in property <string> viewer-mic-unmute;
     in property <string> viewer-stream-mute;
     in property <string> viewer-stream-unmute;
+    in property <string> viewer-stream-volume;
+    in property <string> viewer-camera-move;
+    in property <string> viewer-camera-resize;
+    in property <string> viewer-zoom-reset;
 
     // Settings
-    in property <string> settings-title;
     in property <string> tab-profile;
     in property <string> tab-general;
+    in property <string> tab-appearance;
+    in property <string> appearance-lead;
+    in property <string> theme;
+    in property <string> highlight;
+    in property <string> highlight-hint;
     in property <string> tab-audio;
+    in property <string> tab-sounds;
+    in property <string> audio-devices-header;
     in property <string> tab-keyboard;
     in property <string> tab-servers;
     in property <string> tab-credits;
+    in property <string> credits-super-testers;
+    in property <string> credits-beta-testers;
     in property <string> tab-about;
+    in property <string> about-header;
     in property <string> about-open-config;
-    in property <string> save-and-close;
-    in property <string> settings-close;
-    in property <string> latency-unit;
     in property <string> reset-defaults;
-    in property <string> reset-confirm-body;
-    in property <string> reset-confirm;
     in property <string> chat-empty-title;
     in property <string> chat-empty-general;
     // General's activity toggle (1.2)
@@ -279,13 +295,15 @@ export global Tr {
     in property <string> chat-empty-dm;
     in property <string> language;
     in property <string> language-note;
-    in property <string> settings-server;
-    in property <string> server-name;
+    in property <string> server;
+    in property <string> name;
     in property <string> server-ip;
     in property <string> server-port;
     in property <string> server-default;
+    in property <string> server-make-default;
+    in property <string> server-editor-header;
     in property <string> server-add;
-    in property <string> server-remove;
+    in property <string> remove;
     in property <string> server-manage;
     in property <string> server-invite-note;
     in property <string> server-fingerprint;
@@ -294,13 +312,12 @@ export global Tr {
     in property <string> identity-export;
     in property <string> identity-import;
     in property <string> identity-regenerate;
-    in property <string> identity-undo;
     // Blocked people and deleting the account (1.2, per server)
     in property <string> blocked-header;
     in property <string> blocked-not-connected;
     in property <string> blocked-lead;
     in property <string> blocked-none;
-    in property <string> unblock;
+    in property <string> menu-unblock;
     in property <string> account-delete-header;
     in property <string> account-delete-note;
     in property <string> account-delete;
@@ -309,27 +326,27 @@ export global Tr {
     in property <string> profile-no-name;
     in property <string> profile-nickname-hint;
     in property <string> profile-name-color;
+    in property <string> name-color-default;
     in property <string> profile-name-style;
     in property <string> profile-avatar-choose;
     in property <string> profile-avatar-remove;
     in property <string> general-lead;
     in property <string> text-size;
-    in property <string> text-size-hint;
     in property <string> tab-debug;
     in property <string> debug-lead;
     in property <string> debug-log-header;
     in property <string> debug-send-log;
     in property <string> debug-copy-log;
     in property <string> debug-clear-log;
-    in property <string> debug-clear-log-confirm;
+    in property <string> debug-cleared;
     in property <string> debug-send-hint;
     in property <string> debug-tail-label;
     in property <string> debug-tail-empty;
     in property <string> debug-no-log-file;
     in property <string> log-level;
     in property <string> log-level-hint;
-    in property <string> sounds-header;
     in property <string> sounds-lead;
+    in property <string> sounds-events-header;
     in property <string> sounds-share-started;
     in property <string> sounds-viewer-joined;
     in property <string> sounds-viewer-joined-hint;
@@ -352,13 +369,14 @@ export global Tr {
     in property <string> startup-minimized;
     in property <string> startup-minimized-hint;
     in property <string> startup-check-updates;
-    in property <string> chat-header;
     in property <string> chat-show-timestamps;
     in property <string> chat-compact-rows;
     in property <string> chat-image-size;
     in property <string> chat-image-size-hint;
     in property <string> privacy-header;
     in property <string> privacy-note;
+    in property <string> privacy-more;
+    in property <string> privacy-detail;
     in property <string> telemetry-send;
     in property <string> telemetry-send-hint;
     in property <string> audio-aec;
@@ -366,11 +384,7 @@ export global Tr {
     in property <string> aec-lowering;
     in property <string> aec-lowering-fix;
     in property <string> audio-transmission;
-    in property <string> audio-vad-hint;
-    in property <string> audio-ptt-hint;
-    in property <string> audio-ptt-unbound;
-    in property <string> files-header;
-    in property <string> about-config-file;
+    in property <string> files;
     in property <string> files-note;
     in property <string> servers-lead;
     in property <string> audio-lead;
@@ -383,12 +397,11 @@ export global Tr {
     in property <string> audio-input-header;
     in property <string> audio-capture-level;
     in property <string> audio-input-gain;
-    in property <string> audio-input-sensitivity;
     in property <string> audio-gate-hint;
     in property <string> audio-test-mic;
     in property <string> audio-stop-testing;
     in property <string> audio-output-header;
-    in property <string> audio-master-volume;
+    in property <string> volume;
     in property <string> keybinds-hint;
     in property <string> keybinds-access;
     in property <string> keybinds-access-ask;
@@ -397,7 +410,6 @@ export global Tr {
 
     // Startup / update flow
     in property <string> update-now;
-    in property <string> update-skip;
     in property <string> update-not-now;
     in property <string> update-continue;
     in property <string> update-install-restart;
@@ -406,7 +418,7 @@ export global Tr {
     // Settings → Stream (desktop only, 1.4.0)
     in property <string> tab-stream;
     in property <string> stream-lead;
-    in property <string> stream-picture-header;
+    in property <string> stream-video-header;
     in property <string> stream-resolution;
     in property <string> stream-frame-rate;
     in property <string> stream-quality-hint;

@@ -47,7 +47,7 @@ pub fn configure() {
     };
     // Mixed with other apps until a call: the voice engine sets the
     // session again with each plan (`audio::native::avsession`), and
-    // only a call stops other apps' audio (review 2026-10, P1-7).
+    // only a call stops other apps' audio.
     let options = AVAudioSessionCategoryOptions::DefaultToSpeaker
         | AVAudioSessionCategoryOptions::AllowBluetoothHFP
         | AVAudioSessionCategoryOptions::AllowBluetoothA2DP

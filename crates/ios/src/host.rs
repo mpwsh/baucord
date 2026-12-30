@@ -1,5 +1,5 @@
 //! The frontend's file and link hooks on iOS (`frontend::host::Hooks`;
-//! IOS-SPEC.md §10, §14 D31) — Android's `host.rs`, with `UIKit`'s
+//! IOS-SPEC.md §10, D31) — Android's `host.rs`, with `UIKit`'s
 //! pickers in place of the Java ones, all in Rust through `objc2`:
 //!
 //! - **Attach** (`pick_file`): an action sheet asks *Photos* or
@@ -96,6 +96,10 @@ struct IosHost {
 }
 
 impl Hooks for IosHost {
+    fn reduced_motion(&self) -> bool {
+        objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
+    }
+
     fn pick_file(&self, mime: &str, max_bytes: u64, on_pick: OnPick) {
         if PICK.begin(on_pick).is_err() {
             frontend::host::pick_failed(String::new(), "busy".to_string());
@@ -133,13 +137,13 @@ impl Hooks for IosHost {
         Ok(Saved {
             target,
             // What the Files app shows: On My iPhone › baucord › Downloads.
-            shown: format!("{} › baucord › Downloads › {file}", t!("pick-from-files")),
+            shown: format!("{} › baucord › Downloads › {file}", t!("files")),
         })
     }
 
     /// A recording, moved (or copied a piece at a time) into the
     /// app's Downloads: read whole it was 346 MB of memory per recorded
-    /// hour (P1-27).
+    /// hour.
     fn save_download_path(&self, name: &str, _mime: &str, from: &Path) -> Result<Saved, String> {
         let dir = self
             .documents
@@ -162,7 +166,7 @@ impl Hooks for IosHost {
         log::info!("saved {}", target.display());
         Ok(Saved {
             target,
-            shown: format!("{} › baucord › Downloads › {file}", t!("pick-from-files")),
+            shown: format!("{} › baucord › Downloads › {file}", t!("files")),
         })
     }
 
@@ -215,7 +219,7 @@ impl Hooks for IosHost {
     }
 
     /// While a stream is watched the idle timer is off, so the screen
-    /// neither dims nor locks (spec §14 D45). iOS applies it only while
+    /// neither dims nor locks (IOS-SPEC.md D45). iOS applies it only while
     /// the app is in front: leaving the app lets the phone sleep.
     fn keep_screen_on(&self, on: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -223,6 +227,11 @@ impl Hooks for IosHost {
             return;
         };
         UIApplication::sharedApplication(mtm).setIdleTimerDisabled(on);
+    }
+
+    /// iOS asks once, at the first use, and remembers the answer.
+    fn ask_camera(&self, then: frontend::host::OnAnswer) {
+        client::camera::ask_access(then);
     }
 
     /// The general pasteboard, as Slint's own text fields use it.
@@ -270,8 +279,8 @@ fn ask_where(mtm: MainThreadMarker, images_only: bool, max_bytes: u64) {
     let cancelled = RcBlock::new(|_: NonNull<UIAlertAction>| cancel(""));
     for (title, style, handler) in [
         (t!("pick-from-photos"), UIAlertActionStyle::Default, &photos),
-        (t!("pick-from-files"), UIAlertActionStyle::Default, &files),
-        (t!("file-cancel"), UIAlertActionStyle::Cancel, &cancelled),
+        (t!("files"), UIAlertActionStyle::Default, &files),
+        (t!("cancel"), UIAlertActionStyle::Cancel, &cancelled),
     ] {
         let action = UIAlertAction::actionWithTitle_style_handler(
             Some(&NSString::from_str(&title)),

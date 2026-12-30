@@ -79,7 +79,8 @@ impl Denoiser {
 impl AudioProcessor for Denoiser {
     fn process(&mut self, samples: &mut [f32], ctx: &mut FrameContext) {
         let mut vad = 0.0f32;
-        for block in samples.chunks_exact_mut(DenoiseState::FRAME_SIZE) {
+        let (blocks, _) = samples.as_chunks_mut::<{ DenoiseState::FRAME_SIZE }>();
+        for block in blocks {
             vad = vad.max(self.process_block(block));
         }
         ctx.rnnoise_vad_prob = vad;

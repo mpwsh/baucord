@@ -351,8 +351,7 @@ else
 fi
 echo "  make sure the firewall allows udp/$MEDIA_PORT (nothing else is needed: no TCP, no TLS certificate)"
 # The monitor's first sample is a baseline; its first data row comes one
-# interval later. Until 1.2.1 it never wrote one, silently (review
-# P1-21). Not fatal: the relay works without it.
+# interval later. Until 1.2.1 it never wrote one, silently. Not fatal: the relay works without it.
 monitor_row=""
 for _ in $(seq 1 $((2 * MONITOR_INTERVAL + 5))); do
   [[ -f "$MONITOR_LOG" ]] && (($(wc -l <"$MONITOR_LOG") < monitor_lines)) && monitor_lines=0 # rotated

@@ -1,0 +1,526 @@
+// page.slint — Settings and Admin's shared shape: the section list where
+// the channel list is, the open section where the pane is. Narrow, one
+// at a time: the list, then a section over it, with Back.
+//
+// The page draws its content itself, as a sibling after the shell and at
+// its `content-*` rectangle, under `if shell.content-shown`.
+
+import { ScrollView } from "std-widgets.slint";
+import { Icon, IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { FocusRing, Pressable, RovingList } from "kit/pressable.slint";
+import { Btn, BtnKind, ToolIcon } from "kit/buttons.slint";
+import { Field, Picker, Slider, Switch } from "kit/inputs.slint";
+import { GroupHeader, ListRow, SettingRow } from "kit/list.slint";
+import { Glyph, Spinner } from "kit/marks.slint";
+import { ViewHeader } from "kit/header.slint";
+
+/// One row of the section list.
+export struct PageEntry {
+    id: int,
+    icon: Icon,
+    text: string,
+    /// Starts a group with these words over it.
+    group: string,
+    /// Starts one with room alone.
+    apart: bool,
+    /// Takes something away, rather than opening a section.
+    negative: bool,
+}
+
+/// The sections, as one Tab stop.
+component SectionList inherits RovingList {
+    in property <[PageEntry]> entries;
+    /// Which of them are listed, by place; none given, all are.
+    in property <[int]> listed;
+    in property <int> chosen;
+    /// Each row opens a page: no row is the chosen one.
+    in property <bool> drill;
+    callback picked(id: int);
+    pure function at(i: int) -> PageEntry {
+        return root.listed.length > 0 ? root.entries[root.listed[i]] : root.entries[i];
+    }
+    count: root.listed.length > 0 ? root.listed.length : root.entries.length;
+    name: root.at(root.current).text;
+    activated(i) => { root.picked(root.at(i).id); }
+    function show(y: length, h: length) {
+        if (y < 0px) {
+            scroll.content-y -= y - Theme.gap-sm;
+        } else if (y + h > scroll.visible-height) {
+            scroll.content-y -= y + h - scroll.visible-height + Theme.gap-sm;
+        }
+    }
+    scroll := ScrollView {
+        mouse-drag-pan-enabled: Theme.touch;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            padding: Theme.gap-sm;
+            alignment: start;
+            for i in root.count : VerticalLayout {
+                property <PageEntry> e: root.at(i);
+                if e.group != "" : GroupHeader { text: e.group; }
+                if e.apart : Rectangle { height: Theme.gap-xl; }
+                ListRow {
+                    property <bool> open: e.id == root.chosen;
+                    property <bool> here: self.ringed;
+                    text: e.text;
+                    has-icon: true;
+                    icon: e.icon;
+                    chosen: !root.drill && self.open;
+                    drill: root.drill && !e.negative;
+                    negative: e.negative;
+                    tab-stop: false;
+                    ringed: root.active && root.current == i;
+                    // The arrows start from the section that is open.
+                    init => { if (self.open) { root.current = i; } }
+                    changed open => { if (self.open) { root.current = i; } }
+                    changed here => {
+                        if (self.here) {
+                            root.show(self.absolute-position.y - scroll.absolute-position.y, self.height);
+                        }
+                    }
+                    clicked => {
+                        root.current = i;
+                        root.picked(e.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component PageShell inherits Rectangle {
+    /// The page: "Settings".
+    in property <string> name;
+    in property <[PageEntry]> entries;
+    /// Which of them are listed, by place; none given, all are.
+    in property <[int]> listed;
+    in property <int> chosen;
+    in property <bool> narrow: false;
+    /// Narrow only: a section is showing, not the list.
+    in property <bool> section-open: false;
+    /// The rail stands beside the page and leads out of it. Without it
+    /// the list has a Back of its own.
+    in property <bool> rail: false;
+    /// The page reaches the window's right edge, its left edge: room for
+    /// the window's own buttons.
+    in property <bool> ends-window: true;
+    in property <bool> starts-window: true;
+
+    /// The open section, and what it is about in one line.
+    in property <string> title;
+    in property <string> lead;
+    /// The section shows something of its own over its first view: Back
+    /// at every width, by this name.
+    in property <bool> deeper: false;
+    in property <string> deeper-back;
+    /// The section's one action, or a spinner in its place.
+    in property <bool> has-action: false;
+    in property <Icon> action-icon;
+    in property <string> action-name;
+    in property <bool> busy: false;
+    in property <string> busy-name;
+    callback action();
+    callback picked(id: int);
+    callback back();
+
+    out property <bool> content-shown: !root.narrow || root.section-open;
+    property <length> side: root.narrow ? 0px : Math.min(Theme.side-w, root.width * 0.42);
+    out property <length> content-x: root.side;
+    out property <length> content-y: Theme.header-h;
+    out property <length> content-width: root.width - root.side;
+    out property <length> content-height: root.height - Theme.header-h;
+
+    // The lead stands beside the title where all of it fits there, and
+    // is the section's first line where it does not.
+    lead-width := Text { visible: false; text: root.lead; font-size: Theme.small; }
+    title-width := Text { visible: false; text: root.title; font-size: Theme.large; font-weight: Theme.semibold; }
+    property <bool> lead-beside: !Theme.touch
+        && lead-width.preferred-width + title-width.preferred-width + 260px < root.content-width;
+    out property <string> lead-under: root.lead-beside ? "" : root.lead;
+
+    /// The keyboard to the section list; to the section where that is all
+    /// there is.
+    public function take-focus() {
+        if (list.visible) { list.focus(); } else { rest.focus(); }
+    }
+    changed section-open => { root.take-focus(); }
+    // A button that goes away with what it did leaves the keyboard to
+    // the page.
+    property <int> left: FocusRing.left-tick;
+    changed left => { root.take-focus(); }
+
+    // Holds the keyboard while nothing inside does: the host's Back and
+    // Escape are read around the page, and Tab goes on from here.
+    rest := FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+    if !root.narrow || !root.section-open : ViewHeader {
+        x: 0;
+        y: 0;
+        width: root.narrow ? root.width : root.side;
+        title: root.name;
+        can-go-back: !root.rail;
+        back-name: Tr.back;
+        starts-window: root.starts-window;
+        ends-window: root.narrow && root.ends-window;
+        back => { root.back(); }
+    }
+    list := SectionList {
+        visible: !root.narrow || !root.section-open;
+        x: 0;
+        y: Theme.header-h;
+        width: root.narrow ? root.width : root.side;
+        height: root.content-height;
+        entries: root.entries;
+        listed: root.listed;
+        chosen: root.chosen;
+        drill: root.narrow;
+        picked(id) => { root.picked(id); }
+    }
+    if !root.narrow : Rectangle {
+        x: root.side - 1px;
+        width: 1px;
+        background: Theme.rule;
+    }
+    if root.content-shown : ViewHeader {
+        x: root.side;
+        y: 0;
+        width: root.content-width;
+        title: root.title;
+        context: root.lead-beside ? root.lead : "";
+        can-go-back: root.narrow || root.deeper;
+        back-name: root.deeper ? root.deeper-back : Tr.back;
+        starts-window: root.narrow && root.starts-window;
+        ends-window: root.ends-window;
+        back => { root.back(); }
+        if root.has-action && !root.busy : ToolIcon {
+            icon: root.action-icon;
+            name: root.action-name;
+            tip-below: true;
+            clicked => { root.action(); }
+        }
+        if root.has-action && root.busy : Rectangle {
+            width: Theme.control-h;
+            accessible-role: progress-indicator;
+            accessible-label: root.busy-name;
+            Spinner { }
+        }
+    }
+}
+
+/// A section that scrolls as a whole. What the keyboard moves to is
+/// brought into view.
+export component PageScroll inherits ScrollView {
+    /// The measure: past it a control is too far from its words.
+    in property <length> measure: 560px;
+    property <int> moved: FocusRing.moved;
+    changed moved => {
+        if (FocusRing.x >= root.absolute-position.x && FocusRing.x < root.absolute-position.x + root.width) {
+            root.show(FocusRing.y - root.absolute-position.y, FocusRing.h);
+        }
+    }
+    function show(y: length, h: length) {
+        if (y < Theme.gap-sm) {
+            root.content-y = Math.min(0px, root.content-y - y + Theme.gap-xl);
+        } else if (y + h > root.visible-height - Theme.gap-sm) {
+            root.content-y = Math.max(root.visible-height - root.content-height,
+                root.content-y - (y + h - root.visible-height + Theme.gap-xl));
+        }
+    }
+    mouse-drag-pan-enabled: Theme.touch;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+    content-height: inner.preferred-height;
+    // As wide as the view whatever is in it: a long word cannot push the
+    // controls out of sight.
+    inner := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.visible-width;
+        padding: Theme.margin;
+        padding-bottom: Theme.gap-2xl;
+        // Taller than the form, a page would share the difference out
+        // among its rows.
+        alignment: start;
+        HorizontalLayout {
+            VerticalLayout {
+                max-width: root.measure;
+                horizontal-stretch: 100;
+                @children
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+/// What a section is about, where the header had no room for it.
+export component Lead inherits Text {
+    color: Theme.text-dim;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+export component Note inherits Text {
+    color: Theme.text-faint;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+/// What the last action on the page came to.
+export component Told inherits Text {
+    color: Theme.text-dim;
+    font-size: Theme.small;
+    wrap: word-wrap;
+    accessible-role: AccessibleRole.text;
+}
+
+/// What was refused, and why.
+export component Problem inherits HorizontalLayout {
+    in property <string> text;
+    spacing: Theme.gap-xs;
+    Glyph {
+        icon: IconSet.CircleAlert;
+        size: Theme.icon-sm;
+        stroke: Theme.danger;
+    }
+    Text {
+        text: root.text;
+        color: Theme.danger;
+        font-size: Theme.small;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+/// A long list as one Tab stop. The `ListView` inside it, which fills it
+/// and builds only the rows in view, is the caller's: the compiler looks
+/// for the `for` right under a `ListView`. Its three lengths come in here.
+export component RowList inherits RovingList {
+    in-out property <length> pos;
+    in property <length> view;
+    in property <length> total;
+    /// Bumped to give the keyboard back to the list.
+    in property <int> tick;
+    changed tick => { self.focus(); }
+    property <length> each: root.total / Math.max(1, root.count);
+    // Where a row was last seen for certain, in the content. From there
+    // the next one is where it says; the rest are guessed by the rows'
+    // average height.
+    property <int> seen: -1;
+    property <length> seen-y;
+    property <length> seen-h;
+    changed count => {
+        self.seen = -1;
+        self.seen-y = 0px;
+        self.seen-h = 0px;
+        if (root.current >= root.count) { root.current = Math.max(0, root.count - 1); }
+    }
+    function top-of(i: int) -> length {
+        return i > root.seen ? root.seen-y + root.seen-h + (i - root.seen - 1) * root.each
+            : root.seen-y - (root.seen - i) * root.each;
+    }
+    function bring(top: length, h: length) {
+        if (top + root.pos < 0px || h > root.view) {
+            root.pos = Math.min(0px, -top);
+        } else if (top + h + root.pos > root.view) {
+            root.pos = root.view - top - h;
+        }
+    }
+    /// The ring moved, and its row has not said where it is yet.
+    property <bool> wanted: false;
+    // A row out of sight does not exist yet: go where it should be, and
+    // the row itself says where it is (`reached`).
+    reveal(i) => {
+        root.wanted = true;
+        root.bring(root.top-of(i), root.each);
+    }
+    /// The current row is at `y` in the window, `h` tall. Brought into
+    /// view once per step of the ring: a wheel may then take it away.
+    public function reached(y: length, h: length) {
+        root.seen = root.current;
+        root.seen-y = y - root.absolute-position.y - root.pos;
+        root.seen-h = h;
+        if (root.wanted) {
+            root.wanted = false;
+            root.bring(root.seen-y, h);
+        }
+    }
+    /// A control in a row was used: the row may go with what it did, and
+    /// the keyboard must not go with the row.
+    public function hold() { root.focus(); }
+}
+
+/// A standing warning, and the one thing to do about it. As tall as its
+/// words, which wrap.
+export component Warning inherits Rectangle {
+    in property <Icon> icon;
+    in property <string> text;
+    in property <string> action;
+    callback clicked();
+    height: body.preferred-height;
+    border-radius: Theme.radius-md;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.caution;
+    body := VerticalLayout {
+        x: 0;
+        width: root.width;
+        padding: Theme.gap-md;
+        spacing: Theme.gap-md;
+        HorizontalLayout {
+            spacing: Theme.gap-md;
+            Glyph { icon: root.icon; stroke: Theme.caution; }
+            Text {
+                text: root.text;
+                color: Theme.text;
+                font-size: Theme.small;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+        if root.action != "" : HorizontalLayout {
+            alignment: start;
+            Btn {
+                width: Math.min(self.preferred-width, root.width - 2 * Theme.gap-md);
+                text: root.action;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}
+
+// ── A setting per kind of control ───────────────────────────────────────
+
+/// On or off, at once. The words are part of the target.
+export component SwitchRow inherits Rectangle {
+    in property <string> text;
+    in property <string> help;
+    in property <bool> enabled: true;
+    in-out property <bool> checked <=> knob.checked;
+    callback toggled(on: bool);
+    height: row.height;
+    face := Pressable {
+        // The switch is the control; this is its words' share of the
+        // target, and says nothing of its own.
+        x: -Theme.gap-sm;
+        width: root.width + 2 * Theme.gap-sm;
+        height: root.height;
+        enabled: root.enabled;
+        tab-stop: false;
+        accessible-role: none;
+        border-radius: Theme.radius-md;
+        background: face.hovered ? Theme.hover : transparent;
+        clicked => { knob.clicked(); }
+    }
+    row := SettingRow {
+        width: root.width;
+        text: root.text;
+        help: root.help;
+        opacity: root.enabled ? 1 : 0.4;
+        control-width: knob.width;
+        knob := Switch {
+            name: root.text;
+            description: root.help;
+            enabled: root.enabled;
+            toggled(on) => { root.toggled(on); }
+        }
+    }
+}
+
+/// One of a list.
+export component PickerRow inherits SettingRow {
+    in property <[string]> options;
+    in-out property <int> current <=> pick.current;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    callback selected(index: int);
+    stacked: root.width < 460px * Theme.scale;
+    pick := Picker {
+        width: root.stacked ? root.width : root.control-width;
+        name: root.text;
+        description: root.help;
+        options: root.options;
+        placeholder: root.placeholder;
+        enabled: root.enabled;
+        selected(i) => { root.selected(i); }
+    }
+}
+
+/// A value in a range. `shown` is the value in words, in a width of its
+/// own so that nothing moves as it changes.
+export component SliderRow inherits SettingRow {
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in property <float> step: (root.maximum - root.minimum) / 20;
+    in-out property <float> value <=> slide.value;
+    in property <string> shown;
+    callback moved(value: float);
+    control-width: Math.min(240px, root.width / 2);
+    HorizontalLayout {
+        spacing: Theme.gap-sm;
+        slide := Slider {
+            horizontal-stretch: 1;
+            name: root.text;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step: root.step;
+            moved(v) => { root.moved(v); }
+        }
+        if root.shown != "" : Text {
+            width: Theme.small * 3.2;
+            text: root.shown;
+            color: Theme.text-dim;
+            font-size: Theme.small;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// Text. It is taken when the focus leaves it, or on Enter.
+export component FieldRow inherits SettingRow {
+    in-out property <string> value <=> input.text;
+    in property <string> placeholder;
+    in property <string> error;
+    in property <bool> numeric: false;
+    callback done();
+    stacked: root.width < 460px * Theme.scale;
+    input := Field {
+        // Fixed: what is wrong with it must wrap, not widen it.
+        width: root.stacked ? root.width : root.control-width;
+        name: root.text;
+        hint: "";
+        placeholder: root.placeholder;
+        error: root.error;
+        numeric: root.numeric;
+        accepted => { root.done(); }
+        left => { root.done(); }
+    }
+}
+
+/// Buttons side by side, or under each other where they would not fit.
+export component BtnFlow inherits Rectangle {
+    in property <[string]> labels;
+    in property <[bool]> on;
+    callback picked(index: int);
+    property <bool> stacked: root.width < 420px * Theme.scale;
+    height: body.preferred-height;
+    body := GridLayout {
+        width: root.stacked ? root.width : self.preferred-width;
+        x: 0;
+        spacing: Theme.gap-sm;
+        for label[i] in root.labels : Btn {
+            row: root.stacked ? i : 0;
+            col: root.stacked ? 0 : i;
+            text: label;
+            enabled: root.on.length <= i || root.on[i];
+            clicked => { root.picked(i); }
+        }
+    }
+}

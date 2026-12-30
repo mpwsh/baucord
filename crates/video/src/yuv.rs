@@ -40,9 +40,13 @@ pub struct Yuv420Layout {
     /// Top-left of the visible rectangle, in luma pixels (even).
     pub crop_x: u32,
     pub crop_y: u32,
-    /// Visible size — the [`to_rgba_into`] output's dimensions.
+    /// Size of the [`to_rgba_into`] output: the visible rectangle's, or
+    /// half of it with a `step` of 2.
     pub width: u32,
     pub height: u32,
+    /// Luma pixels between two of the output's, both ways: 1, or 2 for a
+    /// picture only ever drawn small ([`Self::halved_for`]).
+    pub step: u32,
 }
 
 /// Byte size of Android's `MediaImage2` record (`image-data`).
@@ -77,6 +81,7 @@ impl Yuv420Layout {
             crop_y: 0,
             width,
             height,
+            step: 1,
         }
     }
 
@@ -105,6 +110,7 @@ impl Yuv420Layout {
             crop_y: 0,
             width,
             height,
+            step: 1,
         }
     }
 
@@ -184,6 +190,7 @@ impl Yuv420Layout {
             crop_y: 0,
             width,
             height,
+            step: 1,
         })
     }
 
@@ -202,6 +209,25 @@ impl Yuv420Layout {
         self
     }
 
+    /// Read every second pixel of every second row when that still fills
+    /// `max_w × max_h` on one side: a 720p camera for a 640×360 tile. The
+    /// conversion is then a quarter of the work. A picture less than twice
+    /// the bound is left whole, or it would be drawn stretched. Call it
+    /// last, after [`Self::with_crop`].
+    #[must_use]
+    pub const fn halved_for(mut self, max_w: u32, max_h: u32) -> Self {
+        if self.step == 1
+            && self.width >= 2
+            && self.height >= 2
+            && (self.width / 2 >= max_w || self.height / 2 >= max_h)
+        {
+            self.width /= 2;
+            self.height /= 2;
+            self.step = 2;
+        }
+        self
+    }
+
     /// Bytes a buffer must hold for every sample this layout reads.
     #[must_use]
     pub fn required_len(&self) -> usize {
@@ -212,13 +238,13 @@ impl Yuv420Layout {
             p.offset + last_row * p.row_stride + last_col * p.pixel_stride + 1
         };
         let (x0, y0) = (self.crop_x as usize, self.crop_y as usize);
-        let (w, h) = (self.width as usize, self.height as usize);
-        let luma = last(&self.y, y0 + h - 1, x0 + w - 1);
-        // Chroma rows/cols cover ceil(n / 2) samples.
-        let c_row = (y0 + h).div_ceil(2) - 1;
-        let c_col = (x0 + w).div_ceil(2) - 1;
-        luma.max(last(&self.u, c_row, c_col))
-            .max(last(&self.v, c_row, c_col))
+        let step = self.step as usize;
+        let row = y0 + (self.height as usize - 1) * step;
+        let col = x0 + (self.width as usize - 1) * step;
+        // One chroma sample for two luma ones, both ways.
+        last(&self.y, row, col)
+            .max(last(&self.u, row / 2, col / 2))
+            .max(last(&self.v, row / 2, col / 2))
     }
 }
 
@@ -334,7 +360,7 @@ const BAND_ROWS: usize = 32;
 /// Threads parked between pictures, each taking bands of rows of the
 /// next one as [`to_rgba_into`] hands them out. Started once: a scope
 /// per picture started (and joined) up to three threads per frame, 180
-/// a second at 60 fps (review 2026-10, P2-35). Parked on a channel,
+/// a second at 60 fps. Parked on a channel,
 /// they cost nothing between pictures; dropping the pool ends them.
 pub struct BandPool {
     jobs: Vec<std::sync::mpsc::Sender<Job>>,
@@ -504,19 +530,28 @@ pub fn to_rgba_into(
 fn convert_rows(src: &[u8], layout: &Yuv420Layout, co: &Coeffs, first_row: usize, dst: &mut [u8]) {
     let width = layout.width as usize;
     let (x0, y0) = (layout.crop_x as usize, layout.crop_y as usize);
-    let chroma_cols = width.div_ceil(2);
+    let halved = layout.step == 2;
+    let chroma_cols = if halved { width } else { width.div_ceil(2) };
     let (ys, us, vs) = (
         layout.y.pixel_stride,
         layout.u.pixel_stride,
         layout.v.pixel_stride,
     );
     for (i, out_row) in dst.chunks_exact_mut(width * 4).enumerate() {
-        let py = y0 + first_row + i;
+        let py = y0 + (first_row + i) * layout.step as usize;
         let pc = py / 2;
         let y_start = layout.y.offset + py * layout.y.row_stride + x0 * ys;
         let u_start = layout.u.offset + pc * layout.u.row_stride + (x0 / 2) * us;
         let v_start = layout.v.offset + pc * layout.v.row_stride + (x0 / 2) * vs;
-        if ys == 1 && us == 1 && vs == 1 {
+        if halved {
+            convert_row_halved(
+                co,
+                src[y_start..].iter().step_by(2 * ys),
+                src[u_start..].iter().step_by(us),
+                src[v_start..].iter().step_by(vs),
+                out_row,
+            );
+        } else if ys == 1 && us == 1 && vs == 1 {
             // I420 / YV12: three plain planes — the common MediaCodec
             // output (the A07's c2.mtk.avc.decoder).
             convert_row_planar(
@@ -557,12 +592,11 @@ fn convert_rows(src: &[u8], layout: &Yuv420Layout, co: &Coeffs, first_row: usize
 /// vectorise and ran 5–8× slower).
 #[inline]
 fn convert_row_planar(co: &Coeffs, y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]) {
-    let mut pairs = dst.chunks_exact_mut(8);
-    for (((px, luma), &cb), &cr) in pairs.by_ref().zip(y.chunks_exact(2)).zip(u).zip(v) {
+    let (pairs, tail) = dst.as_chunks_mut::<8>();
+    for (((px, luma), &cb), &cr) in pairs.iter_mut().zip(y.as_chunks::<2>().0).zip(u).zip(v) {
         px[..4].copy_from_slice(&co.px(luma[0], cb, cr));
         px[4..].copy_from_slice(&co.px(luma[1], cb, cr));
     }
-    let tail = pairs.into_remainder();
     if tail.len() == 4 {
         let (Some(&luma), Some(&cb), Some(&cr)) = (y.last(), u.last(), v.last()) else {
             return;
@@ -583,7 +617,7 @@ fn convert_row_interleaved(co: &Coeffs, y: &[u8], uv: &[u8], u_first: bool, dst:
     let mut v_buf = [0u8; MAX_COLS];
     let (u, v): (Vec<u8>, Vec<u8>);
     let (u, v) = if cols <= MAX_COLS {
-        for (i, c) in uv.chunks_exact(2).enumerate() {
+        for (i, c) in uv.as_chunks::<2>().0.iter().enumerate() {
             let (cb, cr) = if u_first { (c[0], c[1]) } else { (c[1], c[0]) };
             u_buf[i] = cb;
             v_buf[i] = cr;
@@ -591,12 +625,29 @@ fn convert_row_interleaved(co: &Coeffs, y: &[u8], uv: &[u8], u_first: bool, dst:
         (&u_buf[..cols], &v_buf[..cols])
     } else {
         (u, v) = uv
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| if u_first { (c[0], c[1]) } else { (c[1], c[0]) })
             .unzip();
         (&u[..], &v[..])
     };
     convert_row_planar(co, y, u, v, dst);
+}
+
+/// One row at half size: every second luma sample, each with a chroma
+/// pair of its own. As many pixels as `dst` holds.
+#[inline]
+fn convert_row_halved<'a>(
+    co: &Coeffs,
+    y: impl Iterator<Item = &'a u8>,
+    u: impl Iterator<Item = &'a u8>,
+    v: impl Iterator<Item = &'a u8>,
+    dst: &mut [u8],
+) {
+    for (((px, &y), &u), &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(y).zip(u).zip(v) {
+        px.copy_from_slice(&co.px(y, u, v));
+    }
 }
 
 /// One output row: two luma samples share each chroma pair. The general
@@ -616,8 +667,8 @@ fn convert_row(
     let mut ys = y_row.iter().step_by(y_step);
     let us = u_row.iter().step_by(u_step);
     let vs = v_row.iter().step_by(v_step);
-    let mut pairs = dst.chunks_exact_mut(8);
-    for ((&u, &v), px) in us.zip(vs).zip(pairs.by_ref()) {
+    let (pairs, tail) = dst.as_chunks_mut::<8>();
+    for ((&u, &v), px) in us.zip(vs).zip(pairs) {
         let (Some(&y0), Some(&y1)) = (ys.next(), ys.next()) else {
             break;
         };
@@ -625,12 +676,33 @@ fn convert_row(
         px[4..].copy_from_slice(&co.px(y1, u, v));
     }
     // Odd width: the last pixel reuses the last chroma pair.
-    let tail = pairs.into_remainder();
     if let (4, Some(&y)) = (tail.len(), ys.next()) {
         let u = *u_row.iter().step_by(u_step).next_back().unwrap_or(&128);
         let v = *v_row.iter().step_by(v_step).next_back().unwrap_or(&128);
         tail.copy_from_slice(&co.px(y, u, v));
     }
+}
+
+/// Convert packed 4:2:2 (`Y0 U Y1 V`, as webcams send it) into RGBA in
+/// `out`, twice the size of `src`.
+///
+/// # Errors
+/// `src` is not whole pairs of pixels, or `out` is not twice its size.
+pub fn yuyv_to_rgba_into(src: &[u8], spec: ColorSpec, out: &mut [u8]) -> Result<(), String> {
+    if !src.len().is_multiple_of(4) || out.len() != src.len() * 2 {
+        return Err(format!(
+            "{} bytes of YUYV for a {}-byte picture",
+            src.len(),
+            out.len()
+        ));
+    }
+    let co = Coeffs::new(spec);
+    let (pairs, src) = (out.as_chunks_mut::<8>().0, src.as_chunks::<4>().0);
+    for (px, s) in pairs.iter_mut().zip(src) {
+        px[..4].copy_from_slice(&co.px(s[0], s[1], s[3]));
+        px[4..].copy_from_slice(&co.px(s[2], s[1], s[3]));
+    }
+    Ok(())
 }
 
 /// Copy the top-left `width × height` pixels of a four-byte-a-pixel
@@ -689,7 +761,12 @@ pub fn bgra_to_rgba_into(src: &[u8], out: &mut [u8]) -> Result<(), String> {
             out.len()
         ));
     }
-    for (d, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    for (d, s) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -704,9 +781,10 @@ pub fn describe(layout: &Yuv420Layout, spec: ColorSpec) -> String {
     let mut s = String::new();
     let _ = write!(
         s,
-        "{}x{}+{}+{} Y@{} s{}/{} U@{} s{}/{} V@{} s{}/{} {:?} {:?}",
+        "{}x{} (1:{})+{}+{} Y@{} s{}/{} U@{} s{}/{} V@{} s{}/{} {:?} {:?}",
         layout.width,
         layout.height,
+        layout.step,
         layout.crop_x,
         layout.crop_y,
         layout.y.offset,
@@ -878,7 +956,7 @@ mod tests {
         let layout = Yuv420Layout::semi_planar(2, 2, 2, 2);
         let mut out = Vec::new();
         to_rgba(&src, &layout, ColorSpec::default(), &mut out).unwrap();
-        for px in out.chunks_exact(4) {
+        for px in out.as_chunks::<4>().0 {
             assert!(px[0] >= 250, "r {}", px[0]);
             assert!(px[1] <= 5, "g {}", px[1]);
             assert!(px[2] <= 5, "b {}", px[2]);
@@ -914,7 +992,9 @@ mod tests {
         to_rgba(&src, &layout, ColorSpec::default(), &mut out).unwrap();
         assert_eq!(out.len(), 3 * 3 * 4);
         assert!(out
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[3] == 255 && p[0] == p[1] && p[1] == p[2]));
     }
 
@@ -986,6 +1066,60 @@ mod tests {
             let mut out = Vec::new();
             to_rgba(&src, &layout, ColorSpec::default(), &mut out).unwrap();
             assert!(out == reference(&src, &layout, ColorSpec::default()));
+        }
+    }
+
+    #[test]
+    fn only_a_picture_twice_the_bound_is_halved() {
+        let size = |w: u32, h: u32| {
+            let l = Yuv420Layout::planar(w, h, w as usize, h as usize).halved_for(640, 360);
+            (l.width, l.height, l.step)
+        };
+        assert_eq!(size(1280, 720), (640, 360, 2));
+        assert_eq!(size(1920, 1080), (960, 540, 2));
+        // A phone held upright.
+        assert_eq!(size(720, 1280), (360, 640, 2));
+        // Half of these is smaller than the tile they are drawn in.
+        for (w, h) in [(854, 480), (640, 480), (640, 360), (426, 240)] {
+            assert_eq!(size(w, h), (w, h, 1));
+        }
+    }
+
+    /// Half size is the full picture's every second pixel of every second
+    /// row, whatever the layout, on one thread or several.
+    #[test]
+    fn half_size_is_every_second_pixel_of_every_second_row() {
+        let nv12 = Yuv420Layout::semi_planar(1282, 725, 1344, 736);
+        let mut nv21 = nv12;
+        std::mem::swap(&mut nv21.u, &mut nv21.v);
+        for whole in [
+            Yuv420Layout::planar(1280, 720, 1280, 736),
+            // An odd size and a crop, inside padded rows.
+            Yuv420Layout::planar(1344, 736, 1344, 736).with_crop(4, 6, 1281, 721),
+            nv12,
+            nv21,
+        ] {
+            let half = whole.halved_for(640, 360);
+            assert_eq!(
+                (half.width, half.height),
+                (whole.width / 2, whole.height / 2)
+            );
+            // Only what the halved layout says it reads.
+            let src = &noise(&whole)[..half.required_len()];
+            let full = reference(&noise(&whole), &whole, ColorSpec::default());
+            let (w, half_w) = (whole.width as usize, half.width as usize);
+            let want: Vec<u8> = (0..half.height as usize)
+                .flat_map(|row| (0..half_w).map(move |col| (row * 2 * w + col * 2) * 4))
+                .flat_map(|at| full[at..at + 4].iter().copied())
+                .collect();
+            for pool in [None, BandPool::new(3)] {
+                let mut out = vec![0u8; want.len()];
+                to_rgba_into(src, &half, ColorSpec::default(), &mut out, pool.as_ref()).unwrap();
+                assert!(out == want, "{}", describe(&half, ColorSpec::default()));
+            }
+            let short = &src[..src.len() - 1];
+            let mut out = vec![0u8; want.len()];
+            assert!(to_rgba_into(short, &half, ColorSpec::default(), &mut out, None).is_err());
         }
     }
 

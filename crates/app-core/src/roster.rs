@@ -245,7 +245,7 @@ pub struct ChannelMeta {
     /// Defined in the server's config file: cannot be deleted from
     /// the client, nor renamed.
     pub from_config: bool,
-    /// Gated above this session's rank (spec §12): the header and its
+    /// Gated above this session's rank (DECISIONS.md S7): the header and its
     /// members are left out of the roster entirely.
     pub hidden: bool,
 }
@@ -350,8 +350,7 @@ pub fn grouped_rows(
     let our_channel = our_id.and_then(|id| users.get(&id)).map(|u| u.channel_id);
     // By name as a person reads it ("ana" before "Zoe"; bytes put every
     // capital first), then by client id: two of the same name kept no
-    // order of their own, the map's from one rebuild to the next (review
-    // 2026-10, P3-50).
+    // order of their own, the map's from one rebuild to the next.
     let mut sorted: Vec<_> = users.iter().collect();
     sorted.sort_by_cached_key(|(id, st)| (st.username.to_lowercase(), **id));
 
@@ -498,8 +497,7 @@ mod tests {
         }
     }
 
-    /// Names sort as people read them, and two of a name by client id
-    /// (review 2026-10, P3-50).
+    /// Names sort as people read them, and two of a name by client id.
     #[test]
     fn members_sort_by_name_ignoring_case_then_by_id() {
         let channels = [meta(0, "Lobby")];

@@ -1,0 +1,187 @@
+// card.slint — who someone is: shown for as long as the pointer rests
+// on them, or held open from their menu with what anyone may do.
+
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, UserRow } from "globals.slint";
+import { Held, MenuPanelBase, PageRect } from "kit/overlays.slint";
+import { Btn, ToolIcon } from "kit/buttons.slint";
+import { Avatar, Glyph, ProgressBar, RoleGlyph } from "kit/marks.slint";
+import { MenuIcons } from "menu.slint";
+
+/// A person's role mark: a custom role's own, or the built-in's.
+export component RoleMark inherits HorizontalLayout {
+    in property <UserRow> who;
+    in property <length> size: Theme.icon-sm;
+    property <color> ink: root.who.has-role-color ? root.who.role-color
+        : root.who.role == 4 ? Theme.live
+        : root.who.role == 3 ? Theme.highlight-text : Theme.text-dim;
+    if root.who.role-icon != "" : RoleGlyph {
+        name: root.who.role-icon;
+        size: root.size;
+        stroke: root.ink;
+    }
+    if root.who.role-icon == "" && (root.who.role == 1 || root.who.role >= 3) : Glyph {
+        icon: root.who.role == 4 ? IconSet.Shield
+            : root.who.role == 3 ? IconSet.Wrench : IconSet.CircleDashed;
+        size: root.size;
+        stroke: root.ink;
+    }
+}
+
+component WhoTheyAre inherits VerticalLayout {
+    in property <UserRow> who;
+    spacing: Theme.gap-md;
+    HorizontalLayout {
+        spacing: Theme.gap-md;
+        Avatar {
+            source: root.who.avatar;
+            has-image: root.who.has-avatar;
+            initial: root.who.initial;
+            tint: root.who.tile-tint;
+            side: 64px;
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            // Wrapped, never cut: rows cut a name, and this is where it
+            // is read whole.
+            Text {
+                text: root.who.name;
+                color: root.who.has-name-color ? root.who.name-color : Theme.strong;
+                font-size: Theme.large;
+                font-weight: root.who.name-style == 1 ? Theme.bold : Theme.semibold;
+                font-italic: root.who.name-style == 2;
+                wrap: word-wrap;
+            }
+            if root.who.level-label != "" || root.who.role-label != "" : HorizontalLayout {
+                spacing: Theme.gap-xs;
+                if root.who.level-label != "" : Text {
+                    text: root.who.level-label;
+                    color: Theme.text-dim;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                if root.who.level-label != "" && root.who.role-label != "" : Text {
+                    text: "·";
+                    color: Theme.text-faint;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                RoleMark { who: root.who; }
+                Text {
+                    text: root.who.role-label;
+                    color: root.who.has-role-color ? root.who.role-color : Theme.text-dim;
+                    font-size: Theme.small;
+                    font-weight: root.who.role >= 3 ? Theme.semibold : Theme.regular;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+    if root.who.xp-pct >= 0 : VerticalLayout {
+        spacing: Theme.gap-xs;
+        ProgressBar { value: root.who.xp-pct / 100; }
+        Text {
+            text: root.who.xp-line;
+            color: Theme.text-faint;
+            font-size: Theme.small;
+            overflow: elide;
+        }
+    }
+    if root.who.telemetry != "" : Text {
+        text: root.who.telemetry;
+        color: Theme.text-dim;
+        font-size: Theme.small;
+        font-family: "monospace";
+        wrap: word-wrap;
+    }
+}
+
+export component ProfileCard inherits Rectangle {
+    in property <PageRect> page;
+    // Which card is asked for: a roster row (its index), an author no
+    // longer in the roster (-2), or none (-1).
+    property <int> asked: State.card-index >= 0 ? State.card-index
+        : State.card-guest-open ? -2 : -1;
+    property <int> shown: -1;
+    // Coming back to the same row waits its dwell again, and nothing
+    // shows under an open menu: on touch the tap that opens a row's
+    // menu is also its hover.
+    changed asked => {
+        if (root.asked == -1) { root.shown = -1; }
+    }
+    Timer {
+        interval: 450ms;
+        running: root.asked != -1 && root.shown != root.asked && !State.menu-open;
+        triggered => {
+            root.shown = root.asked;
+            // Staff see the last telemetry: asked for now, not for every
+            // row the pointer crossed.
+            if (root.asked >= 0) { Logic.user-card-shown(root.asked); }
+        }
+    }
+    if root.asked != -1 && root.shown == root.asked && !State.menu-open && !State.profile-open
+        && (root.asked == -2
+            || (State.card-index < State.users.length
+                && !State.users[State.card-index].is-channel)) : MenuPanelBase {
+        width: 280px;
+        height: hover-body.preferred-height;
+        x: Math.max(Theme.gap-md, Math.min(State.card-x, root.width - self.width - Theme.gap-md));
+        y: Math.min(State.card-y + State.card-anchor-h + 4px, root.height - self.height - Theme.gap-md);
+        hover-body := VerticalLayout {
+            padding: Theme.gap-lg;
+            WhoTheyAre {
+                who: root.asked == -2 ? State.card-guest : State.users[State.card-index];
+            }
+        }
+    }
+
+    if State.profile-open : Held {
+        accessible-label: State.profile-who.name;
+        opened => { close.take-focus(); }
+        first => { close.take-focus(); }
+        cancelled => { Logic.profile-closed(); }
+        TouchArea { clicked => { Logic.profile-closed(); } }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            MenuPanelBase {
+                width: Math.min(340px, root.page.width - 2 * Theme.gap-xl);
+                height: body.preferred-height;
+                x: root.page.x + (root.page.width - self.width) / 2;
+                y: root.page.y + (root.page.height - self.height) / 2;
+                TouchArea { }
+                body := VerticalLayout {
+                    padding: Theme.gap-xl;
+                    padding-top: Theme.gap-md;
+                    spacing: Theme.gap-md;
+                    HorizontalLayout {
+                        alignment: end;
+                        close := ToolIcon {
+                            icon: IconSet.X;
+                            name: Tr.close;
+                            clicked => { Logic.profile-closed(); }
+                        }
+                    }
+                    WhoTheyAre { who: State.profile-who; }
+                    if State.profile-entries.length > 0 : HorizontalLayout {
+                        padding-top: Theme.gap-sm;
+                        spacing: Theme.gap-md;
+                        for e in State.profile-entries : Btn {
+                            horizontal-stretch: 1;
+                            text: e.label;
+                            has-icon: true;
+                            icon: MenuIcons.of(e.icon);
+                            clicked => { Logic.profile-picked(e.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

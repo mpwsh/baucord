@@ -15,9 +15,9 @@ use app_core::images::{self, ImageError};
 use i18n::t;
 use log::{info, warn};
 use slint::{ComponentHandle, Model};
-use ui::State;
+use ui::{State, ToastKind};
 
-use crate::app::AppState;
+use crate::app::{AppState, PickedFor};
 
 /// Localize an app-core image error (keys from the real i18n catalog).
 fn describe(err: &ImageError) -> String {
@@ -28,10 +28,11 @@ fn describe(err: &ImageError) -> String {
         ImageError::GifTooBig => {
             t!("chat-gif-too-big", "dim" => images::MAX_ANIM_GIF_DIM.to_string())
         }
-        ImageError::TooLargeAfterDownscale(kb) => {
-            t!("chat-image-too-large", "kb" => kb.to_string())
+        ImageError::TooLargeAfterDownscale(_) => t!("chat-image-too-large"),
+        ImageError::Codec(e) => {
+            warn!("reading an image: {e}");
+            t!("chat-image-load-error")
         }
-        ImageError::Codec(e) => t!("chat-image-load-error", "error" => e.as_str()),
     }
 }
 
@@ -59,7 +60,7 @@ pub fn push_image_row(app: &mut AppState, meta: &app_core::chat::Meta, data: Vec
     // The freshly appended row is the last one.
     let last = app.chat_model().row_count() - 1;
     // Exactly the size of the picture: the bytes from the wire may
-    // carry spare capacity (review 2026-10, P2-42).
+    // carry spare capacity.
     install_image(app, last, data.into(), is_gif);
     true
 }
@@ -80,8 +81,7 @@ fn install_image(app: &mut AppState, index: usize, bytes: Arc<[u8]>, is_gif: boo
         // what puts it back (`ImageRow` draws `image` only when set).
         let mut player = GifPlayer::new(bytes, slint::Image::default());
         // Only in the conversation on screen: one a DM's picture was
-        // pushed into in passing waits for a hover (review 2026-10,
-        // P2-30).
+        // pushed into in passing waits for a hover.
         let shown = !app.conversation_borrowed();
         if shown {
             player.start_autoplay();
@@ -511,55 +511,63 @@ fn decode_ahead(stream: &mut gif::GifStream, slot: &std::sync::Mutex<GifSlot>) {
 ///   5. no text at all: the clipboard's picture as pixels (the Print
 ///      Screen key, a paint program, every picture on Linux)
 pub fn paste_into_chat(app: &mut AppState) {
+    /// The most text a paste adds to the draft: ten messages' worth, to
+    /// cut down by hand. Past that it is a document, and the field would
+    /// lay all of it out on each key.
+    const PASTE_MAX_BYTES: usize = 10 * app_core::chat::MAX_MESSAGE_BYTES;
+    let picked = app.picking_for();
     // 1. Copied file (platform clipboards expose these differently —
     //    clipboard.rs handles each).
     if let Some(path) = crate::clipboard::clipboard_file()
         && images::is_image_path(&path)
     {
-        attach_path(app, &path);
+        attach_path(app, picked, &path);
         return;
     }
 
     // 2. Native image data (PNG from screenshots etc.), prepared off
-    //    the UI thread: a large screenshot's re-encode held it (review
-    //    2026-10, P2-18).
+    //    the UI thread: a large screenshot's re-encode held it.
     if let Some(png) = crate::clipboard::clipboard_png() {
         let budget = app.image_budget();
-        prepare_off_thread(move || images::load_image_bytes(png, budget).map_err(|e| describe(&e)));
+        prepare_off_thread(picked, move || {
+            images::load_image_bytes(png, budget).map_err(|e| describe(&e))
+        });
         return;
     }
 
     // 3./4. Text flavors.
     if let Some(text) = crate::clipboard::clipboard_text().filter(|text| !text.is_empty()) {
         if let Some(path) = images::first_image_path_in(&text) {
-            attach_path(app, &path);
+            attach_path(app, picked, &path);
             return;
         }
         #[cfg(feature = "desktop")]
         if let Some(url) = images::image_url_in(&text) {
-            fetch_image_url(app, &url);
+            fetch_image_url(app, picked, &url);
             return;
         }
         // Plain text — the capture-key handler consumed the paste
         // keystroke, so insert it ourselves (append; chat drafts are
         // effectively always cursor-at-end).
         let s = app.main.global::<State>();
+        // Past what a message holds the text stays, to be shortened, and
+        // the counter says so; a whole document is refused, whole.
+        if text.len() > PASTE_MAX_BYTES {
+            app.show_toast(ToastKind::Warning, &t!("chat-paste-too-long"));
+            return;
+        }
         let mut draft = s.get_draft().to_string();
         draft.push_str(&app_core::chat::scrub_control_chars(&text));
-        let capped: String = draft
-            .chars()
-            .take(app_core::chat::MAX_MESSAGE_CHARS)
-            .collect();
-        s.set_draft(capped.into());
+        s.set_draft(draft.into());
         return;
     }
 
-    // 5. A picture and no text beside it (review P2-18).
+    // 5. A picture and no text beside it.
     // Resized and PNG-encoded on a worker: a 4K screenshot held the UI
-    // thread for the whole encode (P2-58).
+    // thread for the whole encode.
     if let Some((width, height, rgba)) = crate::clipboard::clipboard_pixels() {
         let budget = app.image_budget();
-        prepare_off_thread(move || {
+        prepare_off_thread(picked, move || {
             images::load_rgba(width, height, rgba, budget).map_err(|e| describe(&e))
         });
     }
@@ -572,24 +580,27 @@ pub fn drop_path(app: &mut AppState, path: &std::path::Path) {
     if !app.connected {
         return;
     }
-    attach_path(app, path);
+    let picked = app.picking_for();
+    attach_path(app, picked, path);
 }
 
-/// Load an image file from disk into the preview.
 /// A picked path: an image previews and goes the image way; anything
 /// else uploads as a blob and posts as a card (spec §7).
-fn attach_path(app: &mut AppState, path: &std::path::Path) {
+fn attach_path(app: &mut AppState, picked: PickedFor, path: &std::path::Path) {
+    if !app.still_for(&picked) {
+        return;
+    }
     let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         let lower = e.to_ascii_lowercase();
         images::IMAGE_EXTENSIONS.contains(&lower.as_str())
     });
     if !is_image {
-        start_file_upload(app, path);
+        start_file_upload(app, picked, path);
         return;
     }
     // Read, decode and shrink on a thread of their own: a camera's
     // photo is a second of work, and a huge file would be read whole
-    // first (review 2026-10, P2-6).
+    // first.
     if std::fs::metadata(path).is_ok_and(|m| m.len() > client::protocol::MAX_BLOB_BYTES as u64) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         app.show_error(&t!(
@@ -605,11 +616,14 @@ fn attach_path(app: &mut AppState, path: &std::path::Path) {
         .name("picture-load".into())
         .spawn(move || {
             let loaded = std::fs::read(&path)
-                .map_err(|e| t!("chat-image-load-error", "error" => e.to_string()))
+                .map_err(|e| {
+                    warn!("reading {}: {e}", path.display());
+                    t!("chat-image-load-error")
+                })
                 .and_then(|raw| images::load_image_bytes(raw, budget).map_err(|e| describe(&e)));
             let _ = slint::invoke_from_event_loop(move || {
                 crate::app::with_current(|app| match loaded {
-                    Ok(bytes) => show_preview(app, bytes),
+                    Ok(bytes) => show_preview(app, &picked, bytes),
                     Err(line) => app.show_error(&line),
                 });
             });
@@ -620,12 +634,12 @@ fn attach_path(app: &mut AppState, path: &std::path::Path) {
 }
 
 /// Read a file and announce it to the server; `UploadDone` posts it
-/// into the open conversation (`AppState::file_uploaded`).
+/// where it was picked for (`AppState::file_uploaded`).
 ///
 /// The size is checked from the file's metadata before anything is
 /// read, and the read happens on a thread of its own: a 4 GB drop used
-/// to be read whole on the UI thread first (review 2026-10, P2-6).
-fn start_file_upload(app: &mut AppState, path: &std::path::Path) {
+/// to be read whole on the UI thread first.
+fn start_file_upload(app: &mut AppState, picked: PickedFor, path: &std::path::Path) {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -645,8 +659,8 @@ fn start_file_upload(app: &mut AppState, path: &std::path::Path) {
         }
         Ok(_) => {}
         Err(e) => {
-            let line = t!("file-read-error", "name" => name.as_str(), "error" => e.to_string());
-            app.show_error(&line);
+            warn!("reading {name}: {e}");
+            app.show_error(&t!("file-read-error", "name" => name.as_str()));
             return;
         }
     }
@@ -658,17 +672,20 @@ fn start_file_upload(app: &mut AppState, path: &std::path::Path) {
             let _ = slint::invoke_from_event_loop(move || {
                 crate::app::with_current(|app| match read {
                     // The file may have grown since its size was read.
-                    Ok(bytes) if bytes.is_empty() || bytes.len() > client::protocol::MAX_BLOB_BYTES => {
+                    Ok(bytes)
+                        if bytes.is_empty() || bytes.len() > client::protocol::MAX_BLOB_BYTES =>
+                    {
                         too_large(app, &name);
                     }
                     Ok(bytes) => {
-                        let mime = mime_for(&name).to_string();
-                        app.begin_file_upload(name, mime, bytes);
+                        if app.still_for(&picked) {
+                            let mime = mime_for(&name).to_string();
+                            app.begin_file_upload(picked.conv, name, mime, bytes);
+                        }
                     }
                     Err(e) => {
-                        let line =
-                            t!("file-read-error", "name" => name.as_str(), "error" => e.to_string());
-                        app.show_error(&line);
+                        warn!("reading {name}: {e}");
+                        app.show_error(&t!("file-read-error", "name" => name.as_str()));
                     }
                 });
             });
@@ -827,26 +844,31 @@ fn mark_as_downloaded(path: &std::path::Path) {
 
 /// Async native file dialog → attach. rfd's portal backend is async;
 /// run it on a scratch thread and hop back via the event loop. Any
-/// file: images preview, the rest upload as cards.
-pub fn attach_image_from_disk() {
-    crate::host::pick_file(None, |path| {
+/// file: images preview, the rest upload as cards, all for `picked`: the
+/// connection can be lost and back while the dialog is up, on General or
+/// on another server.
+pub(crate) fn attach_image_from_disk(picked: PickedFor) {
+    crate::host::pick_file(None, move |path| {
         let _ = slint::invoke_from_event_loop(move || {
-            crate::app::with_current(move |app| attach_path(app, &path));
+            crate::app::with_current(move |app| attach_path(app, picked, &path));
         });
     });
 }
 
 /// Run `prepare` (read, fetch, decode, re-encode a picture) on a
-/// thread of its own, then show its preview — or say why not — on the
-/// UI thread.
-fn prepare_off_thread(prepare: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static) {
+/// thread of its own, then show its preview for `picked` — or say why
+/// not — on the UI thread.
+fn prepare_off_thread(
+    picked: PickedFor,
+    prepare: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) {
     let spawned = std::thread::Builder::new()
         .name("picture-load".into())
         .spawn(move || {
             let prepared = prepare();
             let _ = slint::invoke_from_event_loop(move || {
                 crate::app::with_current(|app| match prepared {
-                    Ok(bytes) => show_preview(app, bytes),
+                    Ok(bytes) => show_preview(app, &picked, bytes),
                     Err(line) => app.show_error(&line),
                 });
             });
@@ -860,27 +882,30 @@ fn prepare_off_thread(prepare: impl FnOnce() -> Result<Vec<u8>, String> + Send +
 /// the fetch is running. Desktop only: the phones have no clipboard to
 /// paste from (`stubs/clipboard.rs`).
 #[cfg(feature = "desktop")]
-fn fetch_image_url(app: &mut AppState, url: &str) {
+fn fetch_image_url(app: &mut AppState, picked: PickedFor, url: &str) {
     app.show_toast(ui::ToastKind::Info, &t!("chat-downloading-image"));
     let url = url.to_string();
     info!("Fetching pasted image URL: {url}");
     let budget = app.image_budget();
     // Fetched and prepared on this thread, the picture's re-encode
-    // included: it ran on the UI thread once fetched (P2-18).
-    prepare_off_thread(move || {
+    // included: it ran on the UI thread once fetched.
+    prepare_off_thread(picked, move || {
         fetch_bytes(&url)
-            .map_err(|e| t!("chat-image-load-error", "error" => e.as_str()))
             .and_then(|raw| images::load_image_bytes(raw, budget).map_err(|e| describe(&e)))
     });
 }
 
 #[cfg(feature = "desktop")]
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let failed = |e: &dyn std::fmt::Display| {
+        warn!("fetching a pasted image: {e}");
+        t!("chat-image-load-error")
+    };
     let agent: ureq::Agent = ureq::config::Config::builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .into();
-    let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
+    let mut resp = agent.get(url).call().map_err(|e| failed(&e))?;
     // Cap the read at budget+1 so an oversized body fails fast instead
     // of buffering hundreds of MB.
     // `.take` is std::io::Read's — fully qualified so it can't resolve
@@ -890,18 +915,20 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         client::MAX_CHAT_IMAGE_BYTES as u64 + 1,
     );
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+    std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| failed(&e))?;
     if buf.len() > client::MAX_CHAT_IMAGE_BYTES {
-        return Err(t!("chat-image-too-large",
-            "kb" => (buf.len() / 1024).to_string()));
+        return Err(t!("chat-image-too-large"));
     }
     Ok(buf)
 }
 
-/// Fill and open the in-window preview overlay. Animated GIFs play in
-/// the preview (looping via the app's animation ticker), same as the
-/// FLTK build.
-fn show_preview(app: &mut AppState, bytes: Vec<u8>) {
+/// Fill and open the in-window preview overlay, for `picked`. Animated
+/// GIFs play in the preview (looping via the app's animation ticker),
+/// same as the FLTK build.
+fn show_preview(app: &mut AppState, picked: &PickedFor, bytes: Vec<u8>) {
+    if !app.still_for(picked) {
+        return;
+    }
     // At the size it is drawn; the caption still gives the picture's
     // own dimensions.
     let max_edge = ui::convert::send_preview_max_edge(app.main.window().scale_factor());
@@ -921,7 +948,7 @@ fn show_preview(app: &mut AppState, bytes: Vec<u8>) {
                 app.ensure_gif_ticker();
             }
 
-            app.set_pending_preview(bytes);
+            app.set_pending_preview(picked.conv, bytes);
         }
         Err(e) => app.show_error(&describe(&e)),
     }
@@ -954,7 +981,10 @@ pub fn save_image_dialog(app: &mut AppState, row_id: i32) {
                 ui::ToastKind::Success,
                 &t!("file-saved", "path" => saved.shown.as_str()),
             ),
-            Err(e) => app.show_error(&t!("chat-image-save-error", "error" => e.as_str())),
+            Err(e) => {
+                warn!("saving an image: {e}");
+                app.show_error(&t!("chat-image-save-error"));
+            }
         }
         return;
     }
@@ -971,7 +1001,8 @@ pub fn save_image_dialog(app: &mut AppState, row_id: i32) {
         let _ = slint::invoke_from_event_loop(move || {
             crate::app::with_current(move |app| {
                 if let Err(e) = write_result {
-                    app.show_error(&t!("chat-image-save-error", "error" => e.to_string()));
+                    warn!("saving {}: {e}", path.display());
+                    app.show_error(&t!("chat-image-save-error"));
                 } else {
                     info!("Saved image to {}", path.display());
                 }

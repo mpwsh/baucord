@@ -51,12 +51,14 @@ if ! rustup target list --installed | grep -x "$TRIPLE" >/dev/null; then
 fi
 
 # The bundle's version must be the crate's: every platform ships the
-# crates' version (SESSION-GUIDE.md §4). ios/run.sh writes it into
+# crates' version (docs/rules/protocol.md). ios/run.sh writes it into
 # Config/Version.xcconfig; a build from Xcode's window before that, or
 # after a bump, would otherwise ship a stale number.
 # awk reads the file itself and stops at the first match: no pipe into
 # `head`, which pipefail would turn into a silent exit (IOS-SPEC.md D27).
 CRATE_VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' "$REPO/Cargo.toml")"
+# Without a pre-release's suffix: App Store Connect takes three numbers.
+CRATE_VERSION="${CRATE_VERSION%%-*}"
 if [ "${MARKETING_VERSION:-}" != "$CRATE_VERSION" ]; then
   echo "error: the app's version is '${MARKETING_VERSION:-}' but Cargo.toml says $CRATE_VERSION — run ios/run.sh (or ios/run.sh --open) once to refresh Config/Version.xcconfig"
   exit 1
@@ -65,7 +67,7 @@ fi
 if [ "${CONFIGURATION:-Debug}" = "Release" ]; then
   PROFILE=release
   # A release build takes Cargo.lock as written, like the desktop's and
-  # the server's (review 2026-10, P2-29); a debug build may still update
+  # the server's; a debug build may still update
   # it after a manifest edit.
   PROFILE_FLAGS=(--release --locked)
 else

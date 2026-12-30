@@ -48,7 +48,7 @@ pub const FILES: u64 = 1 << 13;
 pub const ADMIN_PANEL: u64 = 1 << 14;
 /// The audit as it happens (`AuditLine`), for the admin channel.
 pub const ADMIN_FEED: u64 = 1 << 15;
-/// The default channel is a lobby (spec §12, 1.1.5): a session there
+/// The default channel is a lobby (DECISIONS.md S15): a session there
 /// is announced to nobody until it joins a channel. The server
 /// behaves this way for every session; the bit tells a client that
 /// it may hide the lobby row and render "joined <channel>".
@@ -63,13 +63,13 @@ pub const SAFETY: u64 = 1 << 17;
 /// report every two seconds to everyone, the lobby included, and a
 /// client without this bit reads a missing one as a stalled link; with
 /// it, a session that says nothing is sent nothing on a clock — which
-/// is what lets a phone's radio rest in the lobby (review P2-49).
+/// is what lets a phone's radio rest in the lobby.
 pub const QUIET_REPORTS: u64 = 1 << 18;
 /// An admin listing longer than one message (1.2.1): the rows that do
 /// not fit `AdminResult` arrive before it, as `AdminRows` under the
 /// same request id, and the client joins them. A session without this
 /// bit is sent the first rows only — every shipped client dropped a
-/// larger answer unread (review P0-1).
+/// larger answer unread.
 pub const ADMIN_PAGES: u64 = 1 << 19;
 /// The channel timer (1.5): `ChannelClock`.
 pub const CHANNEL_CLOCK: u64 = 1 << 20;
@@ -88,12 +88,15 @@ pub const DM_PREVIEW: u64 = 1 << 24;
 /// A recording's transcript (1.7.0, [`crate::recording::TranscriptFile`]):
 /// `RecordingTranscript`, its files delivered by Server after the WAV.
 pub const TRANSCRIPTS: u64 = 1 << 25;
+/// The server records the people who are in the channel when Record is
+/// pressed, and nobody who joins later (2.0). Servers before it record
+/// whoever is there, with the same messages: the app marks a newcomer as
+/// not recorded only where this says so.
+pub const FIXED_RECORDINGS: u64 = 1 << 26;
 
-/// What a 1.0 client can do.
-pub const CLIENT_1_0: u64 = TELEMETRY | IDENTITY;
 /// Every bit, named, in the order they were added: the sets below and
 /// the tests walk it. It was three hand-kept lists, and the test that
-/// the bits are distinct had missed `TRANSCRIPTS` (P3-12). A new bit
+/// the bits are distinct had missed `TRANSCRIPTS`. A new bit
 /// goes here, and joins both sets unless it is left out by name.
 pub const ALL: &[(&str, u64)] = &[
     ("TELEMETRY", TELEMETRY),
@@ -122,6 +125,7 @@ pub const ALL: &[(&str, u64)] = &[
     ("CAMERA", CAMERA),
     ("DM_PREVIEW", DM_PREVIEW),
     ("TRANSCRIPTS", TRANSCRIPTS),
+    ("FIXED_RECORDINGS", FIXED_RECORDINGS),
 ];
 
 /// Every bit in [`ALL`] but those in `except`.
@@ -145,6 +149,34 @@ pub const CLIENT_1_1: u64 = all_but(ADMIN);
 /// bit since, as the client.
 pub const SERVER_1_1: u64 = all_but(ADMIN);
 
+/// What every peer must announce: the bits that the app and the bots'
+/// gateway both do, all there since 1.5.0. A server refuses a `Hello`
+/// that lacks one with `BadHello`, which every app since 1.0 shows as
+/// "update baucord", and the app reads a `Welcome` that lacks one as an
+/// outdated server. So none of these is asked about again.
+///
+/// The bits left out are capabilities: the gateway declines them on
+/// purpose, and each is still a question (`has_feature`).
+///
+/// Listed one by one: a new bit must never join it by itself.
+pub const FLOOR: u64 = IDENTITY
+    | PROFILES
+    | HISTORY
+    | ROLES
+    | PROGRESS
+    | BLOBS
+    | INVITES
+    | DM
+    | CHANNELS_UI
+    | PROGRESS_ALL
+    | ROLE_LIST
+    | FILES
+    | LOBBY
+    | SAFETY
+    | QUIET_REPORTS
+    | CHANNEL_CLOCK
+    | RECORDING;
+
 /// Bits both sides announced.
 #[must_use]
 pub const fn negotiate(ours: u64, theirs: u64) -> u64 {
@@ -157,16 +189,29 @@ pub const fn has(features: u64, bit: u64) -> bool {
     features & bit != 0
 }
 
+/// Whether every one of `bits` is in `features`.
+#[must_use]
+pub const fn has_all(features: u64, bits: u64) -> bool {
+    features & bits == bits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn negotiate_is_the_intersection() {
-        // A 1.0 server offered telemetry alone (it only logged keys).
-        assert_eq!(negotiate(CLIENT_1_0, TELEMETRY), TELEMETRY);
-        assert!(has(negotiate(CLIENT_1_0, TELEMETRY), TELEMETRY));
-        assert!(!has(negotiate(CLIENT_1_0, TELEMETRY), IDENTITY));
+        let both = negotiate(TELEMETRY | IDENTITY, TELEMETRY | CAMERA);
+        assert_eq!(both, TELEMETRY);
+        assert!(has(both, TELEMETRY));
+        assert!(!has(both, IDENTITY));
+    }
+
+    #[test]
+    fn the_floor_is_in_what_the_app_announces() {
+        assert_eq!(FLOOR.count_ones(), 17);
+        assert_eq!(FLOOR & !CLIENT_1_1, 0);
+        const { assert!(FLOOR < DM_PREVIEW, "nothing after 1.5.0") };
     }
 
     #[test]

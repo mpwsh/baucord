@@ -47,7 +47,7 @@ pub fn install() {
         frontend::app::persist_for_background();
         // In voice the process keeps running (the audio background
         // mode): what only feeds the screen stops, so the app does not
-        // draw frames nobody sees (spec §14 D42).
+        // draw frames nobody sees (IOS-SPEC.md D42).
         frontend::app::set_host_visible(false);
         log::logger().flush();
     });

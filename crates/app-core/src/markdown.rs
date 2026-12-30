@@ -115,8 +115,7 @@ fn find_close(chars: &[char], open: usize, tok: char) -> Option<usize> {
 /// scheme with nothing behind it doesn't count.
 fn match_url(chars: &[char]) -> Option<(String, usize)> {
     // Only a word that starts like a link is collected: two strings per
-    // word, every word of every message, was the old price (review
-    // 2026-10, P3-48).
+    // word, every word of every message, was the old price.
     let starts = |prefix: &str| {
         prefix.len() <= chars.len()
             && prefix
@@ -166,6 +165,17 @@ pub fn is_web_link(url: &str) -> bool {
     })
 }
 
+/// A `CommonMark` link that shows `label`, as typed, and opens `url`.
+fn push_link(out: &mut String, label: &[char], url: &str) {
+    out.push('[');
+    for &c in label {
+        push_escaped(out, c);
+    }
+    out.push_str("](<");
+    out.push_str(url);
+    out.push_str(">)");
+}
+
 /// Escape one char into CommonMark-inert output.
 fn push_escaped(out: &mut String, c: char) {
     if c == '\n' {
@@ -190,6 +200,34 @@ fn push_escaped(out: &mut String, c: char) {
 /// so this is the closest to a Slack-style code chip).
 #[must_use]
 pub fn to_commonmark(text: &str, code_color: Option<&str>) -> (String, bool) {
+    translate(text, code_color, &mut Vec::new())
+}
+
+/// The addresses of a message's links, in order: the ones
+/// [`to_commonmark`] makes clickable, for a menu to open.
+#[must_use]
+pub fn links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    translate(text, None, &mut links);
+    links
+}
+
+/// A link as a menu shows it: no scheme, and cut when it is long.
+#[must_use]
+pub fn short_link(url: &str) -> String {
+    const MOST: usize = 30;
+    let bare = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let bare = bare.strip_prefix("www.").unwrap_or(bare);
+    let bare = bare.strip_suffix('/').unwrap_or(bare);
+    if bare.chars().count() <= MOST {
+        return bare.to_string();
+    }
+    let mut short: String = bare.chars().take(MOST - 1).collect();
+    short.push('…');
+    short
+}
+
+fn translate(text: &str, code_color: Option<&str>, links: &mut Vec<String>) -> (String, bool) {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + 8);
     let mut styled = false;
@@ -282,13 +320,8 @@ pub fn to_commonmark(text: &str, code_color: Option<&str>) -> (String, bool) {
                 if (i == 0 || chars[i - 1].is_whitespace())
                     && let Some((url, label_len)) = match_url(&chars[i..])
                 {
-                    out.push('[');
-                    for &lc in &chars[i..i + label_len] {
-                        push_escaped(&mut out, lc);
-                    }
-                    out.push_str("](<");
-                    out.push_str(&url);
-                    out.push_str(">)");
+                    push_link(&mut out, &chars[i..i + label_len], &url);
+                    links.push(url);
                     styled = true;
                     i += label_len;
                     continue;
@@ -307,12 +340,12 @@ pub fn to_commonmark(text: &str, code_color: Option<&str>) -> (String, bool) {
 /// Close the bold of a heading whose text begins at `text_at` in
 /// `out`: before any trailing spaces — `**text **` is not bold in
 /// `CommonMark`, and a heading typed with a space after it showed its
-/// asterisks (review P3-39). A heading of nothing but spaces is no
+/// asterisks. A heading of nothing but spaces is no
 /// heading: its opening goes too.
 /// Where the line ends past which a closer was looked for and not
 /// found, per opener (`*`, `_`, a backtick): every later opener on that
 /// line looks in less and finds none either, so it does not look. A
-/// line of unmatched `*`s was quadratic (review 2026-10, P3-48).
+/// line of unmatched `*`s was quadratic.
 #[derive(Default)]
 struct Unclosed([Option<usize>; 3]);
 
@@ -358,7 +391,7 @@ mod tests {
     use super::*;
 
     /// Thousands of unmatched openers on a line take linear time, and
-    /// render as they were typed (review 2026-10, P3-48).
+    /// render as they were typed.
     #[test]
     fn unmatched_openers_are_cheap_and_literal() {
         let line = " *a _b".repeat(20_000);
@@ -506,6 +539,20 @@ mod tests {
         assert_eq!(
             cm,
             r"see [https\:\/\/x\.com\/home](<https://x.com/home>) now"
+        );
+    }
+
+    #[test]
+    fn a_messages_links_are_the_ones_it_shows() {
+        assert_eq!(
+            links("see https://a.org/x, www.b.net and `https://code.dev`"),
+            ["https://a.org/x", "https://www.b.net"]
+        );
+        assert_eq!(links("no links here: http://"), Vec::<String>::new());
+        assert_eq!(short_link("https://www.b.net/"), "b.net");
+        assert_eq!(
+            short_link("https://example.com/a/very/long/path/to/somewhere"),
+            "example.com/a/very/long/path/…"
         );
     }
 

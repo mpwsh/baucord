@@ -1,6 +1,6 @@
 //! Waking the network thread when a datagram arrives, so a connected
 //! client sleeps instead of polling its socket every millisecond
-//! (IOS-SPEC.md §14 D41, ANDROID-SPEC.md D43).
+//! (IOS-SPEC.md D41, ANDROID-SPEC.md D43).
 //!
 //! The network thread blocks on its control channel: outbound voice,
 //! video and commands wake it at once. Inbound datagrams could not —
@@ -28,8 +28,7 @@ use transport::UdpIo;
 /// session ended: a backstop only. The end of a session wakes it with a
 /// datagram of its own ([`InboundWake`]'s drop), and it also ends when
 /// the loop drops the re-arm side. It was 500 ms: two wakes a second
-/// for the whole session, only to look at the stop flag (review
-/// 2026-10, P2-40).
+/// for the whole session, only to look at the stop flag.
 const WATCH_SLICE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Returns from the watchers' waits since the process started: their

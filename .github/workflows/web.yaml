@@ -12,98 +12,81 @@ on:
       - "about.toml"
       - "licenses/**"
       - "scripts/licenses.py"
-  # After a release's build, so the page names a version whose files
-  # are there. "Build and Release" also runs on every push to main, to
-  # warm its caches (review P2-50): those runs are not a release and
-  # deploy nothing here — the jobs below ask which event started it.
-  workflow_run:
-    workflows: ["Build and Release"]
-    types: [completed]
+  # The release train's last job: the page names a version whose files
+  # are there.
+  workflow_call:
+    inputs:
+      tag:
+        description: "The newest stable release, just published"
+        type: string
+        required: true
   # By hand, from main: the site as it stands, naming the version the
   # version file says (a release whose site deploy was missed).
   workflow_dispatch:
 
+# Two deploys at once would mix their pages.
+concurrency:
+  group: website
+  cancel-in-progress: false
+
 jobs:
-  # A release's deploy names its version on the site: only the newest
-  # stable release's, never a backport's or a rebuilt older tag's
-  # (review 2026-10, P2-27). A push to main always deploys — and names
-  # the version people can download, not main's Cargo.toml: the commit
-  # that bumps the version rewrites Cargo.lock, which deploys here, and
-  # the site offered files that did not exist yet (review 2026-10-27,
-  # P1-3). The version file release.yml writes last says what is there;
-  # failing that, the newest stable tag. A "Build and Release" started
-  # by hand (a release repeated with *Run workflow*) is read the same
-  # way: its head branch is the branch it was started from, not the
-  # tag, and the version file it may have just written is the truth.
-  newest:
-    if: >-
-      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-      (github.event.workflow_run.event == 'release' || github.event.workflow_run.event == 'workflow_dispatch') &&
-      github.event.workflow_run.conclusion == 'success')
+  # The version the pages name is the one people can download, not main's
+  # Cargo.toml: the commit that bumps the version rewrites Cargo.lock,
+  # which deploys here, and the site offered files that did not exist
+  # yet. The train says which it published; for the
+  # rest the version file says, and failing that the newest stable tag.
+  version:
     runs-on: ubuntu-latest
     outputs:
-      deploy: ${{ steps.check.outputs.deploy }}
       version: ${{ steps.check.outputs.version }}
+      deploy: ${{ steps.check.outputs.deploy }}
     steps:
-      - name: Is this the newest release, and which version is downloadable?
+      - name: Check out source
+        if: inputs.tag == ''
+        uses: actions/checkout@v7
+      - name: Which version can be downloaded?
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          # A release run's head branch is its tag.
-          TAG: ${{ github.event.workflow_run.head_branch }}
-          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          NEWEST=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' \
-            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
-          if [ "$GITHUB_EVENT_NAME" != "workflow_run" ] || [ "$RUN_EVENT" = "workflow_dispatch" ]; then
-            LIVE=$(curl -fsS --max-time 20 https://baucord.com/version 2>/dev/null | tr -d '[:space:]' || true)
-            if [[ "$LIVE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              VERSION="$LIVE"
-              echo "version $VERSION, from the version file"
-            elif [ -n "$NEWEST" ]; then
-              VERSION="${NEWEST#v}"
-              echo "::warning::no version file at baucord.com/version; the site names the newest tag, $VERSION"
-            else
-              VERSION=""
-              echo "::warning::no version file and no release tag yet; the site names Cargo.toml's version"
-            fi
-            {
-              echo "deploy=true"
-              echo "version=$VERSION"
-            } >> "$GITHUB_OUTPUT"
+          if [ -n "$TAG" ]; then
+            { echo "version=${TAG#v}"; echo "deploy=true"; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$TAG" = "$NEWEST" ]; then
-            {
-              echo "deploy=true"
-              echo "version=${TAG#v}"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::$TAG is not the newest stable release ($NEWEST): the site stays"
+          VERSION=$(curl -fsS --max-time 20 https://baucord.com/version 2>/dev/null | tr -d '[:space:]' || true)
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            NEWEST=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' \
+              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
+            VERSION="${NEWEST#v}"
+            echo "::warning::no version file at baucord.com/version; the site names ${VERSION:-the version in Cargo.toml}"
           fi
+          # Main's pages speak of main's version, the privacy policy
+          # included. Until that version is out they wait for its train.
+          # *Run workflow* deploys them all the same.
+          CRATE=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          DEPLOY=true
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$VERSION" ] && [ "$CRATE" != "$VERSION" ]; then
+            DEPLOY=false
+            echo "::notice::main is at $CRATE and people have $VERSION: the site waits for the release. Run this workflow by hand to deploy now"
+          fi
+          { echo "version=$VERSION"; echo "deploy=$DEPLOY"; } >> "$GITHUB_OUTPUT"
 
+  # The train has made them already, in the same run.
   licenses:
-    if: >-
-      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-      (github.event.workflow_run.event == 'release' || github.event.workflow_run.event == 'workflow_dispatch') &&
-      github.event.workflow_run.conclusion == 'success')
+    if: ${{ inputs.tag == '' }}
     uses: ./.github/workflows/licenses.yml
-    with:
-      ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.ref }}
 
   deploy:
-    needs: [newest, licenses]
+    needs: [version, licenses]
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.deploy == 'true' }}
     runs-on: ubuntu-latest
-    if: needs.newest.outputs.deploy == 'true'
     steps:
       - name: Check out source
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.ref }}
+          ref: ${{ inputs.tag }}
       - name: Download license files
         uses: actions/download-artifact@v8
         with:
@@ -111,7 +94,7 @@ jobs:
           path: .
       - name: Stamp version into pages
         env:
-          VERSION: ${{ needs.newest.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -eu
           # The downloadable version (above); Cargo.toml's only on a site

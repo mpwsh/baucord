@@ -291,7 +291,7 @@ pub struct LinkStats {
 /// Video group counters for one outgoing track, cumulative since the
 /// track's first group. [`LinkStats`] sums these over every track of a
 /// connection; a relay reporting on one sharer wants only that
-/// sharer's (review P2-3).
+/// sharer's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrackStats {
     /// Groups opened on this track.
@@ -358,7 +358,7 @@ struct OutQueue {
     /// group's deadline is its oldest byte's age. One clock for the
     /// queue restarted at every chunk that left, so a viewer draining
     /// at any rate never tripped it, and bytes up to 2 s old still went
-    /// out on a downlink that also carries voice (P2-16).
+    /// out on a downlink that also carries voice.
     queued_at: VecDeque<Instant>,
     /// Bytes handed to the transport so far.
     written: usize,
@@ -403,7 +403,7 @@ impl OutQueue {
         while let Some(front) = self.pending.front() {
             // Handed over, not copied: the transport keeps a reference
             // to the same bytes — the ones a relay queued for every
-            // other viewer too (review P2-32).
+            // other viewer too.
             let mut chunk = [front.slice(self.offset..)];
             match conn.send_stream(id).write_chunks(&mut chunk) {
                 Ok(written) => {
@@ -684,8 +684,7 @@ impl Peer {
 /// One payload, put the way its lane carries it once, for sending to
 /// many peers ([`Driver::send_shared`]): each send shares the bytes
 /// where [`Driver::send`] builds them again — a relayed voice packet
-/// was copied twice per listener, a broadcast framed once per session
-/// (review P2-32).
+/// was copied twice per listener, a broadcast framed once per session.
 #[derive(Debug, Clone)]
 pub struct Shared {
     lane: Lane,
@@ -829,7 +828,7 @@ pub struct Driver {
     /// the host next asks for transmits or timers — not once per send.
     /// A keyframe relayed to a viewer was thirty sends and thirty
     /// drains of that viewer's connection; several speakers' packets in
-    /// one pass now leave in one UDP datagram (review P2-31).
+    /// one pass now leave in one UDP datagram.
     dirty: Vec<ConnectionHandle>,
     dirty_at: Option<Instant>,
     /// Connections refused for want of a seat.
@@ -1288,7 +1287,7 @@ impl Driver {
     // ── Timers ──────────────────────────────────────────────────────
 
     /// The latest instant [`Self::handle_timeouts`] must run by, if no
-    /// datagram arrives first (review P1-2). A loop sleeps until then or
+    /// datagram arrives first. A loop sleeps until then or
     /// until the socket is readable, and never ticks on a fixed short
     /// interval: every datagram is handled the moment it lands, and
     /// nothing below runs late.
@@ -1317,7 +1316,7 @@ impl Driver {
     /// due (deadline resets, media pacing, deferred closes) — for the
     /// peers that have any: one whose next deadline is still ahead and
     /// that nothing was queued for is not touched. Every peer used to
-    /// be drained on every call (review P2-31); what moves a peer
+    /// be drained on every call; what moves a peer
     /// between its deadlines is a datagram from it, and
     /// [`Self::handle_datagram`] drains it then.
     pub fn handle_timeouts(&mut self, now: Instant) {
@@ -1428,7 +1427,7 @@ impl Driver {
         let result = match lane {
             Lane::Voice | Lane::SystemAudio => send_datagram(p, lane, bytes, &mut self.events),
             // Over the lane's frame budget, the peer's decoder would
-            // refuse it and the stream with it: refused here (P3-11).
+            // refuse it and the stream with it: refused here.
             Lane::Control | Lane::Signal if bytes.len() > lane.max_frame_bytes() => {
                 Err(SendError::TooLarge(lane, bytes.len()))
             }
@@ -1604,7 +1603,7 @@ impl Driver {
     /// The peers with something to read ([`Self::recv`],
     /// [`Self::recv_video`]). A server asked every client for every
     /// lane on every pass: six queue lookups a client, nearly all of
-    /// them empty (review P2-31).
+    /// them empty.
     #[must_use]
     pub fn readable(&self) -> Vec<PeerId> {
         self.peers
@@ -1751,8 +1750,7 @@ impl Driver {
 
     /// Stop receiving a media stream (QUIC `STOP_SENDING`): its sender
     /// stops sending, and what is queued here from it goes. A download
-    /// cancelled used to go on arriving to its end, for nothing (review
-    /// 2026-10, P3-44). Old peers handle it as the stream reset it is.
+    /// cancelled used to go on arriving to its end, for nothing. Old peers handle it as the stream reset it is.
     pub fn stop_media(&mut self, now: Instant, peer: PeerId, stream: MediaStream) {
         let Some(handle) = self.ids.get(&peer).copied() else {
             return;
@@ -2573,8 +2571,7 @@ fn map_connection_error(
             DisconnectReason::AlpnMismatch
         }
         // The waiting room's (or a full server's) refusal: it read as an
-        // unclassified transport error, which the client took as final
-        // (review 2026-10, P2-16).
+        // unclassified transport error, which the client took as final.
         ConnectionError::ConnectionClosed(close)
             if u64::from(close.error_code) == CONNECTION_REFUSED_CODE =>
         {

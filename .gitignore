@@ -24,3 +24,4 @@ baucord.db-wal
 *.mobileprovision
 .env
 .env.*
+__pycache__/

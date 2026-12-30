@@ -37,7 +37,7 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
 ///
 /// A buffer more than twice the size asked for is not handed out: after
 /// a 4K share its 33 MB buffers served 8 MB pictures, most of each
-/// unused (review 2026-10, P3-37). One of them is freed instead each
+/// unused. One of them is freed instead each
 /// time nothing fits, so they leave as the smaller pictures come.
 #[must_use]
 pub fn take(len: usize) -> Vec<u8> {
@@ -93,7 +93,7 @@ pub fn retain() {
 /// what it holds and keeps nothing more — a picture still on its way to
 /// the screen is freed when it comes back. The pool used to hold its
 /// six largest buffers for the rest of the run: 50 MB after one 1080p
-/// stream, 88 MB after a 1440p one (review P2-43).
+/// stream, 88 MB after a 1440p one.
 pub fn release() {
     if let Ok(mut pool) = POOL.lock() {
         pool.users = pool.users.saturating_sub(1);

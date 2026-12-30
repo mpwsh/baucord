@@ -22,7 +22,7 @@ directory is Rust: `app/build.gradle.kts` runs `cargo ndk` on the
    - *Virtual Device Manager*: create a device with a **Google APIs,
      x86_64, API 36** image (any phone profile).
 2. **Rust targets** — from inside the repo, so they land on the pinned
-   1.95 toolchain (`rust-toolchain.toml`), not on `stable`:
+   toolchain (`rust-toolchain.toml`), not on `stable`:
    ```powershell
    cd <repo>
    rustup target add aarch64-linux-android x86_64-linux-android
@@ -106,7 +106,7 @@ things happen there for the first time and take minutes: Slint's
 Android backend compiles its Java helper (needs `JAVA_HOME` and
 `ANDROID_HOME`), and `skia-bindings` downloads a prebuilt Skia for
 `x86_64-linux-android` from GitHub (if it says it is *building* Skia
-instead, stop and read ANDROID-SPEC.md §13). Then:
+instead, stop and read ANDROID-SPEC.md §3). Then:
 
 ```powershell
 # start the AVD from Studio's Device Manager, then
@@ -139,9 +139,7 @@ on a sharing user opens the viewer as a page (hardware H.264 decode
 through MediaCodec — the first `MediaCodec …: decoding video/avc`,
 `output layout` and `first picture` lines in logcat say which decoder
 the device picked and how its frames are laid out; Back or *Stop
-watching* leaves it). The admin panel is a desktop window ("Not
-available on phones yet"); on a phone the slash commands stand in
-(`/reports` for reports).
+watching* leaves it). The admin panel is a page, as on the desktop.
 
 The log file is `files/baucord.log` inside the app's private
 directory; on a debug build `adb shell run-as dev.baucord cat
@@ -174,17 +172,17 @@ sideload for testing.
 | `-PcargoFeatures=` | *(empty = the app)* | `hello` for the smoke test |
 
 `cargoFeatures` also lives in `gradle.properties`; `cargoTargets` can be set there too. Two more the release workflow
-passes: `-PbaucordVersionCode=` (the run number) and
+passes: `-PbaucordVersionCode=` (minutes since 1970) and
 `-PbaucordVersionName=` (the tag); local builds default to 1 / the
 workspace version. `run.ps1` builds with the versionCode already
 installed on the target instead: a phone that has the CI or website
-APK (run number N) refuses a lower code, and the same code installs
+APK refuses a lower code, and the same code installs
 over it while the next CI build still installs over this one. The `std-widgets` style is **fluent on every target,
 Android included**: `crates/ui/build.rs` names no style, and the Slint
 compiler then uses fluent (only an explicit `native` would pick material
 for Android). Fluent's scroll views do not pan on a drag, so the app
 turns panning on itself where the host is a touch screen
-(`State.touch-host`, ANDROID-SPEC.md D27). `SLINT_STYLE=material` in
+(`Theme.touch`, ANDROID-SPEC.md D27). `SLINT_STYLE=material` in
 the environment would switch the phone's widgets to material, which
 would change how every picker, field and switch looks.
 
@@ -202,12 +200,11 @@ D52). Gradle compiles them with the app; there is no Kotlin. Their methods are o
 code, so release builds keep `isMinifyEnabled = false` (R8 would strip
 them).
 
-The launcher icon is `assets/icons/icon.png` at the repo root, the
-desktop's: the `baucordDebugLauncherIcon` / `baucordReleaseLauncherIcon` tasks render it into the adaptive
+The launcher icon is `assets/icons/icon-dog.png` at the repo root: the `baucordDebugLauncherIcon` / `baucordReleaseLauncherIcon` tasks render it into the adaptive
 icon's foreground at every density on each build (ANDROID-SPEC.md D36).
 Change the PNG and the next build picks it up. The notifications'
 status-bar icon is different: Android draws it as a white silhouette,
-so `notification-icon.py` (Pillow) cuts the dog out of `icon.png` into
+so `notification-icon.py` (Pillow) cuts the dog out of the icon into
 `app/src/main/res/drawable-*/ic_stat_baucord.png`; it is tuned to the
 current picture, run by hand and committed — re-run it (and check the
 result) when the icon changes. The manifest also opts out of predictive back
@@ -216,9 +213,10 @@ API 36 is otherwise never sent the Back key. ANDROID-SPEC.md D29–D30.
 
 ## 6. Releases
 
-There is no push/PR build — day-to-day testing is local. When a GitHub
-Release is **published**, `.github/workflows/android-release.yml`
-builds, in one Gradle run (`assembleRelease bundleRelease`, arm64):
+Pull requests only type-check the app. When a GitHub Release is
+**published**, the release train (`.github/workflows/release-train.yml`)
+calls `android-release.yml`, which builds in one Gradle run
+(`assembleRelease bundleRelease`, arm64):
 
 - **The APK**, signed with the release key, attached to the release as
   `baucord-<tag>-android-arm64.apk` (`baucord-v1.2.0-android-arm64.apk`:
@@ -236,16 +234,14 @@ builds, in one Gradle run (`assembleRelease bundleRelease`, arm64):
   upload it in Play Console (*Test and release → Internal testing →
   Create new release*). PLAY-STORE.md §4.
 
-The run is two jobs. `android` builds and signs; `publish` attaches
-the APK to the release, puts it on the website and sends the bundle
-to Play — and runs only once `pr-check` (format, lints, tests), run
-on the tagged commit beside the build, has passed. A release never
-hands out a build that failed them (review 2026-10-27, P1-4). The
-build job holds the signing key and nothing else; the Play credential
-and the token that writes to the release live in `publish` alone.
+`android` builds and signs, and `play` sends the bundle to Play. The
+train's `publish` job attaches the APK to the release and puts it on the
+website, once every platform is built and `pr-check` has passed on the
+tagged commit. The job that builds holds the signing key and nothing
+else.
 
-Both have versionCode = the run number and versionName = the tag
-without its `v` (ANDROID-SPEC.md D55), so Play and GitHub builds of a
+Both have versionCode = minutes since 1970, given by the train, and
+versionName = the tag without its `v` (ANDROID-SPEC.md D55), so Play and GitHub builds of a
 release are the same version. Gradle builds both unsigned; later steps
 sign them, the APK first (and publish it) and then the bundle, so the
 key is never in the environment while cargo and the build scripts
@@ -280,18 +276,11 @@ if it is RSA of 2048 bits or more: `keytool -list -v -keystore
 baucord-release.jks` shows *Subject Public Key Algorithm*.
 
 Without the key both outputs stay unsigned, artifacts only: the APK is
-never attached or published, and Play refuses the bundle. *Run
-workflow* on the Actions tab with the default input is a dry run of the
-chosen branch: same build, artifacts only (signed with the same key, so the APK
-installs over a release for testing). With a release tag as the input (`v1.1.7`)
-it rebuilds that release instead — the tag's code, the branch's
-workflow — and attaches the APK to the existing release and the
-website: the fix when a release's own run broke on CI (re-running that
-run uses the workflow as it was at the tag, so it breaks again).
-ANDROID-SPEC.md D54. A rebuild gets a new run number, so its bundle can
-go to Play after the first one — on a manual run only when its *play*
-box is ticked; a published release uploads whenever the secret is
-there.
+never attached or published, and Play refuses the bundle. *Run workflow*
+on `android-release.yml` is a dry run of the chosen branch: the same
+build, artifacts only. To build a release again, run the **release train**
+by hand with its tag, and *part* set to `android` for this platform alone;
+it goes to Play only when the *stores* box is ticked.
 
 ### 6a. Uploading to Play from the workflow
 
@@ -320,9 +309,8 @@ Before the first upload from the workflow: the app must exist in Play
 Console with one bundle uploaded by hand (the API can create neither
 an app nor its first release — the internal test of PLAY-STORE.md §3
 step 4 covers it); the `versionCode` the API sends must be higher than
-every build on every track, and ours is the run number, so the
-hand-uploaded build must have used a run number too, not a local
-count; and the permission grant can take up to a day to reach the API,
+every build on every track. Ours is minutes since 1970, so a later build
+is always higher; and the permission grant can take up to a day to reach the API,
 so a first *The caller does not have permission* is usually time, not
 a mistake.
 
@@ -335,9 +323,7 @@ tagging**, they are what testers read in the Play Store. If Play
 answers that the edit cannot be sent for review automatically (a
 listing change is pending review in the Console), finish that review
 first or set the step's `changesNotSentForReview` to `true` for the
-one run. Build numbers come from `github.run_number`, which only grows
-per workflow *file*: renaming `android-release.yml` resets it and Play
-refuses the lower `versionCode`; if that ever happens, add an offset.
+one run.
 Keyless authentication (Workload Identity Federation through
 `google-github-actions/auth`) is the same upload with more Cloud
 setup: a later improvement, not a blocker.

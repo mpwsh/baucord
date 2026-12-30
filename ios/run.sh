@@ -102,7 +102,7 @@ fi
 
 # -- Version ------------------------------------------------------------
 # The crates' version — the public crates move together and every
-# platform ships that number (SESSION-GUIDE.md §4) — and a build number
+# platform ships that number (docs/rules/protocol.md) — and a build number
 # that grows with every commit (TestFlight refuses one it has seen).
 # Base.xcconfig includes the file; it is rewritten on every run, so
 # builds from Xcode's window get it too, and the cargo phase refuses to
@@ -111,8 +111,8 @@ VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' "$REPO/Cargo.toml")"
 [ -n "$VERSION" ] || die "no version line in Cargo.toml"
 BUILD_NUMBER="$(git -C "$REPO" rev-list --count HEAD 2>/dev/null || echo 1)"
 printf '%s\n' \
-  "// Written by ios/run.sh from crates/ios/Cargo.toml and the commit count. Do not edit." \
-  "MARKETING_VERSION = $VERSION" \
+  "// Written by ios/run.sh from Cargo.toml and the commit count. Do not edit." \
+  "MARKETING_VERSION = ${VERSION%%-*}" \
   "CURRENT_PROJECT_VERSION = $BUILD_NUMBER" > "$IOS/Config/Version.xcconfig"
 say "version $VERSION (build $BUILD_NUMBER)"
 
@@ -270,7 +270,7 @@ BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.p
 
 # -- Install + launch ---------------------------------------------------
 # Diagnostic switches reach the app as environment variables of this
-# launch only (IOS-SPEC.md §14 D40); opened from the home screen it runs
+# launch only (IOS-SPEC.md D40); opened from the home screen it runs
 # as normal. The values are fixed words, so the JSON needs no escaping.
 ENV_JSON=""
 add_env() {

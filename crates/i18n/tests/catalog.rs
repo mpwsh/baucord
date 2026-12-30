@@ -9,7 +9,7 @@
 //! left behind by code that moved on, in each of three files, and
 //! translators kept translating them (the review's dead-code list).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -109,6 +109,7 @@ fn tr_properties() -> (BTreeSet<String>, BTreeSet<String>) {
 
 #[test]
 fn the_three_catalogs_hold_the_same_messages() {
+    // In one order: a message is read beside its translations.
     let english = ids_of("en.ftl");
     let unique: BTreeSet<&String> = english.iter().collect();
     assert_eq!(unique.len(), english.len(), "en.ftl says a message twice");
@@ -121,6 +122,7 @@ fn the_three_catalogs_hold_the_same_messages() {
             missing.is_empty() && extra.is_empty(),
             "{locale}: missing {missing:?}, not in en.ftl {extra:?}"
         );
+        assert_eq!(ids_of(locale), english, "{locale}: another order");
     }
 }
 
@@ -143,4 +145,52 @@ fn every_message_and_every_tr_property_is_used() {
         unused.is_empty(),
         "messages nothing shows — remove them from every catalog: {unused:?}"
     );
+}
+
+/// What each message of a catalog is told and picks by: its `$names`
+/// and the keys of its variants.
+fn shapes_of(locale: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let path = workspace().join("crates/i18n/locales").join(locale);
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut shapes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut current = String::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        if let Some((id, _)) = line.split_once('=')
+            && is_id(id.trim_end())
+        {
+            current = id.trim_end().to_string();
+        }
+        let shape = shapes.entry(current.clone()).or_default();
+        for after in line.split('$').skip(1) {
+            let name = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            shape.extend(name.take(1).map(|n| format!("${n}")));
+        }
+        if let Some((key, _)) = line
+            .trim_start()
+            .trim_start_matches('*')
+            .strip_prefix('[')
+            .and_then(|l| l.split_once(']'))
+        {
+            shape.insert(format!("[{key}]"));
+        }
+    }
+    shapes
+}
+
+/// A translation that forgets a variant shows the default one instead,
+/// and one that forgets a name leaves it out: neither fails anywhere.
+#[test]
+fn a_translation_has_the_names_and_variants_of_the_english() {
+    let english = shapes_of("en.ftl");
+    for locale in ["es-AR.ftl", "pt-BR.ftl"] {
+        let mut theirs = shapes_of(locale);
+        for (id, shape) in &english {
+            let theirs = theirs.get_mut(id).expect("the same messages, tested above");
+            // Only English writes "3rd".
+            if shape.contains("$suffix") {
+                theirs.insert("$suffix".to_string());
+            }
+            assert_eq!(theirs, shape, "{locale}: `{id}`");
+        }
+    }
 }

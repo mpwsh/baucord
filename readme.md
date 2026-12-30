@@ -14,7 +14,8 @@ without transcoding; only a recording makes it decode and mix voice
 
 Working on the code? Start with [`START-HERE.md`](START-HERE.md).
 [`ARCHITECTURE.md`](ARCHITECTURE.md) is how the pieces fit together,
-[`PRODUCTION-PLAN.md`](PRODUCTION-PLAN.md) what is left.
+[`PRODUCTION-PLAN.md`](PRODUCTION-PLAN.md) what is left,
+[`docs/DECISIONS.md`](docs/DECISIONS.md) what was decided.
 
 ## Workspace
 
@@ -73,8 +74,11 @@ Working on the code? Start with [`START-HERE.md`](START-HERE.md).
   channel, with message history, inline links, images, gifs, and an
   emoji picker. Images are relayed on a paced stream so a 10 MB paste
   never dents anyone's voice. Joins, leaves and shares go to an
-  Activity view behind General's header instead of between the
-  messages
+  Activity view behind Chat's header instead of between the
+  messages. A message is up to 2,000 characters
+- **Cameras** — in a voice channel, from the desktops and the phones
+- **Recording** — a channel's call as one file, with a transcript where
+  the server makes them
 - **Accounts without registration** — your device's key is your
   identity; an invite code lets a new key in, with the role the invite
   carries. Roles (built-in and custom, with badges), moderation (mute,
@@ -84,7 +88,7 @@ Working on the code? Start with [`START-HERE.md`](START-HERE.md).
   seeing and hearing them (and their DMs); report a message or a
   person to the server's moderators; delete your account on a server,
   with everything you posted, from Settings
-- **History, DMs and files** — the server keeps General's history and
+- **History, DMs and files** — the server keeps the chat's history and
   replays it, direct messages are delivered when the other side comes
   back, files and pictures travel by content hash
 - **Profiles** — a name colour and style, an avatar, levels
@@ -109,6 +113,8 @@ Working on the code? Start with [`START-HERE.md`](START-HERE.md).
   `baucord-gateway`: JSON events and actions over a WebSocket, PCM in
   to play. [baucord.com/bots.html](https://baucord.com/bots.html)
 - **Three languages** — English, Español (Argentina), Português (Brasil)
+- **From the keyboard** — every control on the desktop has a Tab stop,
+  a visible ring and a name
 - **Stays out of the way** — closes to the tray with the call running;
   the client idles around 40 MB of RAM on Windows (more on macOS and
   Linux, where the figure counts shared pages)
@@ -122,7 +128,7 @@ Working on the code? Start with [`START-HERE.md`](START-HERE.md).
 
 ### Prerequisites
 
-- Rust 1.95 (`rust-toolchain.toml` pins it; CI builds and lints with exactly that, and a newer clippy can pass code 1.95 rejects; edition 2024)
+- Rust 1.100.1 (`rust-toolchain.toml` pins it; CI builds and lints with exactly that; edition 2024)
 - FFmpeg **7.1** libraries (for screen share encode/decode): the
   `ffmpeg-next` 8 bindings do not build against FFmpeg 8
 - CMake (the Opus codec is built from source); with CMake 4, set
@@ -241,8 +247,10 @@ recording:                              # voice channel recording (1.5)
   max_concurrent: 2                     # recordings at once on the server
   total_cap_gb: 10                      # a start is refused at this much on disk
   retain_days: 30                       # 0 = keep recordings forever
-  transcribe: false                     # a transcript with each recording (1.7.0;
-                                        # the Docker image only)
+  transcribe: false                     # a transcript with each recording; needs the
+                                        # Docker image, or `--features transcribe`
+  transcribe_model: parakeet            # or canary, which is told the language
+  # transcribe_language: es             # with canary only
 limits:
   max_sharers: 8                        # screen shares at once
   max_viewers_per_stream: 16
@@ -250,10 +258,10 @@ limits:
 ```
 
 A recording is started by someone with the `record` permission (the
-built-in `recorder` role has it, as admins do) from the channel's
+`recorder` role the server starts with has it, as admins do) from the channel's
 right-click menu or `/record`, and is one WAV of everyone's voice. It is
-delivered to the people who were in the channel while it ran, by
-"Server" in their DMs, and to nobody else. Its start and stop show in
+delivered by "Server" in their DMs to the people who were in the channel
+when it started, and to nobody else; whoever joins later is not recorded. Its start and stop show in
 the activity and the audit log. The files live with the other files
 in `blobs/`, the running ones in `recordings/` beside it, both in
 `server backup`.
@@ -309,10 +317,6 @@ beta ([`ios/README.md`](ios/README.md)). The desktop apps update
 themselves. The client's own identity key (`identity.key`) lives
 next to it; it signs the handshake so the server can derive a stable
 user id, and never leaves the machine.
-
-One setting has no switch in the app: `"pointer": false` under
-`"share"` in `settings.json` keeps the mouse pointer out of a Windows
-screen share (it is drawn in by default).
 
 A server entry holds the address, the pinned fingerprint, an invite
 code waiting to be used, and the channel passwords you saved. Paste an invite string into the identity field to verify

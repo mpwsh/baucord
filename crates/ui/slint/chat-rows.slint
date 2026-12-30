@@ -1,0 +1,739 @@
+// chat-rows.slint — one component per kind of row in the chat.
+//
+// Kinds (`ChatRow.kind`): 0 a message, 1 a system line, 2 a picture,
+// 3 a ```-fenced block, 4 a day divider, 5 a file card. The pane
+// (chat.slint) picks one per row; a ListView holds only those in view.
+//
+// Two densities (Settings → General → Chat). Cozy, the default, has the
+// author's picture in a gutter, a header (name, time) on the first
+// message of a run, and bodies below; a continuation (same author within
+// five minutes) shows only its body, aligned. Compact is one line per
+// message: name, time, body. A DM's lines are bubbles.
+//
+// The history is one Tab stop with a ring that moves over its rows
+// (chat.slint), so nothing in a row takes the Tab key: what a row's
+// buttons do is also in its menu.
+
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, ChatRow, ChatSelect } from "globals.slint";
+import { Pressable, Ring } from "kit/pressable.slint";
+import { Btn, BtnKind, ToolIcon } from "kit/buttons.slint";
+import { GroupHeader } from "kit/list.slint";
+import { Avatar, Glyph, ProgressBar } from "kit/marks.slint";
+
+/// Whether the read-only texts of the rows may take the focus. A
+/// TextInput is a Tab stop whenever it is enabled, so a row's is enabled
+/// only under the pointer, which can select in it, and a Tab turns that
+/// off until the pointer moves again.
+export global RowTexts {
+    in-out property <bool> live: true;
+}
+
+/// A message's text that is not styled: read-only, for the mouse to
+/// select in.
+component PlainText inherits TextInput {
+    in property <bool> pointed;
+    enabled: (root.pointed && RowTexts.live) || root.has-focus;
+    read-only: true;
+    single-line: false;
+    wrap: word-wrap;
+    color: Theme.text;
+    font-size: Theme.message;
+    // The row says its words to a screen reader.
+    accessible-role: AccessibleRole.none;
+    selection-background-color: Theme.highlight;
+    selection-foreground-color: Theme.on-highlight;
+    // Printable characters go to the composer (see Logic.type-through);
+    // the rest (⌘C, arrows) stays here for the selection.
+    key-pressed(ev) => {
+        if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
+            && ev.text != "") {
+            if (Logic.type-through(ev.text)) { return accept; }
+        }
+        reject
+    }
+}
+
+/// The author's picture in the gutter, on the first row of a run.
+/// Hovering it summons the profile card (the host maps the name to
+/// the roster row; someone who left gets none).
+component Gutter inherits Rectangle {
+    in property <ChatRow> data;
+    /// A right-click on the picture: the row opens its menu there
+    /// (the tile's own TouchArea would otherwise swallow it).
+    callback context(x: length, y: length);
+    /// The pointer (on touch: a finger) is on the picture.
+    callback hovered(bool);
+    property <length> side: 36px;
+    width: Theme.chat-gutter;
+    height: root.side;
+    tile := Avatar {
+        x: Theme.gap-sm;
+        side: root.side;
+        height: root.side;
+        source: data.avatar;
+        has-image: data.has-avatar;
+        initial: data.initial;
+        tint: data.tile-tint;
+        TouchArea {
+            width: Math.max(parent.width, Theme.target);
+            height: Math.max(parent.height, Theme.target);
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.context(self.absolute-position.x + self.mouse-x,
+                        self.absolute-position.y + self.mouse-y);
+                }
+            }
+            changed has-hover => {
+                if (self.has-hover) {
+                    State.card-x = tile.absolute-position.x;
+                    State.card-y = tile.absolute-position.y;
+                    State.card-anchor-h = tile.height;
+                }
+                Logic.author-hovered(data.user, self.has-hover);
+                root.hovered(self.has-hover);
+            }
+        }
+    }
+}
+
+component Author inherits Text {
+    in property <ChatRow> data;
+    text: data.user;
+    color: data.has-name-color ? data.name-color : Theme.strong;
+    font-size: Theme.body;
+    font-weight: data.name-style == 2 ? Theme.semibold : Theme.bold;
+    font-italic: data.name-style == 2;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Stamp inherits Text {
+    color: Theme.text-faint;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+/// Name and time, on the first row of a run.
+component RowHeader inherits HorizontalLayout {
+    in property <ChatRow> data;
+    spacing: Theme.gap-sm;
+    height: Theme.chat-header;
+    alignment: start;
+    Author { data: root.data; }
+    if State.show-timestamps : Stamp { text: root.data.ts; }
+}
+
+/// What a person's row has around its body, whatever the body is: the
+/// roster's hover tint, the right-click (and, on touch, the held
+/// finger) that opens the row's menu, the author's picture in the
+/// gutter and the name line on the first row of a run, and the fold of a
+/// long text. The row puts its body inside and says where the name line
+/// goes.
+component RowFrame inherits Rectangle {
+    in property <ChatRow> data;
+    /// The keyboard's ring is on this row.
+    in property <bool> ringed: false;
+    /// The body is in its selectable plain view: told to the host with
+    /// the menu request (a text row's; false elsewhere).
+    in property <bool> selecting: false;
+    /// Where the row's content starts, from its top edge.
+    in property <length> top;
+    /// The name line: whether this row has one, where it starts and
+    /// what it leaves free on the right.
+    in property <bool> header-shown: root.cozy && root.head;
+    in property <length> header-x: Theme.chat-gutter;
+    in property <length> header-margin: Theme.gap-sm;
+    /// A DM is open: its lines are bubbles, ours on the right, with no
+    /// picture or name (1.5; the header says who it is with).
+    out property <bool> bubble: State.active-dm >= 0;
+    out property <bool> mine: root.bubble && root.data.own;
+    out property <bool> cozy: !State.compact-rows && !root.bubble;
+    out property <bool> head: !root.data.continuation && !root.bubble;
+    /// A long press opened the menu and the finger is still down: its
+    /// release is not a tap.
+    out property <bool> held: false;
+    /// The pointer is somewhere on the row.
+    out property <bool> pointed: ctx.has-hover;
+
+    // ── A long text folds to twelve lines ──────────────────────────
+    /// The height of twelve lines of the row's text, and of all of it.
+    in property <length> twelve;
+    in property <length> whole;
+    // More than half a line past the twelve: a bold line or an emoji
+    // may stand a little taller.
+    property <length> most: root.twelve * 12.5 / 12;
+    out property <bool> long: root.twelve > 0px && root.whole > root.most;
+    out property <length> shown: root.long && !root.data.expanded ? root.twelve : root.whole;
+    /// Where the button that shows the rest goes, and the room it takes.
+    in property <length> fold-x;
+    in property <length> fold-y;
+    out property <length> fold-room: root.long ? 32px : 0px;
+    /// The rest is to be shown (`true`) or put away. The pane does it:
+    /// it is what keeps the reader's place. `by` is how much the row
+    /// grows or shrinks.
+    callback fold(on: bool, by: length);
+    public function toggle-fold() {
+        root.fold(!root.data.expanded, root.whole - root.twelve);
+    }
+
+    // Asked by a menu, or by a key.
+    property <bool> fold-asked: State.fold-row >= 0 && State.fold-row == root.data.row-id;
+    changed fold-asked => {
+        if (self.fold-asked) {
+            State.fold-row = -1;
+            if (root.long) { root.toggle-fold(); }
+        }
+    }
+    /// The Menu key, or Enter, on the ring: the menu opens under the row.
+    in property <bool> menu-asked: false;
+    changed menu-asked => {
+        if (self.menu-asked) {
+            root.context-menu(self.absolute-position.x + Theme.chat-gutter,
+                self.absolute-position.y + self.height);
+        }
+    }
+
+    /// Open the row's menu at window coordinates.
+    public function context-menu(x: length, y: length) {
+        Logic.row-context(root.data, root.selecting, root.long, x, y);
+    }
+
+    accessible-role: list-item;
+    accessible-label: "\{root.data.user}, \{root.data.ts}. \{root.data.deleted ? Tr.chat-deleted-placeholder : root.data.body}";
+
+    // The TouchArea wraps the content, so its hover holds over the
+    // text bodies as well. None while messages are picked: the hover
+    // tint is opaque and would hide the pick tint under it.
+    border-radius: Theme.radius-sm;
+    background: ctx.has-hover && !Theme.touch && !root.bubble && !ChatSelect.active ? Theme.hover : transparent;
+    animate background { duration: Theme.quick; easing: ease-out; }
+
+    /// A finger on the author's picture: holding it is the person's
+    /// card (as on a roster row), not the message's menu.
+    property <bool> on-avatar: false;
+    property <bool> pressing: ctx.has-hover && !root.on-avatar;
+    changed pressing => {
+        if (!self.pressing) { root.held = false; }
+    }
+    Timer {
+        interval: 500ms;
+        running: State.touch-host && root.pressing && !root.held;
+        triggered => {
+            root.held = true;
+            root.context-menu(ctx.absolute-position.x + ctx.mouse-x,
+                ctx.absolute-position.y + ctx.mouse-y);
+        }
+    }
+    // Under everything: a read-only body ignores right-clicks, so
+    // they land here.
+    ctx := TouchArea {
+        pointer-event(ev) => {
+            RowTexts.live = true;
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu(self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y);
+            }
+        }
+        // A row reused for another message, or a picture that went
+        // away under the pointer, never sends its own exit.
+        changed has-hover => {
+            if (!self.has-hover) { root.on-avatar = false; }
+        }
+        Rectangle {
+            if root.cozy && root.head : Gutter {
+                x: 0px;
+                y: root.top;
+                data: root.data;
+                context(x, y) => { root.context-menu(x, y); }
+                hovered(on) => { root.on-avatar = on; }
+            }
+            if root.header-shown : RowHeader {
+                x: root.header-x;
+                y: root.top;
+                width: parent.width - root.header-x - root.header-margin;
+                data: root.data;
+            }
+            @children
+            if root.long : Btn {
+                // Its words start where the text does.
+                x: root.fold-x - Theme.gap-md + 2px;
+                y: root.fold-y + (root.fold-room - self.height) / 2;
+                width: self.min-width;
+                kind: BtnKind.flat;
+                small: true;
+                tab-stop: false;
+                has-icon: true;
+                icon: root.data.expanded ? IconSet.ChevronUp : IconSet.ChevronDown;
+                text: root.data.expanded ? Tr.chat-show-less : Tr.chat-show-more;
+                clicked => { if (!root.held) { root.toggle-fold(); } }
+            }
+        }
+    }
+    // Inside the row: the list clips what is outside.
+    Rectangle {
+        x: Theme.gap-xs;
+        y: Theme.gap-xs;
+        width: parent.width - 2 * Theme.gap-xs;
+        height: parent.height - 2 * Theme.gap-xs;
+        Ring { on: root.ringed; corner: Theme.radius-sm; }
+    }
+}
+
+export component MessageRow inherits RowFrame {
+    /// A styled row can be switched to its plain view, which has the
+    /// markup as it was typed (menu), and back.
+    in property <bool> select-mode: false;
+
+    // Which view is up: the selectable input for plain rows and for
+    // styled rows in select mode, the StyledText otherwise.
+    property <bool> plain-view: !root.data.styled || root.select-mode;
+    top: root.bubble ? (root.data.continuation ? 2px : Theme.gap-sm)
+        : root.cozy ? (root.head ? Theme.gap-md : 2px) : (root.head ? Theme.gap-xs : 1px);
+    property <length> header-h: root.cozy && root.head ? Theme.chat-header : 0px;
+    // A bubble: its text's own width up to three quarters of the row,
+    // the time under it on the right.
+    property <length> pad-x: Theme.gap-md;
+    property <length> pad-y: Theme.gap-sm;
+    property <length> meta-h: State.show-timestamps ? Theme.small + 3px : 0px;
+    property <length> bubble-max: root.width * 0.75 - 2 * root.pad-x - Theme.gap-xl;
+    property <length> inner-w: Math.max(Math.min(root.bubble-max,
+            measure.preferred-width + 2px),
+        when.preferred-width,
+        // Many short lines: room for the words of the fold.
+        measure.preferred-height > root.twelve ? 12 * Theme.small : 0px,
+        24px);
+    property <length> bubble-x: root.mine ? root.width - root.pad-x - root.inner-w - 2 * root.pad-x : root.pad-x;
+    height: root.bubble ? root.top + root.bubble-h + 2px
+        : root.top + root.header-h + cell.height + root.fold-room + (root.cozy ? 4px : 3px);
+    property <length> bubble-h: cell.height + root.fold-room + 2 * root.pad-y + root.meta-h;
+    selecting: root.select-mode;
+    whole: root.data.deleted ? gone.preferred-height
+        : root.plain-view ? body.preferred-height
+        : styled-body.preferred-height;
+    fold-x: cell.x;
+    fold-y: cell.y + cell.height;
+    // Measured off-layout, in a box of no size: an unwrapped text's
+    // width would otherwise become the list's minimum, and a
+    // horizontal scrollbar.
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        // What the cell shows: a deleted message has no body, and its
+        // bubble was as wide as its time ("Mess" of "Message deleted").
+        measure := Text {
+            text: root.data.deleted ? Tr.chat-deleted-placeholder
+                : root.data.edited ? "\{root.data.body} \{Tr.chat-edited-mark}" : root.data.body;
+            font-size: root.data.deleted ? Theme.body : Theme.message;
+            font-italic: root.data.deleted;
+        }
+    }
+    if root.bubble : Rectangle {
+        x: root.bubble-x;
+        y: root.top;
+        width: root.inner-w + 2 * root.pad-x;
+        height: root.bubble-h;
+        background: root.mine ? Theme.bubble-own : Theme.raised;
+        // The corner it is spoken from is the small one.
+        border-top-left-radius: Theme.radius-lg;
+        border-top-right-radius: Theme.radius-lg;
+        border-bottom-left-radius: root.mine ? Theme.radius-lg : Theme.radius-sm;
+        border-bottom-right-radius: root.mine ? Theme.radius-sm : Theme.radius-lg;
+        opacity: root.data.pending ? 0.6 : 1.0;
+    }
+    when := Text {
+        visible: root.bubble && State.show-timestamps;
+        x: root.bubble-x + root.pad-x + root.inner-w - self.preferred-width;
+        y: root.fold-y + root.fold-room + 1px;
+        text: root.data.ts;
+        // On a bubble the faint tone is short of 4.5:1.
+        color: Theme.text-dim;
+        font-size: Theme.small;
+    }
+
+    // Compact: name and time inline, in front of the body. Always
+    // instantiated (hidden in cozy) so the cell can read its width.
+    compact-head := HorizontalLayout {
+        x: Theme.gap-sm;
+        y: root.top;
+        width: self.preferred-width;
+        height: Math.min(cell.height, Theme.chat-header);
+        visible: !root.cozy && root.head;
+        spacing: Theme.gap-sm;
+        Author { data: root.data; }
+        if State.show-timestamps : Stamp { text: root.data.ts; }
+    }
+
+    // Plain messages render in a read-only TextInput (mouse selection +
+    // Ctrl/Cmd+C); styled ones in a StyledText (inline bold, italic,
+    // code and links). Both live in one cell; `visible` picks the
+    // active one and the cell tracks its height. A deleted message
+    // keeps its header and shows a muted placeholder instead.
+    cell := Rectangle {
+        x: root.bubble ? root.bubble-x + root.pad-x
+            : root.cozy ? Theme.chat-gutter
+            : root.head ? Theme.gap-sm + compact-head.preferred-width + Theme.gap-sm
+            : Theme.gap-sm + 20px;
+        y: root.bubble ? root.top + root.pad-y : root.top + root.header-h;
+        width: root.bubble ? root.inner-w
+            : parent.width - self.x - Theme.gap-sm
+            - (root.data.edited && !root.plain-view && !root.data.deleted ? mark.preferred-width + Theme.gap-sm : 0px);
+        height: root.shown;
+        clip: root.long;
+        body := PlainText {
+            x: 0;
+            y: 0;
+            width: 100%;
+            pointed: root.pointed;
+            visible: root.plain-view && !root.data.deleted;
+            text: root.data.edited ? "\{root.data.body} \{Tr.chat-edited-mark}" : root.data.body;
+            // Sent and waiting for the server: muted until acked.
+            color: root.data.pending ? Theme.text-faint : Theme.text;
+            // While messages are picked, the text's own selection (the
+            // press began in it) is not shown: the rows' highlight is.
+            selection-background-color: ChatSelect.active ? transparent : Theme.highlight;
+            selection-foreground-color: ChatSelect.active ? self.color : Theme.on-highlight;
+        }
+        styled-body := StyledText {
+            x: 0;
+            y: 0;
+            width: 100%;
+            visible: !root.plain-view && !root.data.deleted;
+            text: root.data.body-styled;
+            default-color: root.data.pending ? Theme.text-faint : Theme.text;
+            default-font-size: Theme.message;
+            link-color: Theme.highlight-text;
+            // Not under a finger: there a drag is the list's.
+            selectable: !State.touch-host;
+            selection-background-color: ChatSelect.active ? transparent : Theme.highlight;
+            selection-foreground-color: ChatSelect.active ? Theme.text : Theme.on-highlight;
+            link-clicked(url) => { if (!root.held) { Logic.link-clicked(url); } }
+        }
+        gone := Text {
+            x: 0;
+            y: 0;
+            width: 100%;
+            visible: root.data.deleted;
+            text: Tr.chat-deleted-placeholder;
+            color: Theme.text-faint;
+            font-size: Theme.body;
+            font-italic: true;
+        }
+    }
+    // The mark for a styled body: StyledText is pre-parsed, so it
+    // sits beside the cell rather than inside the text.
+    mark := Text {
+        x: cell.x + cell.width + Theme.gap-sm;
+        y: cell.y;
+        visible: root.data.edited && !root.plain-view && !root.data.deleted && !root.bubble;
+        text: Tr.chat-edited-mark;
+        color: Theme.text-faint;
+        font-size: Theme.small;
+    }
+}
+
+/// What the app or the server says in the conversation: one line in the
+/// middle, several from the left (a command's list reads as columns).
+export component SystemRow inherits Rectangle {
+    in property <ChatRow> data;
+    in property <bool> ringed: false;
+    height: body.preferred-height + 2 * Theme.gap-xs;
+    accessible-role: list-item;
+    accessible-label: root.data.body;
+    // Read-only input rather than Text: an invite code or a server
+    // notice is something people select and copy.
+    over := TouchArea {
+        // A finger has nothing to press here.
+        enabled: !Theme.touch;
+        pointer-event(ev) => { RowTexts.live = true; }
+        body := PlainText {
+            x: Theme.gap-sm;
+            y: Theme.gap-xs;
+            width: parent.width - 2 * Theme.gap-sm;
+            pointed: over.has-hover;
+            text: root.data.body;
+            color: Theme.text-faint;
+            font-size: Theme.small;
+            horizontal-alignment: self.preferred-height > 2 * self.font-size ? left : center;
+        }
+    }
+    Rectangle {
+        x: Theme.gap-xs;
+        y: Theme.gap-xs;
+        width: parent.width - 2 * Theme.gap-xs;
+        height: parent.height - 2 * Theme.gap-xs;
+        Ring { on: root.ringed; corner: Theme.radius-sm; }
+    }
+}
+
+/// "Thursday, August 27th" between two days, in the middle of its rule.
+export component DayMarkerRow inherits Rectangle {
+    in property <ChatRow> data;
+    height: head.preferred-height;
+    accessible-role: list-item;
+    accessible-label: root.data.body;
+    head := GroupHeader {
+        // Never wider than the row: a label's least width would be the
+        // list's, and a horizontal scrollbar.
+        width: root.width;
+        padding-left: Theme.gap-sm;
+        padding-right: Theme.gap-sm;
+        text: root.data.body;
+    }
+}
+
+/// A file (spec §7): a type word, the name, the size, and Save. Nothing
+/// is previewed; Save fetches the bytes into the Downloads folder.
+export component FileRow inherits RowFrame {
+    top: root.cozy && root.head ? Theme.gap-xs : 2px;
+    property <length> header-h: root.cozy && root.head ? Theme.chat-header + 2px : 0px;
+    property <bool> moving: root.data.transfer-kind != 0;
+    height: root.top + root.header-h + root.card-h + Theme.gap-xs;
+    header-margin: Theme.gap-md;
+    // Taller when the name takes a second line.
+    property <length> card-h: Math.max(60px, words.preferred-height + 2 * Theme.gap-sm);
+    property <length> card-w: Math.min(360px, root.width
+        - (root.bubble ? 24px : (root.cozy ? Theme.chat-gutter : Theme.gap-sm) + Theme.gap-md));
+    card := Rectangle {
+        x: root.mine ? parent.width - root.card-w - Theme.gap-md
+            : root.bubble ? Theme.gap-md : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
+        y: root.top + root.header-h;
+        width: root.card-w;
+        height: root.card-h;
+        border-radius: Theme.radius-md;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.rule;
+        opacity: root.data.pending ? 0.6 : 1.0;
+        HorizontalLayout {
+            padding: Theme.gap-sm;
+            spacing: Theme.gap-sm;
+            // The type word in a tile, where an image would be.
+            Rectangle {
+                width: 44px;
+                border-radius: Theme.radius-sm;
+                background: Theme.raised;
+                Text {
+                    // Inside the tile, whatever the word.
+                    width: parent.width - 4px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: root.data.file-kind;
+                    color: Theme.text-dim;
+                    font-size: Theme.small;
+                    font-weight: Theme.bold;
+                    overflow: elide;
+                }
+            }
+            words := VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+                // Two lines before the cut: on a phone one line held
+                // "Scr…". A name has few spaces: break anywhere.
+                name := Text {
+                    text: root.data.body;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: Theme.semibold;
+                    wrap: char-wrap;
+                    overflow: elide;
+                    height: Math.min(self.preferred-height,
+                        2.5 * (self.font-metrics.ascent - self.font-metrics.descent));
+                }
+                // The size — or, while bytes move, what is
+                // happening and how far along.
+                Text {
+                    text: root.data.file-meta;
+                    color: root.moving ? Theme.text-dim : Theme.text-faint;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
+                if root.moving : VerticalLayout {
+                    padding-top: 2px;
+                    ProgressBar { value: root.data.transfer-pct / 100; }
+                }
+            }
+            // Already saved: a check and Open, with a small
+            // re-download beside them.
+            if !root.moving && root.data.file-saved : Glyph {
+                icon: IconSet.Check;
+                size: 16px;
+                stroke: Theme.live;
+                stroke-width: Theme.stroke-strong;
+            }
+            if !root.moving : VerticalLayout {
+                alignment: center;
+                Btn {
+                    small: true;
+                    tab-stop: false;
+                    text: root.data.file-saved ? Tr.file-open : Tr.save;
+                    enabled: !root.data.pending;
+                    clicked => {
+                        if (root.held) { return; }
+                        if (root.data.file-saved) { Logic.file-open(root.data.row-id); }
+                        else { Logic.file-save(root.data.row-id); }
+                    }
+                }
+            }
+            if root.moving || root.data.file-saved : VerticalLayout {
+                alignment: center;
+                ToolIcon {
+                    size: Theme.touch ? Theme.target : 28px;
+                    icon-size: Theme.icon-sm;
+                    tab-stop: false;
+                    icon: root.moving ? IconSet.X : IconSet.Download;
+                    name: root.moving ? Tr.file-cancel : Tr.file-save-again;
+                    clicked => {
+                        if (root.held) { return; }
+                        if (root.moving) { Logic.file-cancel(root.data.row-id); }
+                        else { Logic.file-save(root.data.row-id); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A ```-fenced block, in a panel of its own.
+export component CodeRow inherits RowFrame {
+    top: root.head ? (root.cozy ? Theme.gap-sm : Theme.gap-xs) : 2px;
+    property <length> header-h: root.head ? Theme.chat-header : 0px;
+    property <length> left: root.bubble ? Theme.gap-md : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
+    height: root.top + root.header-h + panel.height + root.fold-room + 6px;
+    header-shown: root.head;
+    header-x: root.left;
+    whole: code.preferred-height;
+    fold-x: root.left;
+    fold-y: panel.y + panel.height;
+
+    panel := Rectangle {
+        x: root.left;
+        y: root.top + root.header-h;
+        width: parent.width - root.left - Theme.gap-sm;
+        height: root.shown + 2 * Theme.gap-sm;
+        background: Theme.bar;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.rule;
+        // By hand (no layout) so long lines can't inflate ancestors;
+        // a read-only TextInput keeps code selectable — the thing
+        // people copy most.
+        Rectangle {
+            x: Theme.gap-sm;
+            y: Theme.gap-sm;
+            width: parent.width - 2 * Theme.gap-sm;
+            height: root.shown;
+            clip: root.long;
+            code := PlainText {
+                x: 0;
+                y: 0;
+                width: 100%;
+                pointed: root.pointed;
+                text: root.data.body;
+                color: Theme.code;
+                font-family: "monospace";
+                font-size: Theme.small;
+            }
+        }
+    }
+}
+
+export component ImageRow inherits RowFrame {
+    // Fit within 360×280 like before, and never wider than the view.
+    property <length> avail: root.width - (root.bubble ? 24px
+        : (root.cozy ? Theme.chat-gutter : Theme.gap-sm) + Theme.gap-sm);
+    property <float> maxw: Math.min(360.0, avail / 1px);
+    property <float> scale: Math.min(1.0, Math.min(
+        maxw / Math.max(1.0, root.data.img-w),
+        280.0 / Math.max(1.0, root.data.img-h)));
+    property <length> disp-w: Math.max(1.0, root.data.img-w * scale) * 1px;
+    property <length> disp-h: Math.max(1.0, root.data.img-h * scale) * 1px;
+
+    top: root.head ? (root.cozy ? Theme.gap-sm : Theme.gap-xs) : 2px;
+    property <length> header-h: root.head ? Theme.chat-header : 0px;
+    property <length> left: root.mine ? root.width - root.disp-w - Theme.gap-md
+        : root.bubble ? Theme.gap-md : root.cozy ? Theme.chat-gutter : Theme.gap-sm;
+    height: root.top + root.header-h + disp-h + 6px;
+    header-shown: root.head;
+    header-x: root.left;
+
+    picture := Pressable {
+        x: root.left;
+        y: root.top + root.header-h;
+        width: root.disp-w;
+        height: root.disp-h;
+        border-radius: Theme.radius-md;
+        background: Theme.bar;
+        clip: true;
+        tab-stop: false;
+        name: Tr.menu-open-image;
+        enabled: root.data.transfer-kind == 0;
+        // Not the release of a long press (its menu is open).
+        clicked => { if (!root.held) { Logic.row-open-image(root.data.row-id); } }
+        // A finger held still is the row's own to answer.
+        menu(x, y) => {
+            if (!State.touch-host) {
+                root.context-menu(self.absolute-position.x + x, self.absolute-position.y + y);
+            }
+        }
+        // On touch: the finger is on it.
+        property <bool> played: self.hovered || self.down;
+        changed played => {
+            if (root.data.is-gif) { Logic.gif-hover(root.data.row-id, self.played); }
+        }
+        // A playing GIF's frame, or the picture as the host decoded it
+        // for this row (only rows on screen are built, so only they
+        // hold pixels). One decoded while the row shows fades in over
+        // its empty frame; one already decoded is simply there.
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.data.image.width > 0 ? root.data.image
+                : Logic.chat-picture(root.data.row-id, root.data.image-rev);
+            image-fit: contain;
+            opacity: self.source.width > 0 ? 1 : 0;
+            animate opacity { duration: Theme.quick; easing: ease-out; }
+        }
+    }
+    // On its way up: muted, with how far along it is and a ✕ over the
+    // picture.
+    if root.data.transfer-kind != 0 : Rectangle {
+        x: picture.x;
+        y: picture.y;
+        width: picture.width;
+        height: picture.height;
+        border-radius: Theme.radius-md;
+        background: Theme.scrim;
+        clip: true;
+        VerticalLayout {
+            alignment: center;
+            padding: Theme.gap-md;
+            spacing: Theme.gap-sm;
+            HorizontalLayout {
+                alignment: center;
+                spacing: Theme.gap-sm;
+                Text {
+                    text: root.data.file-meta;
+                    color: Theme.strong;
+                    font-size: Theme.small;
+                    font-weight: Theme.semibold;
+                    vertical-alignment: center;
+                }
+                ToolIcon {
+                    size: Theme.touch ? Theme.target : 28px;
+                    icon-size: Theme.icon-sm;
+                    faced: true;
+                    tab-stop: false;
+                    icon: IconSet.X;
+                    name: Tr.file-cancel;
+                    clicked => { if (!root.held) { Logic.file-cancel(root.data.row-id); } }
+                }
+            }
+            ProgressBar { value: root.data.transfer-pct / 100; }
+        }
+    }
+}

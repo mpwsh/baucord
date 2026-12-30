@@ -27,7 +27,7 @@ default = ["app"]
 # Always build this crate with `-p android`: a workspace-wide build
 # would unify `frontend/desktop` back in from the desktop crate.
 app = ["dep:frontend", "dep:client"]
-# M0's toolchain smoke test (spec §12): one Slint page in the theme's
+# M0's toolchain smoke test (ANDROID-SPEC.md D10): one Slint page in the theme's
 # colours, no engine. `cargo ndk … build -p android --no-default-features
 # --features hello` proves NDK + Skia prebuilt + Gradle + emulator
 # before the whole dependency tree is in play.

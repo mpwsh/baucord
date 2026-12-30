@@ -1,56 +1,52 @@
-# Builds the server image and pushes it to Docker Hub on release.
-# Manual run with a tag rebuilds that release using this branch's Dockerfile;
-# without a tag it only builds.
+# Builds the server image. The release train calls it with a tag and it
+# pushes to Docker Hub (release-train.yml); run by hand, it only builds.
+# A train started by hand for an older tag builds that release with the
+# Dockerfile of the branch it was started from.
 # Needs: variable DOCKERHUB_USER, secret DOCKERHUB_TOKEN.
 name: docker
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       tag:
-        description: "Release tag to rebuild and push (e.g. v1.2.0); empty = build only"
+        description: "The release tag to build and push. Empty: build only"
         type: string
         default: ""
+      latest:
+        description: "Also move the image's `latest` to it"
+        type: boolean
+        default: false
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  group: docker-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
   DOCKERHUB_REPO: ${{ vars.DOCKERHUB_USER }}/baucord
 
 jobs:
-  # The checks (format, lints, tests) on the commit being imaged: no
-  # image is pushed from one that failed them (review 2026-10-27,
-  # P1-4). A build-only run (no tag) pushes nothing and skips them.
-  check:
-    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
-    uses: ./.github/workflows/pr-check.yaml
-    with:
-      ref: ${{ inputs.tag || '' }}
-
   build-and-push:
-    needs: check
-    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      PRERELEASE: ${{ github.event.release.prerelease == true }}
+      TAG: ${{ inputs.tag }}
+      # The newest stable release only, never a backport or a rebuilt
+      # older tag: it moved `latest` backwards, and a host pulling it met
+      # a database newer than its server and restart-looped.
+      LATEST: ${{ inputs.latest }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ inputs.tag || '' }}
+          ref: ${{ inputs.tag }}
 
       - name: Check out Dockerfile from current branch
-        if: inputs.tag != ''
+        if: inputs.tag != '' && github.event_name == 'workflow_dispatch'
         uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -60,8 +56,6 @@ jobs:
 
       - name: Resolve image tags
         id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           SHA=$(git rev-parse --short=7 HEAD)
@@ -71,29 +65,7 @@ jobs:
             echo "Build only: ${GITHUB_REF_NAME} (${SHA})"
             exit 0
           fi
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::'$TAG' is not a release tag (vX.Y.Z)"
-            exit 1
-          fi
           VERSION="${TAG#v}"
-          CRATE=$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)
-          if [ "$CRATE" != "$VERSION" ]; then
-            echo "::error::$TAG does not match the version in Cargo.toml ($CRATE)"
-            exit 1
-          fi
-          # `latest` only for the newest release: rebuilding an older
-          # tag, or a backport, moved it backwards, and a host pulling
-          # it met a database newer than its server and restart-looped
-          # (review 2026-10, P2-27).
-          NEWEST=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' \
-            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
-          LATEST=true
-          if [ "$PRERELEASE" = "true" ] || [[ "$VERSION" == *-* ]]; then
-            LATEST=false
-          elif [ "$TAG" != "$NEWEST" ]; then
-            echo "::notice::$TAG is not the newest release ($NEWEST): latest stays where it is"
-            LATEST=false
-          fi
           {
             echo "push=true"
             echo "tags<<EOF"
@@ -116,12 +88,12 @@ jobs:
       # runtime image cannot run (a newer glibc in the builder than in
       # distroless, review 2026-10 P2-28) fails this step, not a host.
       # The cache lives in the registry: a release's GitHub cache is
-      # scoped to its tag, and no later run could read it (P2-48).
+      # scoped to its tag, and no later run could read it.
       - name: Build image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ inputs.tag != '' && '.ci/Dockerfile' || 'Dockerfile' }}
+          file: ${{ inputs.tag != '' && github.event_name == 'workflow_dispatch' && '.ci/Dockerfile' || 'Dockerfile' }}
           platforms: linux/amd64
           load: true
           tags: baucord:smoke
@@ -136,7 +108,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ inputs.tag != '' && '.ci/Dockerfile' || 'Dockerfile' }}
+          file: ${{ inputs.tag != '' && github.event_name == 'workflow_dispatch' && '.ci/Dockerfile' || 'Dockerfile' }}
           platforms: linux/amd64
           push: true
           tags: ${{ steps.plan.outputs.tags }}

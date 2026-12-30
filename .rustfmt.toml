@@ -25,7 +25,7 @@
 #   cargo +nightly-2026-10-10 fmt --all -- --check   # what CI runs
 #
 # `Module` granularity (one `use` per module, 2026-10-27, from Google's
-# Rust style guide, SESSION-GUIDE.md §4): a diff that adds an import
+# Rust style guide, docs/rules/build.md): a diff that adds an import
 # touches one line, and a merge conflict stays inside the module it is
 # about. It was `Crate` (one tree per crate) until 1.4.0; the switch
 # rewrites the import blocks of most files once, as one standalone

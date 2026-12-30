@@ -1,0 +1,469 @@
+// kit/overlays.slint — dialog, sheet, menu, banner, toast.
+
+import { Icon, IconSet } from "@lucide";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ToastKind } from "../globals.slint";
+import { FocusRing, Pressable } from "pressable.slint";
+import { Btn, BtnKind } from "buttons.slint";
+import { Glyph } from "marks.slint";
+
+/// The part of the window a page may use: clear of a phone's status
+/// and navigation bars and of the keyboard.
+export struct PageRect {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+/// What every dialog and sheet shares: the scrim, the keyboard moved in
+/// and held in, Escape and Android's Back as Cancel. A press outside
+/// does nothing: a form would lose what was typed.
+export component Held inherits Rectangle {
+    /// The place for the focus to start: a field, or the action.
+    callback opened();
+    /// Tab went past the last control: the first one is next. Without
+    /// it, or without `opened`, Tab stops at nothing for one press.
+    callback first();
+    callback cancelled();
+    /// A key nothing inside took.
+    callback key(KeyEvent) -> EventResult;
+    background: Theme.scrim;
+    accessible-role: groupbox;
+    TouchArea { }
+    scope := FocusScope {
+        // By Tab only from inside: a Shift+Tab off the first control.
+        focus-on-click: false;
+        init => {
+            FocusRing.opened();
+            self.focus();
+            root.opened();
+        }
+        focus-gained(reason) => {
+            if (reason == FocusReason.tab-navigation) {
+                FocusRing.keyboard();
+                root.opened();
+            }
+        }
+        // Where there is nothing to give it to, Shift+Tab stays: behind
+        // the scope is the window.
+        capture-key-pressed(ev) => {
+            if (self.has-focus && (ev.text == Key.Backtab || (ev.text == Key.Tab && ev.modifiers.shift))) {
+                return accept;
+            }
+            reject
+        }
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape || ev.text == Key.Back) {
+                root.cancelled();
+                return accept;
+            }
+            return root.key(ev);
+        }
+        @children
+        // Tab past the last control never leaves for the window behind.
+        FocusScope {
+            width: 0px;
+            height: 0px;
+            focus-on-click: false;
+            focus-gained(reason) => {
+                FocusRing.keyboard();
+                scope.focus();
+                root.first();
+            }
+        }
+    }
+}
+
+/// A button that takes the keyboard when it is asked to: it may not be
+/// built yet then.
+component TickedBtn inherits Btn {
+    in property <int> tick;
+    init => { if (self.tick > 0) { self.take-focus(); } }
+    changed tick => { self.take-focus(); }
+}
+
+/// A form over the window: a card on the desktop, a sheet with its two
+/// actions in its top bar on a phone.
+export component FormDialog inherits Held {
+    in property <string> title;
+    in property <string> verb;
+    in property <string> cancel-text;
+    /// The form can be sent as it is.
+    in property <bool> valid: true;
+    in property <bool> negative: false;
+    /// Nothing to send: what is inside acts by itself, and the one
+    /// button closes.
+    in property <bool> closes-only: false;
+    in property <PageRect> page;
+    in property <length> card-width: 400px;
+    callback accepted();
+    /// Tab came round to the form: its first control, where that is not
+    /// a sheet's Cancel.
+    callback form-first();
+    public function accept-if-valid() { if (root.valid) { root.accepted(); } }
+    /// The keyboard to a button, wherever the card or the sheet has it.
+    public function focus-verb() { root.verb-tick += 1; }
+    public function focus-cancel() { root.cancel-tick += 1; }
+    property <int> verb-tick: 0;
+    property <int> cancel-tick: 0;
+    first => {
+        if (root.sheet) { root.focus-cancel(); } else { root.form-first(); }
+    }
+
+    property <length> ax: root.page.width > 0 ? root.page.x : 0px;
+    property <length> ay: root.page.height > 0 ? root.page.y : 0px;
+    property <length> aw: root.page.width > 0 ? root.page.width : root.width;
+    property <length> ah: root.page.height > 0 ? root.page.height : root.height;
+    property <bool> sheet: Theme.touch;
+    /// A title that names someone can be too long to stand between the
+    /// bar's two buttons: it goes over the form instead.
+    property <bool> long-title: measure.preferred-width > root.aw - 220px;
+    accessible-label: root.title;
+
+    measure := Text {
+        visible: false;
+        width: self.preferred-width;
+        text: root.title;
+        font-size: Theme.large;
+        font-weight: Theme.semibold;
+    }
+
+    card := Rectangle {
+        property <length> head: root.sheet ? Theme.control-h + Theme.gap-sm + Theme.gap-xs : 0px;
+        width: root.sheet ? root.aw : Math.min(root.card-width, root.aw - 2 * Theme.gap-xl);
+        height: Math.min(self.head + body.preferred-height, root.ah - 2 * Theme.gap-md);
+        x: root.ax + (root.aw - self.width) / 2;
+        y: root.sheet ? root.ay + root.ah - self.height + self.off : root.ay + (root.ah - self.height) / 2;
+        // A sheet comes up from the bottom; a card is simply there.
+        property <bool> up: false;
+        property <length> off: root.sheet && !self.up ? self.height : 0px;
+        animate off { duration: Theme.slide; easing: ease-out; }
+        init => { self.up = true; }
+        border-top-left-radius: Theme.radius-lg;
+        border-top-right-radius: Theme.radius-lg;
+        border-bottom-left-radius: root.sheet ? 0px : Theme.radius-lg;
+        border-bottom-right-radius: root.sheet ? 0px : Theme.radius-lg;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.rule;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-offset-y: Theme.shadow-y;
+        TouchArea { }
+        if root.sheet : HorizontalLayout {
+            y: 0;
+            height: card.head;
+            padding-top: Theme.gap-sm;
+            padding-bottom: Theme.gap-xs;
+            // The flat button's own padding brings its word in line with
+            // the form; the filled one's edge is what is seen.
+            padding-left: Theme.gap-xs;
+            padding-right: Theme.gap-md;
+            spacing: Theme.gap-sm;
+            TickedBtn {
+                tick: root.cancel-tick;
+                text: root.cancel-text;
+                kind: BtnKind.flat;
+                clicked => { root.cancelled(); }
+            }
+            Text {
+                text: root.long-title ? "" : root.title;
+                color: Theme.strong;
+                font-size: Theme.large;
+                font-weight: Theme.semibold;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if !root.closes-only : TickedBtn {
+                tick: root.verb-tick;
+                text: root.verb;
+                kind: root.negative ? BtnKind.negative : BtnKind.primary;
+                enabled: root.valid;
+                clicked => { root.accepted(); }
+            }
+        }
+        ScrollView {
+            y: card.head;
+            height: parent.height - card.head;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            body := VerticalLayout {
+                padding: Theme.gap-xl;
+                spacing: Theme.gap-lg;
+                if !root.sheet || root.long-title : Text {
+                    text: root.title;
+                    color: Theme.strong;
+                    font-size: Theme.title;
+                    font-weight: Theme.semibold;
+                    wrap: word-wrap;
+                }
+                @children
+                if !root.sheet : HorizontalLayout {
+                    padding-top: Theme.gap-sm;
+                    spacing: Theme.gap-md;
+                    alignment: end;
+                    TickedBtn {
+                        tick: root.cancel-tick;
+                        text: root.cancel-text;
+                        clicked => { root.cancelled(); }
+                    }
+                    if !root.closes-only : TickedBtn {
+                        tick: root.verb-tick;
+                        text: root.verb;
+                        kind: root.negative ? BtnKind.negative : BtnKind.primary;
+                        enabled: root.valid;
+                        clicked => { root.accepted(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One question: a title that names the consequence, at most one
+/// sentence, the action stacked over the way out. Children (a reason, a
+/// duration) sit between the sentence and the buttons.
+export component QueryDialog inherits Held {
+    in property <string> title;
+    in property <string> body;
+    in property <string> action;
+    in property <string> cancel-text;
+    /// A third way out, between the two.
+    in property <string> other;
+    in property <bool> danger: false;
+    /// What it destroys cannot be brought back: the focus starts on the
+    /// way out, not on the action.
+    in property <bool> grave: false;
+    in property <PageRect> page;
+    /// Set when a child field takes the focus in `opened`.
+    in property <bool> has-field: false;
+    callback accepted();
+    callback other-picked();
+    callback field-wanted();
+    /// Tab came round, and the children have a control: the first one.
+    callback form-first();
+
+    property <length> ax: root.page.width > 0 ? root.page.x : 0px;
+    property <length> ay: root.page.height > 0 ? root.page.y : 0px;
+    property <length> aw: root.page.width > 0 ? root.page.width : root.width;
+    property <length> ah: root.page.height > 0 ? root.page.height : root.height;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    accessible-description: root.body;
+    opened => {
+        if (root.has-field) { root.field-wanted(); }
+        else if (root.grave) { out.take-focus(); }
+        else { act.take-focus(); }
+    }
+    first => {
+        if (root.has-field) { root.form-first(); } else { act.take-focus(); }
+    }
+
+    Rectangle {
+        width: Math.min(360px, root.aw - 2 * Theme.gap-xl);
+        height: Math.min(inner.preferred-height, root.ah - 2 * Theme.gap-md);
+        x: root.ax + (root.aw - self.width) / 2;
+        y: root.ay + (root.ah - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.rule;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-offset-y: Theme.shadow-y;
+        TouchArea { }
+        ScrollView {
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            inner := VerticalLayout {
+                padding: Theme.gap-xl;
+                spacing: Theme.gap-lg;
+                VerticalLayout {
+                    spacing: Theme.gap-sm;
+                    Text {
+                        text: root.title;
+                        color: Theme.strong;
+                        font-size: Theme.title;
+                        font-weight: Theme.semibold;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.body != "" : Text {
+                        text: root.body;
+                        color: Theme.text-dim;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                @children
+                VerticalLayout {
+                    spacing: Theme.gap-md;
+                    act := Btn {
+                        // A long nickname is cut here, not the card.
+                        min-width: 0px;
+                        text: root.action;
+                        kind: root.danger ? BtnKind.negative : BtnKind.primary;
+                        clicked => { root.accepted(); }
+                    }
+                    if root.other != "" : Btn {
+                        text: root.other;
+                        clicked => { root.other-picked(); }
+                    }
+                    out := Btn {
+                        text: root.cancel-text;
+                        clicked => { root.cancelled(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The panel a menu is drawn on.
+export component MenuPanelBase inherits Rectangle {
+    border-radius: Theme.radius-lg;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.rule;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: Theme.shadow-blur;
+    drop-shadow-offset-y: Theme.shadow-y;
+}
+
+/// One tap of a menu.
+export component MenuItem inherits Pressable {
+    in property <string> text;
+    in property <bool> has-icon: false;
+    in property <Icon> icon;
+    in property <bool> danger: false;
+    property <color> ink: root.danger ? Theme.danger : Theme.text;
+    name: root.text;
+    tab-stop: false;
+    height: Theme.touch ? 48px : 36px;
+    min-width: row.preferred-width;
+    border-radius: Theme.radius-md;
+    ring-corner: root.border-radius;
+    opacity: root.enabled ? 1 : 0.4;
+    background: root.down ? Theme.pressed
+        : root.hovered || root.ringed ? Theme.hover : transparent;
+    row := HorizontalLayout {
+        padding-left: Theme.gap-md;
+        padding-right: Theme.gap-xl;
+        spacing: Theme.gap-md;
+        if root.has-icon : Glyph { icon: root.icon; stroke: root.danger ? Theme.danger : Theme.text-dim; }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+/// Something is true for a while, inside a view.
+export component Banner inherits Rectangle {
+    in property <string> text;
+    in property <string> action;
+    in property <Icon> icon: IconSet.Info;
+    in property <color> tone: Theme.text-dim;
+    callback clicked();
+    border-radius: Theme.radius-md;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.rule;
+    min-height: Theme.row-h;
+    HorizontalLayout {
+        padding: Theme.gap-sm;
+        padding-left: Theme.gap-md;
+        spacing: Theme.gap-md;
+        Glyph { icon: root.icon; stroke: root.tone; }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+        if root.action != "" : VerticalLayout {
+            alignment: center;
+            Btn {
+                text: root.action;
+                small: true;
+                kind: BtnKind.flat;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}
+
+/// Something just happened. The caller places it and caps its width.
+export component Toast inherits Pressable {
+    in property <string> text;
+    in property <ToastKind> kind;
+    in property <length> max-text-width: 420px;
+    /// A click does something: opens the setting it names.
+    in property <bool> clickable: true;
+    /// Undo, mostly.
+    in property <string> action;
+    callback action-picked();
+    property <color> tone: root.kind == ToastKind.error ? Theme.danger
+        : root.kind == ToastKind.warning ? Theme.caution
+        : root.kind == ToastKind.success ? Theme.live
+        : Theme.text-dim;
+    name: root.text;
+    tab-stop: root.clickable && root.text != "";
+    cursor: root.clickable ? MouseCursor.pointer : MouseCursor.default;
+    visible: root.text != "";
+    preferred-width: row.preferred-width;
+    height: root.text == "" ? 0px : Math.max(44px, row.preferred-height);
+    border-radius: Theme.radius-md + 4px;
+    ring-corner: root.border-radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.edge;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: Theme.shadow-blur;
+    drop-shadow-offset-y: Theme.shadow-y;
+    accessible-role: AccessibleRole.text;
+    row := HorizontalLayout {
+        padding-left: Theme.gap-md;
+        padding-right: root.action == "" ? Theme.gap-lg : Theme.gap-sm;
+        padding-top: Theme.gap-sm;
+        padding-bottom: Theme.gap-sm;
+        spacing: Theme.gap-sm;
+        Glyph {
+            icon: root.kind == ToastKind.error ? IconSet.CircleX
+                : root.kind == ToastKind.warning ? IconSet.TriangleAlert
+                : root.kind == ToastKind.success ? IconSet.CircleCheck
+                : IconSet.Info;
+            stroke: root.tone;
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            max-width: root.max-text-width;
+        }
+        if root.action != "" : VerticalLayout {
+            alignment: center;
+            Btn {
+                text: root.action;
+                small: true;
+                kind: BtnKind.flat;
+                clicked => { root.action-picked(); }
+            }
+        }
+    }
+}

@@ -4,17 +4,20 @@ URL (yt-dlp → ffmpeg → the gateway's voice sink); `!stop` stops.
 
 Needs: `pip install websockets`, `yt-dlp` and `ffmpeg` on PATH, and a
 baucord-gateway on 127.0.0.1:8765 whose bot has JOIN_CHANNELS and SPEAK
-(a member does). The gateway paces the audio: this script pushes
-ffmpeg's output as fast as the socket takes it, 100 ms at a time."""
+(a member does). ffmpeg decodes much faster than the room listens: this
+script sends its output 100 ms at a time, about a second ahead of the
+clock, so that a stop finds next to nothing in front of it."""
 import json
 import os
 import subprocess
 import threading
+import time
 
 from websockets.sync.client import connect
 
 GATEWAY = os.environ.get("BAUCORD_GATEWAY", "ws://127.0.0.1:8765/")
 PIECE = 4800 * 4  # 100 ms of f32 mono at 48 kHz
+AHEAD = 1.0  # seconds of audio sent before the room needs them
 
 
 class Player:
@@ -43,14 +46,19 @@ class Player:
         threading.Thread(target=self._pump, args=(proc,), daemon=True).start()
 
     def _pump(self, proc):
+        due = time.monotonic()  # when the room reaches the next piece
         while True:
             piece = proc.stdout.read(PIECE)
             if not piece:
                 break
+            # A track that starts late or stalls has nothing to catch up on.
+            due = max(due, time.monotonic())
+            time.sleep(max(0.0, due - AHEAD - time.monotonic()))
             with self.lock:
                 if self.proc is not proc:
                     break
-            self.ws.send(piece)  # blocks when ten seconds are queued: the pacing
+            self.ws.send(piece)
+            due += len(piece) / (48000 * 4)
         proc.wait()
         proc.upstream.wait()
         # Ended by itself (not a !stop or the next !play) with yt-dlp

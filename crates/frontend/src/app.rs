@@ -10,7 +10,7 @@
 //     already call now schedules a drain on the Slint event loop via
 //     `invoke_from_event_loop` (the one-for-one replacement of
 //     `fltk::app::awake` + the manual `while app.wait()` drain).
-//   - All periodic work (device poll 2.5 s, resources 2 s, stream
+//   - All periodic work (device poll 10 s, resources 2 s, stream
 //     stats 1 s, error clear 5 s) runs on `slint::Timer`s.
 //   - UI state lives in `State`/`Logic` globals; row models are
 //     `Rc<VecModel<…>>` mutated in place (push/set_row_data), so
@@ -39,7 +39,7 @@ use client::config::{peer_key, BindableAction, Settings};
 use client::network::{
     DisconnectKind, LossKind, NetworkControl, NetworkMessage, NetworkThreadHandle,
 };
-use client::protocol::ClientMessage;
+use client::protocol::{ClientMessage, ServerMessage};
 use client::screen::{ScreenControl, ScreenEvent, ScreenThreadHandle};
 use client::voice::{VoiceControl, VoiceEvent, VoiceThreadHandle};
 use client::{AdminCommand, AdminTarget};
@@ -47,7 +47,8 @@ use i18n::t;
 use log::{error, info, warn};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use ui::{
-    ChatRow, ChatSelect, DmRow, Logic, MainWindow, ModAction, Phase, State, ToastKind, Tr, UserRow,
+    ChatRow, ChatSelect, DmRow, Grade, Logic, MainWindow, ModAction, Pane, Phase, State, ToastKind,
+    Tr, UserRow,
 };
 
 use crate::hotkeys::HotkeyManager;
@@ -73,6 +74,7 @@ mod session;
 mod stats;
 
 pub(crate) use safety::reason_label;
+pub(crate) use stats::window_on_screen;
 
 /// Compiled-in version of this binary.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -93,8 +95,7 @@ pub(crate) const SINGLE_WINDOW_HOST: bool = cfg!(any(target_os = "android", targ
 /// app switcher. The Quit button is hidden and `/quit` says how.
 pub(crate) const HOST_CAN_QUIT: bool = !cfg!(target_os = "ios");
 
-/// How the app is leaving (`AppState::leave_app`): asked about first
-/// when the Settings page holds changes nobody saved.
+/// How the app is leaving (`AppState::leave_app`).
 pub(crate) enum Leaving {
     Quit,
     /// Install the downloaded update at this path, and relaunch.
@@ -104,11 +105,11 @@ pub(crate) enum Leaving {
 // ── What the host tells the app (phones) ────────────────────────────────
 
 /// Whether the host shows the app: false while a phone app is in the
-/// background (IOS-SPEC.md §14 D42). Voice goes on there; what only
+/// background (IOS-SPEC.md D42). Voice goes on there; what only
 /// feeds the screen — the latency and resource lines, the stream stats,
 /// GIF animation, the device poll — waits until the app is shown again,
 /// instead of drawing frames nobody sees. The desktop never clears it
-/// (`main_on_screen` has its own tray and minimize checks).
+/// (`State.app-shown` is the main window's own answer).
 static HOST_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn host_visible() -> bool {
@@ -122,8 +123,8 @@ pub fn set_host_visible(visible: bool) {
         return;
     }
     info!("host: app {}", if visible { "shown" } else { "hidden" });
-    // Stream frames are not even decoded while hidden (review P1-7),
-    // and the link stats are not sent over (P2-48).
+    // Stream frames are not even decoded while hidden,
+    // and the link stats are not sent over.
     crate::present::set_stream_visible(None, visible);
     client::network::set_ui_visible(visible);
     let _ = slint::invoke_from_event_loop(move || {
@@ -144,7 +145,7 @@ pub(crate) fn open_noticed_conversation(dm: String) {
 }
 
 /// The screen edges the host measured itself (logical px: top, left,
-/// bottom, right), applied as `State.host-inset-*` (IOS-SPEC.md §14 D39).
+/// bottom, right), applied as `State.host-inset-*` (IOS-SPEC.md D39).
 static HOST_INSETS: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
 
 /// The host's own measure of the edges the system draws over (iOS: the
@@ -183,7 +184,7 @@ static WAKE_POSTED: AtomicBool = AtomicBool::new(false);
 /// Schedule a drain on the UI thread. One drain takes everything
 /// queued by then, so a wake while one is posted and has not started
 /// adds nothing: the workers call this once per message, and a join
-/// burst used to post a closure for each (review P2-48).
+/// burst used to post a closure for each.
 fn wake() {
     if WAKE_POSTED.swap(true, Ordering::AcqRel) {
         return;
@@ -206,13 +207,13 @@ fn wake() {
 /// Everything that belongs to one connection and ends with it.
 /// `teardown_connection` replaces it whole, so a field added here
 /// cannot be forgotten at a disconnect: the resets used to be three
-/// lists kept by hand, a line per field (review P2-51). What a session
+/// lists kept by hand, a line per field. What a session
 /// leaves on screen is cleared beside it, where it is shown.
 pub(crate) struct Session {
     /// The conversation a slash command was typed in: its output
     /// (and the answer to the admin command it sent) lands there —
     /// the Server conversation, a DM, or General. The session's, with
-    /// it: they were on `AppState` and outlived it (P3-28).
+    /// it: they were on `AppState` and outlived it.
     command_conv: Option<client::UserId>,
     /// The slash command being run, as typed, until it asks the server
     /// something (`send_admin` takes it) or ends.
@@ -232,7 +233,7 @@ pub(crate) struct Session {
     pub(crate) details: HashMap<u64, (client::UserId, Vec<client::RoleId>)>,
     /// Each account's session online (`details` the other way round),
     /// kept with it: six places scanned `details` for this, some per
-    /// chat row (review 2026-10, P3-4). An account online twice maps
+    /// chat row. An account online twice maps
     /// to its latest session.
     account_sessions: HashMap<client::UserId, u64>,
     /// When each DM partner's alert last made a sound (`alerts.rs`).
@@ -247,7 +248,7 @@ pub(crate) struct Session {
     server_muted: Option<bool>,
     /// A server text mute stands: the composer refuses to send. The
     /// inner value is the restriction's expiry (ms), `None` for one
-    /// with no end — the shape `describe_until` reads.
+    /// with no end — the shape `restricted_line` reads.
     text_muted: Option<TextMute>,
     /// The oldest history id shown, for paging ("load earlier",
     /// `/history`).
@@ -294,6 +295,9 @@ pub(crate) struct Session {
     /// The server's role table (`RoleList`, spec §4), the built-ins
     /// alone until it arrives — custom roles are named by it.
     pub(crate) roles: BTreeMap<client::RoleId, client::protocol::RoleInfo>,
+    /// The refusal the server last worded, and when: a post that fails
+    /// right after it has been explained (`post_failed_key`).
+    said_refusal: Option<(SaidRefusal, Instant)>,
     /// Blocks and reports ([`Safety`]).
     pub(crate) safety: Safety,
     /// Files and pictures on their way ([`Transfers`]).
@@ -301,6 +305,11 @@ pub(crate) struct Session {
     /// The conversations and what is being written in them
     /// ([`ChatFlow`]); also started afresh when a session opens.
     pub(crate) chat: ChatFlow,
+    /// The roles the admin panel's Users tab offers, in the order it
+    /// shows them: what a picked index means (`adminui::role_picked`).
+    pub(crate) admin_role_ids: Vec<client::RoleId>,
+    /// The server's file storage, for the admin panel's Files tab.
+    pub(crate) storage: crate::adminui::Storage,
     /// Channel timers, recordings and the Server conversation (1.5).
     pub(crate) live: live::Live,
     /// Channel view: the cameras in our channel (1.5).
@@ -341,9 +350,12 @@ impl Default for Session {
             // Until the server says otherwise.
             server_persistent: true,
             roles: builtin_role_table(),
+            said_refusal: None,
             safety: Safety::default(),
             transfers: Transfers::default(),
             chat: ChatFlow::default(),
+            admin_role_ids: Vec::new(),
+            storage: crate::adminui::Storage::default(),
             live: live::Live::default(),
             stage: views::Stage::default(),
         }
@@ -353,10 +365,6 @@ impl Default for Session {
 /// What the session knows of blocks and reports (`app/safety.rs`).
 #[derive(Default)]
 pub(crate) struct Safety {
-    // ── 1.2: blocks, reports, deleting the account (`features::SAFETY`)
-    /// The server takes them (`Connected.safety`): the menus and the
-    /// Settings sections offer them only then.
-    pub(crate) on: bool,
     /// Whom this account blocked on this server, by user id, with
     /// their names: nothing of theirs is shown, their voice never
     /// arrives (the server's side), DMs are refused both ways.
@@ -397,8 +405,7 @@ pub(crate) struct Transfers {
     /// Our images on their way, in the order sent: each placeholder
     /// row's message id (also the network's token for it), replaced by
     /// our own echo, which comes back in that order. One slot used to
-    /// serve them all, and a second send lost the first card (review
-    /// 2026-10, P3-2).
+    /// serve them all, and a second send lost the first card.
     image_uploads: std::collections::VecDeque<u64>,
     /// Transfers shown on cards, by (conversation, message id): the
     /// kind (1 up, 2 down) and percent. Rows are rebuilt freely, so
@@ -481,6 +488,11 @@ pub struct AppState {
     /// What the open context menu is about: its entries were built
     /// for this target, and a pick resolves against it.
     menu_target: Option<MenuTarget>,
+    /// Whose profile is held open, and what its buttons do.
+    profile_target: Option<u64>,
+    profile_actions: Vec<menu::Action>,
+    /// Whom the staff dialog is about.
+    staff: Option<Staff>,
     /// What each entry of the open menu does, by `MenuEntry.id`.
     menu_actions: Vec<menu::Action>,
     next_file_upload_id: u32,
@@ -491,6 +503,8 @@ pub struct AppState {
     /// move the pane or count as unseen.
     borrowed_conversation: bool,
     dms_model: Rc<VecModel<DmRow>>,
+    /// The rows of `dms_model` the inbox lists.
+    inbox_model: Rc<VecModel<i32>>,
     /// Row ids are unique across conversations (images and GIFs are
     /// keyed by them), so the counter lives here, not per history.
     next_row_id: u64,
@@ -502,9 +516,8 @@ pub struct AppState {
     startup_done: bool,
     /// Our own avatar, decoded once for the rows (spec §7.1).
     pub own_avatar: Option<slint::Image>,
-    /// The look changed in Settings since the server last got it;
-    /// sent as one `SetProfile` on Save & close.
-    pub profile_dirty: bool,
+    /// Our look since the server last got it (`profile_changed`).
+    profile_sync: profiles::ProfileSync,
     /// Decoded pictures by hash: the on-disk cache, warmed on demand.
     avatar_images: HashMap<client::protocol::BlobId, slint::Image>,
     /// Pictures on the avatar worker (`avatars.rs`), asked for once.
@@ -535,15 +548,15 @@ pub struct AppState {
     /// `pictures.rs`).
     gifs: HashMap<i32, GifPlayer>,
     /// Pending outgoing image awaiting Send/Cancel in the preview.
-    pending_preview: Option<Vec<u8>>,
+    pending_preview: Option<PendingPreview>,
 
     // Roster
     users_model: Rc<VecModel<UserRow>>,
     /// Channel view's tiles (1.5).
     stage_model: Rc<VecModel<ui::StageTile>>,
-    /// Each tile's camera picture, by the tile's index (P2-54).
+    /// Each tile's camera picture, by the tile's index.
     stage_frames: Rc<VecModel<slint::Image>>,
-    /// When `users_model` is rebuilt (review P1-9).
+    /// When `users_model` is rebuilt.
     roster_sync: profiles::RosterSync,
 
     // Windows
@@ -554,15 +567,10 @@ pub struct AppState {
     /// The main window has been placed once (centred at its first
     /// show); later shows leave it where the user put it.
     main_placed: Cell<bool>,
-    /// The server runs its default channel as a lobby (spec §12,
-    /// 1.1.5): that row and whoever is in it stay out of the roster,
-    /// and arrivals read "joined <room>".
-    lobby: bool,
-    /// The lobby's name (ids renumber on a hot reload; names hold).
+    /// The name of the server's lobby, its default channel: that row and
+    /// whoever is in it stay out of the roster. By name, because ids
+    /// renumber on a hot reload.
     pub(crate) lobby_name: Option<String>,
-    /// The main column a narrow window's Chat replaced (1.5), to come
-    /// back to: `State.view-main`'s list or Channel view.
-    last_main: i32,
     /// When a phone last said someone started a call (`alerts`): once
     /// per ten minutes at most.
     last_join_notice: Option<Instant>,
@@ -587,17 +595,12 @@ pub struct AppState {
     /// (the tap started the app): opened at the session's `Init`.
     pending_notice_dm: Option<String>,
     /// The ids of the Audit tab's rows, newest first, beside its model:
-    /// trimming the oldest moves the cursor to the new oldest (P3-33).
+    /// trimming the oldest moves the cursor to the new oldest.
     pub(crate) admin_audit_ids: std::collections::VecDeque<u64>,
-    /// The blob cap the server reported, for the Files tab's bar.
-    pub(crate) admin_blob_cap: u64,
-    /// The panel's action awaiting its confirmation.
-    pub(crate) admin_pending: Option<crate::adminui::PanelAction>,
-    /// The Settings page's state when it opened, for its Close; `None`
-    /// while it is shut.
-    pub(crate) settings_opened: Option<crate::settingsui::OpenedWith>,
-    /// A quit waiting on the question about unsaved Settings changes.
-    pending_leave: Option<Leaving>,
+    /// What the Settings page needs to undo and to take a field once.
+    pub(crate) settings_page: crate::settingsui::PageState,
+    /// A setting changed and is not in the file yet (`save_soon`).
+    save_timer: slint::Timer,
     /// The stream a phone stopped watching when it went to the
     /// background: asked for again when it comes back (`host_shown`).
     paused_watch: Option<u64>,
@@ -629,30 +632,41 @@ pub struct AppState {
     pub picker_outputs: Vec<String>,
     pub(crate) last_input_devices: Vec<(String, bool)>,
     pub(crate) last_output_devices: Vec<(String, bool)>,
+    /// The two lists hold a look at the devices: before the first one
+    /// nothing is missing, and nothing has come or gone.
+    devices_known: bool,
+    /// A look is under way on its thread (`poll_devices`).
+    device_poll_running: bool,
     /// The picked microphone / output is unplugged, and the engine
     /// plays and records on the default until it is back; the pick
     /// stays in Settings (`AppState::engine_input`, review 2026-10 P2-9).
     pub(crate) input_standin: bool,
     pub(crate) output_standin: bool,
 
-    // Own-process CPU between two looks (sidebar stats line)
+    // Own-process CPU between two looks, for the connection's numbers.
     usage: app_core::usage::CpuMeter,
 
     hotkeys: Option<HotkeyManager>,
     pub keybind_recording: Option<usize>,
 
     // Timers. Each is a field, started and stopped with what it
-    // serves: a timer nobody can name is a timer nobody stops (review
-    // P2-38).
-    /// Audio device poll, 2.5 s, for the app's lifetime.
+    // serves: a timer nobody can name is a timer nobody stops.
+    /// Audio device poll, 10 s, while `devices::device_poll_wanted`.
     device_timer: slint::Timer,
-    /// Resource line sampler, 2 s, for the app's lifetime.
     /// The sharer's stats line, 1 s, only while sharing.
     stream_stats_timer: slint::Timer,
+    /// When Channel view's tiles would change by themselves.
+    stage_timer: slint::Timer,
+    /// The connection's last health report, and whether its numbers are
+    /// being read.
+    link: Option<stats::LinkSample>,
+    link_details: bool,
     /// The update download's progress bar, 200 ms, only while it
     /// downloads.
     pub update_progress_timer: slint::Timer,
     error_timer: slint::Timer,
+    /// The Settings section the toast on screen names: a click opens it.
+    toast_section: Option<i32>,
     /// Ends the wait for the general chat's replay after a connect
     /// (`begin_chat_settling`); single-shot, only while it waits.
     chat_settle_timer: slint::Timer,
@@ -695,7 +709,7 @@ struct Workers {
 fn spawn_workers(is_testing_mic_shared: &Arc<AtomicBool>) -> Workers {
     let wake_fn: client::WakeFn = Arc::new(wake);
     // Both state channels are unbounded: neither the network thread nor
-    // the UI may ever wait for the other (review P1-16). With both
+    // the UI may ever wait for the other. With both
     // directions bounded at 256 and blocking sends both ways, a UI 256
     // messages behind (a join burst on a big server during a slow drain)
     // blocked the network thread on its send, while a UI handler sending
@@ -716,7 +730,7 @@ fn spawn_workers(is_testing_mic_shared: &Arc<AtomicBool>) -> Workers {
         wake_fn.clone(),
     );
     // No wake for the screen thread: the present thread below reads its
-    // events and wakes the UI (review P1-8).
+    // events and wakes the UI.
     // Our camera (1.5): asleep until it is turned on; its frames go out
     // on the same bounded media channel as the share's.
     let camera = client::camera::CameraThreadHandle::spawn(media_tx.clone(), wake_fn.clone());
@@ -781,7 +795,14 @@ fn select_renderer() {
     // things Slint's basic software renderer cannot do. The ~150 MB
     // RSS overhead measured with the old GPU Skia build came from the
     // GL context + Ganesh caches; the raster backend skips all of it.
-    if slint::BackendSelector::new()
+    // With the desktop's windows made without the system's frame.
+    let backend = || {
+        let selector = slint::BackendSelector::new();
+        #[cfg(feature = "desktop")]
+        let selector = selector.with_winit_window_attributes_hook(crate::titlebar::attributes);
+        selector
+    };
+    if backend()
         .renderer_name("skia-software".into())
         .select()
         .is_ok()
@@ -789,10 +810,7 @@ fn select_renderer() {
         return;
     }
     warn!("Skia raster renderer unavailable, falling back to the basic software renderer");
-    if let Err(e) = slint::BackendSelector::new()
-        .renderer_name("software".into())
-        .select()
-    {
+    if let Err(e) = backend().renderer_name("software".into()).select() {
         warn!("Software renderer unavailable, using the default: {e}");
     }
 }
@@ -827,7 +845,7 @@ pub fn run() {
             client::config::prune_avatar_cache();
             // Saves a quit cut short: nothing resumes them.
             let _ = std::fs::remove_dir_all(client::config::partial_downloads_dir());
-            // What an update cut short left beside the app (P3-32).
+            // What an update cut short left beside the app.
             crate::updater::clean_leftovers();
         });
 
@@ -837,6 +855,8 @@ pub fn run() {
 
     let main = MainWindow::new().expect("failed to create the main window");
     apply_host_insets(&main);
+    #[cfg(feature = "desktop")]
+    crate::titlebar::wire(&main);
 
     // Saved size only; the position is decided at the first show
     // (centred on the monitor, see `center_on_monitor`). A phone's
@@ -845,15 +865,18 @@ pub fn run() {
     // scale.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     main.window().set_size(slint::LogicalSize::new(
-        settings.window.width.max(500) as f32,
+        settings.window.width.max(360) as f32,
         settings.window.height.max(400) as f32,
     ));
 
     let chat_model = Rc::new(VecModel::<ChatRow>::default());
     let users_model = Rc::new(VecModel::<UserRow>::default());
     let dms_model = Rc::new(VecModel::<DmRow>::default());
+    let inbox_model = Rc::new(VecModel::<i32>::default());
     main.global::<State>()
         .set_dms(ModelRc::from(dms_model.clone()));
+    main.global::<State>()
+        .set_inbox(ModelRc::from(inbox_model.clone()));
     main.global::<State>()
         .set_chat(ModelRc::from(chat_model.clone()));
     main.global::<State>()
@@ -887,16 +910,20 @@ pub fn run() {
         client_key: client::config::load_client_key(),
         next_request_id: 1,
         menu_target: None,
+        profile_target: None,
+        profile_actions: Vec::new(),
+        staff: None,
         menu_actions: Vec::new(),
         next_file_upload_id: FILE_UPLOAD_BASE,
         downloaded: HashMap::new(),
         borrowed_conversation: false,
         dms_model,
+        inbox_model,
         next_row_id: 0,
         next_client_ref: 1,
         startup_done: false,
         own_avatar: None,
-        profile_dirty: false,
+        profile_sync: profiles::ProfileSync::default(),
         avatar_images: HashMap::new(),
         avatar_decoding: HashSet::new(),
         settings,
@@ -917,9 +944,7 @@ pub fn run() {
         main,
         main_repaint_arm: Rc::new(Cell::new(false)),
         main_placed: Cell::new(false),
-        lobby: false,
         lobby_name: None,
-        last_main: 1,
         last_join_notice: None,
         voice_in_room: true,
         voice_transmit: true,
@@ -928,10 +953,8 @@ pub fn run() {
         admin_audit_oldest: None,
         pending_notice_dm: None,
         admin_audit_ids: std::collections::VecDeque::new(),
-        admin_blob_cap: 0,
-        admin_pending: None,
-        settings_opened: None,
-        pending_leave: None,
+        settings_page: crate::settingsui::PageState::default(),
+        save_timer: slint::Timer::default(),
         paused_watch: None,
         session_server: None,
         account_deleted: false,
@@ -946,6 +969,8 @@ pub fn run() {
         picker_outputs: Vec::new(),
         last_input_devices: Vec::new(),
         last_output_devices: Vec::new(),
+        devices_known: false,
+        device_poll_running: false,
         input_standin: false,
         output_standin: false,
         present: present_shared,
@@ -955,8 +980,12 @@ pub fn run() {
         keybind_recording: None,
         device_timer: slint::Timer::default(),
         stream_stats_timer: slint::Timer::default(),
+        stage_timer: slint::Timer::default(),
+        link: None,
+        link_details: false,
         update_progress_timer: slint::Timer::default(),
         error_timer: slint::Timer::default(),
+        toast_section: None,
         chat_settle_timer: slint::Timer::default(),
         reconnect_hold: false,
         reconnect_timer: slint::Timer::default(),
@@ -979,23 +1008,11 @@ pub fn run() {
 
         st.push_tr();
         st.push_connect_fields();
-        st.apply_text_scale();
+        st.apply_look();
         st.main.global::<State>().set_phase(Phase::Splash);
-        // The composer's counter counts to the cap the send path cuts
-        // at; the two were separate copies of 400.
-        st.main
-            .global::<State>()
-            .set_max_chars(app_core::chat::MAX_MESSAGE_CHARS as i32);
-
-        // Seed the initial device snapshot so the first poll has
-        // something to diff against.
-        st.last_input_devices = audio::VoiceChat::list_input_devices().unwrap_or_default();
-        st.last_output_devices = audio::VoiceChat::list_output_devices().unwrap_or_default();
-        st.refresh_device_warning();
     }
 
     wire_logic(&state);
-    start_timers(&state);
     // Settings and the admin panel are pages of the main window on
     // every host (ANDROID-SPEC.md D22, D71): their callbacks are wired
     // once, here.
@@ -1008,7 +1025,7 @@ pub fn run() {
         // keeps its windows.
         crate::viewers::wire_page(&state.borrow().main);
     }
-    // iOS apps never end themselves (IOS-SPEC.md §14 D29).
+    // iOS apps never end themselves (IOS-SPEC.md D29).
     if !HOST_CAN_QUIT {
         state.borrow().main.global::<State>().set_can_quit(false);
     }
@@ -1020,11 +1037,14 @@ pub fn run() {
         st.settings.startup.start_minimized && cfg!(feature = "tray")
     };
     if start_hidden {
-        state.borrow().set_app_shown(false);
+        state.borrow_mut().set_app_shown(false);
     } else {
-        let st = state.borrow();
+        let mut st = state.borrow_mut();
         st.main.show().expect("failed to show the main window");
         st.place_main_once();
+        // After the window: its first look at the devices is a round
+        // trip to every driver.
+        st.sync_device_timer();
     }
     {
         let weak = state.borrow().main.as_weak();
@@ -1036,14 +1056,16 @@ pub fn run() {
             move || {
                 if let Some(main) = weak.upgrade() {
                     main.set_repaint_flip(!main.get_repaint_flip());
+                    #[cfg(feature = "desktop")]
+                    crate::titlebar::follow(&main);
                 }
                 // Shown again: what waited for that (the roster, playing
                 // GIFs). Deferred: this runs inside winit's dispatch.
-                let _ = slint::invoke_from_event_loop(|| with_current(AppState::main_revealed));
+                let _ = slint::invoke_from_event_loop(|| with_current(AppState::came_into_view));
             },
             |hidden| {
                 // Minimized or covered: what only draws waits (the chat's
-                // follow, review 2026-10 P1-3); uncovered, `main_revealed`.
+                // follow, review 2026-10 P1-3); uncovered, `came_into_view`.
                 if hidden {
                     let _ = slint::invoke_from_event_loop(|| {
                         with_current(|app| app.set_app_shown(false));
@@ -1099,7 +1121,7 @@ struct DragUser(u64);
 
 /// A standing text restriction from the server: `until` is its expiry
 /// in ms, `None` when it has none.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TextMute {
     until: Option<u64>,
 }
@@ -1170,7 +1192,7 @@ pub fn with_current(f: impl FnOnce(&mut AppState)) {
 /// the second one finds the state borrowed. That was a `borrow_mut`
 /// panic, which a release build turns into an abort; a developer's
 /// build still stops there, a user's drops the inner call and says so
-/// in the log (review P2-16).
+/// in the log.
 fn enter(app: &RefCell<AppState>, f: impl FnOnce(&mut AppState)) {
     if let Ok(mut app) = app.try_borrow_mut() {
         f(&mut app);
@@ -1183,10 +1205,24 @@ fn enter(app: &RefCell<AppState>, f: impl FnOnce(&mut AppState)) {
 /// The host is going into the background, where the OS may end the
 /// process without `run` ever returning (iOS always: `UIKit` owns the
 /// loop; IOS-SPEC.md §4.3): write the settings now, as the tray's Quit
-/// does. Settings are saved on nearly every change already; this
-/// catches the rest. UI thread only; a no-op before the app exists.
+/// does. UI thread only; a no-op before the app exists.
 pub fn persist_for_background() {
     with_current(AppState::save_settings_now);
+}
+
+/// [`persist_for_background`] from another thread that is about to end
+/// the process (the updater). Returns once the file is written, or after
+/// two seconds if the UI thread does not answer.
+#[cfg(feature = "desktop")]
+pub(crate) fn persist_from_worker() {
+    let (done, wait) = crossbeam_channel::bounded(1);
+    let asked = slint::invoke_from_event_loop(move || {
+        persist_for_background();
+        let _ = done.send(());
+    });
+    if asked.is_ok() && wait.recv_timeout(Duration::from_secs(2)).is_err() {
+        error!("the settings were not written before the restart");
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1199,7 +1235,7 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
         with_current(|app| {
             let nickname = app.main.global::<State>().get_nickname().to_string();
             if nickname.trim().is_empty() {
-                app.show_error(&t!("error-nickname-empty"));
+                app.show_error(&t!("nickname-error"));
             } else {
                 app.rejoin_channel = None; // a deliberate connect lands in the lobby
                 app.handle_connect(&nickname);
@@ -1231,9 +1267,6 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
         with_current(crate::settingsui::open);
     });
     logic.on_quit(move || with_current(|app| app.leave_app(Leaving::Quit)));
-    logic.on_quit_ask_save(move || with_current(|app| app.answer_leave(Some(true))));
-    logic.on_quit_ask_discard(move || with_current(|app| app.answer_leave(Some(false))));
-    logic.on_quit_ask_cancel(move || with_current(|app| app.answer_leave(None)));
 
     // ── Sidebar ─────────────────────────────────────────────────
     logic.on_toggle_mute(move || with_current(AppState::handle_toggle_mute));
@@ -1290,14 +1323,13 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
             }
         });
     });
-    logic.on_row_context(move |row, selecting, x, y| {
-        with_current(|app| app.open_row_menu(&row, selecting, x, y));
+    logic.on_row_context(move |row, selecting, long, x, y| {
+        with_current(|app| app.open_row_menu(&row, selecting, long, x, y));
     });
     logic.on_composer_context(move |x, y, cursor, anchor| {
         with_current(|app| {
             // The selection as the click found it: the menu takes the
-            // focus, and a text input drops its selection with it
-            // (review P2-16).
+            // focus, and a text input drops its selection with it.
             let cursor = usize::try_from(cursor).unwrap_or(0);
             let anchor = usize::try_from(anchor).unwrap_or(0);
             app.show_menu(
@@ -1317,7 +1349,15 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     logic.on_menu_volume_released(move |volume| {
         with_current(|app| app.menu_volume(volume, true));
     });
+    logic.on_menu_volume_reset(move || with_current(AppState::menu_volume_reset));
     logic.on_menu_closed(move || with_current(AppState::close_menu));
+    logic.on_profile_picked(move |id| with_current(|app| app.profile_picked(id)));
+    logic.on_profile_closed(move || with_current(AppState::close_profile));
+    logic.on_staff_picked(move |id| with_current(|app| app.staff_picked(id)));
+    logic.on_staff_move(move |index| with_current(|app| app.staff_move(index)));
+    logic.on_staff_role(move |index| with_current(|app| app.staff_role(index)));
+    logic.on_staff_closed(move || with_current(AppState::close_staff));
+    logic.on_dialog_closed(move || with_current(|app| app.main.invoke_focus_composer()));
 
     logic.on_dm_clicked(move |index| {
         with_current(|app| {
@@ -1332,9 +1372,17 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     logic.on_sidebar_resized(move |width| with_current(|app| app.sidebar_resized(width)));
     // ── 1.5: the view bar, Channel view, recordings ─────────────
     logic.on_view_picked(move |view| with_current(|app| app.view_picked(view)));
-    logic.on_stage_back(move || with_current(AppState::stage_back));
-    logic.on_chat_back(move || with_current(AppState::chat_back));
-    logic.on_panel_resized(move |width| with_current(|app| app.panel_resized(width)));
+    logic.on_pane_back(move || with_current(AppState::pane_back));
+    logic.on_chat_back(move || with_current(AppState::pane_back));
+    logic.on_stage_capacity(move |count| with_current(|app| app.stage_capacity(count)));
+    logic.on_tile_activated(move |index, x, y| {
+        with_current(|app| app.tile_activated(index, x, y));
+    });
+    logic.on_roster_activated(move |index, x, y| {
+        with_current(|app| app.roster_activated(index, x, y));
+    });
+    logic.on_flip_camera(move || with_current(AppState::flip_camera));
+    logic.on_link_details_shown(move |shown| with_current(|app| app.link_details_shown(shown)));
     logic.on_dm_filter_changed(move || with_current(AppState::rebuild_dms_model));
     logic.on_stage_shown(move |shown| with_current(|app| app.stage_shown(shown)));
     logic.on_tile_context(move |index, x, y| with_current(|app| app.open_user_menu(index, x, y)));
@@ -1375,23 +1423,27 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     logic.on_send_message(move || with_current(AppState::send_current_message));
     logic.on_draft_edited(move || {
         with_current(|app| {
-            // Enforce the character cap host-side (chars, not bytes —
-            // FLTK's maximum_size counted UTF-8 characters too) and
-            // scrub control chars the moment they appear.
+            // Control characters go the moment they appear. The length
+            // is not touched: a draft too long keeps its text, and the
+            // counter says so (`draft_length`).
             let s = app.main.global::<State>();
             let draft = s.get_draft().to_string();
             let cleaned = app_core::chat::scrub_control_chars(&draft);
-            let capped: String = cleaned
-                .chars()
-                .take(app_core::chat::MAX_MESSAGE_CHARS)
-                .collect();
-            if capped != draft {
-                s.set_draft(capped.into());
+            if cleaned != draft {
+                s.set_draft(cleaned.into());
             }
         });
     });
-    logic.on_attach_image(|| {
-        media::attach_image_from_disk();
+    // Called from the composer's binding on each change of the draft, so
+    // it may not borrow the app.
+    logic.on_draft_length(|draft| draft_length(&draft));
+    logic.on_edit_last(move || with_current(AppState::edit_last));
+    logic.on_attach_image(move || {
+        let mut picked = None;
+        with_current(|app| picked = Some(app.picking_for()));
+        if let Some(picked) = picked {
+            media::attach_image_from_disk(picked);
+        }
     });
     logic.on_clear_chat(move || {
         with_current(AppState::ask_clear_chat);
@@ -1460,19 +1512,7 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     logic.on_paste_rich(move || {
         with_current(media::paste_into_chat);
     });
-    logic.on_link_clicked(|url| {
-        // Web links only, on every host: a message can carry any
-        // destination, and the system opens `tel:`, `file:` or an app's
-        // deep link as readily as a page (review P0-7, CLI-4).
-        if !app_core::markdown::is_web_link(url.as_str()) {
-            let scheme = url.split(':').next().unwrap_or_default();
-            warn!("Refused to open a non-web link ({scheme}:)");
-            return;
-        }
-        if let Err(e) = crate::host::open_url(url.as_str()) {
-            warn!("Failed to open link: {e}");
-        }
-    });
+    logic.on_link_clicked(|url| open_web_link(&url));
     logic.on_file_save(move |row_id| with_current(|app| app.file_save(row_id)));
     // Called from the pane's bindings, while it lays out or draws: the
     // store is not the app, which may be mid-call.
@@ -1511,53 +1551,15 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
         with_current(|app| {
             app.error_timer.stop();
             app.main.global::<State>().set_error_text("".into());
+            if let Some(section) = app.toast_section.take() {
+                crate::settingsui::open_on(app, Some(section));
+            }
         });
     });
 
     // ── Image preview overlay ───────────────────────────────────
-    logic.on_preview_send(move || {
-        with_current(|app| {
-            if let Some(png) = app.pending_preview.take() {
-                if let Some(TextMute { until }) = app.session.text_muted {
-                    // The server would drop it; say so here instead.
-                    let until = format!(" {}", describe_until(until));
-                    app.show_toast(
-                        ToastKind::Warning,
-                        &t!(
-                            "restricted-text",
-                            "until" => until.as_str(),
-                            "reason" => ""
-                        ),
-                    );
-                } else if app.session.chat.active_dm.is_some() || app.session.server_persistent {
-                    // A picture is a file with a picture inside (spec §7):
-                    // uploaded on the blob path, shown as a picture on
-                    // both ends once it lands. Only a memory-mode server,
-                    // which keeps no files, still gets the live relay.
-                    app.session
-                        .transfers
-                        .pending_picture_uploads
-                        .insert(app.next_file_upload_id, png.clone());
-                    // Named and typed for what it is: a GIF went as
-                    // `picture.png`, and was refused as the wrong type.
-                    let name = format!("picture.{}", app_core::images::extension_for(&png));
-                    let mime = app_core::images::mime_for(&png).to_string();
-                    app.begin_file_upload(name, mime, png);
-                } else {
-                    app.send_image_with_card(png);
-                }
-            }
-            app.preview_gif = None;
-            app.close_preview();
-        });
-    });
-    logic.on_preview_cancel(move || {
-        with_current(|app| {
-            app.pending_preview = None;
-            app.preview_gif = None;
-            app.close_preview();
-        });
-    });
+    logic.on_preview_send(move || with_current(AppState::preview_send));
+    logic.on_preview_cancel(move || with_current(AppState::preview_cancel));
 
     // ── Screen share dialog ─────────────────────────────────────
     logic.on_start_share(move |monitor_index, quality_index, everyone| {
@@ -1609,21 +1611,17 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
     });
     logic.on_invite_create(move || with_current(AppState::open_invite_dialog));
     logic.on_main_screen_shown(move || {
-        with_current(|app| {
-            app.flush_roster();
-            app.resume_gifs();
-        });
+        with_current(AppState::catch_up_drawing);
     });
     logic.on_admin_open(move || {
-        with_current(|app| {
-            crate::adminui::open(app, crate::adminui::TAB_USERS);
-        });
+        with_current(crate::adminui::open);
     });
     logic.on_invite_dialog_create(move || with_current(AppState::invite_dialog_create));
     logic.on_invite_dialog_copy(move || with_current(AppState::invite_dialog_copy));
     logic.on_invite_dialog_cancel(move || {
         with_current(|app| {
             app.main.global::<State>().set_invite_dialog_open(false);
+            app.main.invoke_focus_composer();
         });
     });
     logic.on_channel_create(move || with_current(AppState::channel_create));
@@ -1667,13 +1665,8 @@ fn wire_logic(state: &Rc<RefCell<AppState>>) {
                 app.set_app_shown(false);
                 response = slint::CloseRequestResponse::HideWindow;
             } else {
-                // A build without a tray: closing the window is quitting,
-                // and unsaved Settings changes are asked about first,
-                // with the window still up.
+                // A build without a tray: closing the window is quitting.
                 app.leave_app(Leaving::Quit);
-                if app.pending_leave.is_some() {
-                    response = slint::CloseRequestResponse::KeepWindowShown;
-                }
             }
         });
         response
@@ -1739,10 +1732,11 @@ pub fn repaint_on_reveal(
     let sized_away = Cell::new(false);
     // Ctrl (Cmd on macOS) is down: for the picked messages' copy.
     let copy_held = Cell::new(false);
+    let pointer = PointerFeed::default();
     win.on_winit_window_event(move |w, ev| {
         use slint::winit_030::winit::event::WindowEvent;
         if main {
-            pick_from_window_event(w, ev, &copy_held);
+            pick_from_window_event(w, ev, &copy_held, &pointer);
         }
         if let WindowEvent::Resized(size) = ev {
             let away = size.width == 0 || size.height == 0;
@@ -1762,7 +1756,7 @@ pub fn repaint_on_reveal(
             // A file over or onto a stream's window, and that window's
             // focus, are not the main window's: a file dropped on a
             // viewer was posted to the open conversation, and its focus
-            // silenced the chime for a DM nobody was looking at (P2-24).
+            // silenced the chime for a DM nobody was looking at.
             WindowEvent::HoveredFile(_)
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::Focused(_)
@@ -1800,6 +1794,31 @@ pub fn repaint_on_reveal(
     });
 }
 
+/// The pointer's part in picking messages: where it is, handed on only
+/// while the left button is down. A mouse reports 125 to 1,000 moves a
+/// second, and each one handed on wakes the event loop.
+#[cfg(any(feature = "desktop", test))]
+#[derive(Default)]
+struct PointerFeed {
+    at: Cell<(f32, f32)>,
+    pressed: Cell<bool>,
+}
+
+#[cfg(any(feature = "desktop", test))]
+impl PointerFeed {
+    /// The pointer moved: where to, if a drag may be on.
+    fn moved(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.at.set((x, y));
+        self.pressed.get().then_some((x, y))
+    }
+
+    /// The left button went down or up: where.
+    fn button(&self, down: bool) -> (f32, f32) {
+        self.pressed.set(down);
+        self.at.get()
+    }
+}
+
 /// Messages picked by dragging across them (`ChatSelect`, the main
 /// window): a press on a message's text belongs to the text, so the
 /// chat never sees the drag; the pointer, the button and the copy and
@@ -1810,16 +1829,20 @@ fn pick_from_window_event(
     w: &slint::Window,
     ev: &slint::winit_030::winit::event::WindowEvent,
     copy_held: &Cell<bool>,
+    pointer: &PointerFeed,
 ) {
     use slint::winit_030::winit::event::WindowEvent;
     match ev {
         WindowEvent::CursorMoved { position, .. } => {
             let at = position.to_logical::<f32>(f64::from(w.scale_factor()));
+            let Some((x, y)) = pointer.moved(at.x, at.y) else {
+                return;
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 with_current(move |app| {
                     let pick = app.main.global::<ChatSelect>();
-                    pick.set_pointer_x(at.x);
-                    pick.set_pointer_y(at.y);
+                    pick.set_pointer_x(x);
+                    pick.set_pointer_y(y);
                 });
             });
         }
@@ -1829,6 +1852,7 @@ fn pick_from_window_event(
             ..
         } => {
             let down = state.is_pressed();
+            let (x, y) = pointer.button(down);
             let _ = slint::invoke_from_event_loop(move || {
                 with_current(move |app| {
                     let pick = app.main.global::<ChatSelect>();
@@ -1838,6 +1862,8 @@ fn pick_from_window_event(
                         pick.set_active(false);
                         pick.set_anchor(-1);
                         pick.set_focus(-1);
+                        pick.set_pointer_x(x);
+                        pick.set_pointer_y(y);
                     }
                     pick.set_pressed(down);
                 });
@@ -1894,34 +1920,6 @@ fn set_drop_hover(on: bool) {
     });
 }
 
-// ── Timers ──────────────────────────────────────────────────────────────
-
-fn start_timers(state: &Rc<RefCell<AppState>>) {
-    let app = state.borrow();
-
-    // Device poll — 10 s, the pace of the engine's device-list cache:
-    // a 2.5 s tick read the same cached list three times in four
-    // (P3-24). All diffing logic lives in app-core's reducer.
-    app.device_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(10),
-        move || {
-            // In the background (a phone) nobody reads the notices; the
-            // first poll back on screen reports whatever changed. The
-            // voice engine follows device loss on its own meanwhile.
-            if !host_visible() {
-                return;
-            }
-            let input = audio::VoiceChat::list_input_devices().unwrap_or_default();
-            let output = audio::VoiceChat::list_output_devices().unwrap_or_default();
-            with_current(|app| {
-                app.handle_devices_changed(input, output);
-                app.tell_lowering_once();
-            });
-        },
-    );
-}
-
 // ── The drain (worker → UI) ─────────────────────────────────────────────
 
 /// What `ChannelDetails` says about a channel beyond `ChannelInfo`.
@@ -1954,8 +1952,23 @@ struct Editing {
     previous_draft: String,
 }
 
-/// What the generic confirm dialog will do.
-enum Confirm {
+/// What the question dialog asks (`AppState::ask`).
+pub(crate) struct Question {
+    /// Names the consequence.
+    pub title: String,
+    pub body: String,
+    /// The action's button: its verb.
+    pub label: String,
+    /// The way out, where "Cancel" would not say what it leaves alone
+    /// ("Keep recording").
+    pub keep: Option<String>,
+    /// What it destroys cannot be brought back: the keyboard starts on
+    /// Cancel.
+    pub grave: bool,
+}
+
+/// What it does on yes.
+pub(crate) enum Confirm {
     DeleteMessage {
         msg_id: u64,
         by_admin: bool,
@@ -1964,12 +1977,21 @@ enum Confirm {
         channel_id: u16,
     },
     /// Clear chat, asked first on a touch host: one stray tap beside
-    /// the composer wiped the scrollback (review 2026-10, P3-18).
+    /// the composer wiped the scrollback.
     ClearChat,
     /// Stop a channel's recording (1.5): its file goes to everyone in it.
     StopRecording {
         channel_id: u16,
     },
+    /// Take a recording and its transcript off our list.
+    RemoveRecording {
+        blob: [u8; 32],
+    },
+    /// Settings: everything back to its default.
+    ResetSettings,
+    /// An admin command as it will be sent, and the section of the panel
+    /// (`adminui::TAB_*`) its answer refreshes.
+    Panel(AdminCommand, i32),
 }
 
 /// The channel dialog's subject (spec §5).
@@ -1996,7 +2018,7 @@ fn channel_denied_key(reason: client::ChannelUiDenyReason) -> &'static str {
         R::NoPermission => "channel-denied-no-permission",
         R::ConfigOwned => "channel-denied-config-owned",
         R::Limit => "channel-denied-limit",
-        R::NoSuchChannel => "channel-denied-no-such",
+        R::NoSuchChannel => "channel-gone",
         R::Invalid => "channel-denied-invalid",
     }
 }
@@ -2033,10 +2055,28 @@ struct TelemetryNote {
     text: String,
 }
 
+/// The staff dialog's subject.
+struct Staff {
+    client_id: u64,
+    actions: Vec<menu::Action>,
+    /// What each entry of the two pickers stands for.
+    channels: Vec<u16>,
+    roles: Vec<client::RoleId>,
+}
+
+/// Whom the moderation dialog is about.
+pub(crate) enum Whom {
+    /// Someone here now, by session.
+    Online(u64),
+    /// Someone the admin panel lists, here or not, and the section
+    /// (`adminui::TAB_*`) that is asked again once it is done.
+    Listed { user: client::UserId, tab: i32 },
+}
+
 /// The moderation dialog's subject.
 struct Moderation {
     action: ModAction,
-    client_id: u64,
+    whom: Whom,
     /// The seconds behind each entry of `State.moderation-durations`;
     /// `None` = until lifted.
     duration_secs: Vec<Option<u64>>,
@@ -2054,7 +2094,7 @@ enum MenuTarget {
     /// A roster user, by client id: their row is found again when an
     /// entry is picked. It held the row index, and a join, leave or
     /// move while the menu was open sent the pick to whoever had moved
-    /// into that row (review 2026-10, P1-8).
+    /// into that row.
     User(u64),
     Channel(u16),
     /// A chat row: its row id (images, the plain-view toggle), the
@@ -2202,10 +2242,20 @@ pub(crate) fn inbox_when(ms: u64) -> String {
             chrono::Weekday::Sun => "weekday-sun",
         });
     }
-    let month: String = t!(format!("month-{}", date.month()).as_str())
-        .chars()
-        .take(3)
-        .collect();
+    let month = t!(match date.month() {
+        1 => "month-short-1",
+        2 => "month-short-2",
+        3 => "month-short-3",
+        4 => "month-short-4",
+        5 => "month-short-5",
+        6 => "month-short-6",
+        7 => "month-short-7",
+        8 => "month-short-8",
+        9 => "month-short-9",
+        10 => "month-short-10",
+        11 => "month-short-11",
+        _ => "month-short-12",
+    });
     if date.year() == chrono::Local::now().year() {
         t!("inbox-date", "month" => month.as_str(), "day" => date.day())
     } else {
@@ -2229,6 +2279,63 @@ pub(crate) fn format_wall_time(ms: u64) -> String {
 use app_core::composer::split_command;
 /// A full 64-hex-digit id: the parser the server's CLI uses too.
 pub(crate) use client::protocol::parse_hex_id;
+
+/// Every permission a role can hold, in words: the bit and its Fluent
+/// key. The commands and the logs keep `permissions::PERMISSION_NAMES`.
+pub(crate) const PERMISSION_LABELS: [(u64, &str); 25] = {
+    use client::permissions as p;
+    [
+        (p::JOIN_CHANNELS, "perm-join"),
+        (p::SPEAK, "perm-speak"),
+        (p::TEXT_GENERAL, "perm-text"),
+        (p::DM, "perm-dm"),
+        (p::SHARE, "perm-share"),
+        (p::CAMERA, "perm-camera"),
+        (p::UPLOAD, "perm-upload"),
+        (p::CREATE_INVITES, "perm-invite"),
+        (p::CREATE_CHANNELS, "perm-create-channels"),
+        (p::MANAGE_OWN_CHANNELS, "perm-manage-own-channels"),
+        (p::RECORD, "perm-record"),
+        (p::GOLD_NAME, "perm-gold"),
+        (p::BYPASS_LIMITS, "perm-bypass-limits"),
+        (p::PANEL, "perm-panel"),
+        (p::ADMIN_CHANNEL, "perm-admin-channel"),
+        (p::MANAGE_CHANNELS, "perm-manage-channels"),
+        (p::MANAGE_INVITES, "perm-manage-invites"),
+        (p::DELETE_MESSAGES, "perm-delete-messages"),
+        (p::MUTE, "perm-mute"),
+        (p::RESTRICT, "perm-restrict"),
+        (p::DISCONNECT, "perm-disconnect"),
+        (p::KICK, "perm-kick"),
+        (p::BAN, "perm-ban"),
+        (p::MANAGE_USERS, "perm-manage-users"),
+        (p::MANAGE_ROLES, "perm-manage-roles"),
+    ]
+};
+
+// A permission without a label stops the build here.
+const _: () = {
+    let mut all = 0;
+    let mut i = 0;
+    while i < PERMISSION_LABELS.len() {
+        all |= PERMISSION_LABELS[i].0;
+        i += 1;
+    }
+    assert!(all == client::permissions::CUSTOM_ROLE_PERMISSIONS);
+};
+
+/// The Fluent key for a restriction's name, in the admin panel.
+pub(crate) fn restriction_key(kind: client::RestrictionKind) -> &'static str {
+    match kind {
+        client::RestrictionKind::Server => "restriction-server",
+        client::RestrictionKind::Voice => "restriction-voice",
+        client::RestrictionKind::GeneralText => "restriction-text",
+        client::RestrictionKind::Dm => "restriction-dm",
+        client::RestrictionKind::Upload => "restriction-upload",
+        client::RestrictionKind::Share => "restriction-share",
+        client::RestrictionKind::Profile => "restriction-profile",
+    }
+}
 
 /// The Fluent key for "you are restricted" per kind.
 fn restricted_key(kind: client::RestrictionKind) -> &'static str {
@@ -2256,7 +2363,7 @@ fn lifted_key(kind: client::RestrictionKind) -> &'static str {
 }
 
 /// "3 d 4 h", "12 min", "45 s": an uptime. The units are the catalog's
-/// (`span-*`), as in everything below (review P3-30).
+/// (`span-*`), as in everything below.
 pub(crate) fn describe_duration(secs: u64) -> String {
     let (d, h, m) = (secs / 86_400, (secs / 3_600) % 24, (secs / 60) % 60);
     if d > 0 {
@@ -2384,10 +2491,35 @@ const FILE_UPLOAD_BASE: u32 = 1_000;
 /// DM while nothing can be sent to it.
 pub(crate) use live::SERVER_CONV_KEY;
 
+/// Where a file or a picture goes: the server and the conversation of
+/// the moment it was picked in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickedFor {
+    /// The server's entry (`session_server`).
+    pub server: Option<String>,
+    /// `None` = General.
+    pub conv: Option<client::UserId>,
+}
+
+impl PickedFor {
+    /// Still so after a connection lost and back; not on another server.
+    fn reaches(&self, server: Option<&str>) -> bool {
+        self.server.as_deref() == server
+    }
+}
+
+/// The picture the send preview shows.
+struct PendingPreview {
+    /// The conversation it was picked for (`None` = General): Send
+    /// posts it there, whichever one is open by then.
+    conv: Option<client::UserId>,
+    bytes: Vec<u8>,
+}
+
 /// A file on its way to the server (spec §7); the card already
 /// carries its type and size.
 struct PendingUpload {
-    /// The conversation open when it was picked.
+    /// The conversation it was picked for.
     conv: Option<client::UserId>,
     name: String,
     /// The pending card's placeholder message id.
@@ -2422,6 +2554,39 @@ fn profile_denied_key(reason: client::protocol::ProfileDenyReason) -> &'static s
     }
 }
 
+/// A refusal the server put into words of its own, one message ahead of
+/// the `MessageFailed` for the same post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaidRefusal {
+    /// `Restricted`: may not write, send a DM or upload.
+    Restricted,
+    /// `ChatRateLimited`, whose post then fails as `Store`.
+    RateLimited,
+}
+
+/// How long after its own words a `MessageFailed` still belongs to them.
+/// The server sends both at once; only what the network thread adds
+/// comes in between.
+const SAID_REFUSAL_HOLDS: Duration = Duration::from_secs(1);
+
+/// The message key for a failed post into General (`in_general`) or a
+/// DM; `None` when the toast up already says why, which a second one
+/// would replace.
+fn post_failed_key(
+    reason: client::DmFailReason,
+    in_general: bool,
+    said: Option<SaidRefusal>,
+) -> Option<&'static str> {
+    use client::DmFailReason as R;
+    match (reason, said) {
+        (R::NoPermission, Some(SaidRefusal::Restricted))
+        | (R::Store, Some(SaidRefusal::RateLimited)) => None,
+        // Only files are answered this way in General.
+        (R::NoPermission, _) if in_general => Some("file-failed-no-permission"),
+        _ => Some(dm_failed_key(reason)),
+    }
+}
+
 fn dm_failed_key(reason: client::DmFailReason) -> &'static str {
     use client::DmFailReason as R;
     match reason {
@@ -2437,8 +2602,8 @@ fn dm_failed_key(reason: client::DmFailReason) -> &'static str {
 fn rename_denied_key(reason: client::protocol::RenameDenyReason) -> &'static str {
     use client::protocol::RenameDenyReason as R;
     match reason {
-        R::Taken => "rename-denied-taken",
-        R::Invalid => "rename-denied-invalid",
+        R::Taken => "nickname-taken",
+        R::Invalid => "nickname-error",
         R::RateLimited => "rename-denied-rate-limited",
     }
 }
@@ -2520,29 +2685,60 @@ fn role_name(role: Role) -> String {
     }
 }
 
+/// Open a message's link. Web links only, on every host: a message can
+/// carry any destination, and the system opens `tel:`, `file:` or an
+/// app's deep link as readily as a page (review P0-7, CLI-4).
+fn open_web_link(url: &str) {
+    if !app_core::markdown::is_web_link(url) {
+        let scheme = url.split(':').next().unwrap_or_default();
+        warn!("Refused to open a non-web link ({scheme}:)");
+        return;
+    }
+    if let Err(e) = crate::host::open_url(url) {
+        warn!("Failed to open link: {e}");
+    }
+}
+
+/// The composer's counter for `draft`, measured as it would be sent: no
+/// words while there is plenty of room.
+fn draft_length(draft: &str) -> ui::DraftLength {
+    use app_core::chat::{outgoing_text, DraftLength, LengthUnit};
+    let length = DraftLength::of(&outgoing_text(draft));
+    let label = if length.near() {
+        let key = match length.unit {
+            LengthUnit::Characters => "chat-counter",
+            LengthUnit::Bytes => "chat-counter-bytes",
+        };
+        let (used, max) = (length.used.to_string(), length.max.to_string());
+        t!(key, "used" => used.as_str(), "max" => max.as_str())
+    } else {
+        String::new()
+    };
+    ui::DraftLength {
+        label: label.into(),
+        over: length.over(),
+    }
+}
+
 /// A menu label as the catalog says it (app-core keeps menus free of
 /// localization).
 fn menu_label(label: &menu::Label) -> slint::SharedString {
     use menu::Label as L;
     let key = match label {
-        L::Text(text) => return text.as_str().into(),
-        L::RoleName(role) => return role_name(*role).into(),
         L::RecordingStart => "recording-start",
         L::RecordingStop => "recording-stop",
         L::RecordingRemove => "recording-remove",
         L::ChannelConfigOwned => "menu-channel-config-owned",
         L::ChannelEdit => "menu-channel-edit",
         L::ChannelDelete => "menu-channel-delete",
-        L::Volume => "menu-volume",
+        L::Volume => "volume",
         L::MuteForMe => "menu-mute-for-me",
         L::UnmuteForMe => "menu-unmute-for-me",
-        L::ResetAudio => "reset-audio",
         L::WatchStream => "watch-stream",
         L::Message => "menu-message",
-        L::Role => "menu-role",
-        L::MoveTo => "menu-move-to",
+        L::ShowProfile => "menu-show-profile",
+        L::Moderate => "menu-moderate",
         L::ChannelKick => "menu-channel-kick",
-        L::Mute => "menu-mute",
         L::MuteVoice => "menu-mute-voice",
         L::MuteChat => "menu-mute-chat",
         L::UnmuteVoice => "menu-unmute-voice",
@@ -2560,6 +2756,14 @@ fn menu_label(label: &menu::Label) -> slint::SharedString {
         L::SaveImage => "menu-save-image",
         L::CopyImage => "menu-copy-image",
         L::SaveFile => "menu-save-file",
+        L::OpenFile => "menu-open-file",
+        L::CancelTransfer => "file-cancel",
+        L::OpenLink => "menu-open-link",
+        L::OpenLinkTo(link) => {
+            return t!("menu-open-link-to", "link" => link.as_str()).into();
+        }
+        L::ShowMore => "chat-show-more",
+        L::ShowLess => "chat-show-less",
         L::Cut => "menu-cut",
         L::Paste => "menu-paste",
         L::Block => "menu-block",
@@ -2639,15 +2843,43 @@ pub(crate) fn describe_expiry(expires_at: Option<u64>) -> String {
     }
 }
 
-/// "for 2 d" / "indefinitely", for a ban deadline.
+/// "for 2 d" / "until lifted": how long a restriction in the admin
+/// panel's list still holds.
 pub(crate) fn describe_until(until: Option<u64>) -> String {
     match until {
-        None => t!("ban-indefinite"),
-        Some(at) => {
-            let left = describe_left(at);
-            t!("ban-for", "left" => left.as_str())
-        }
+        None => t!("duration-forever"),
+        Some(at) => t!("restriction-for", "left" => describe_left(at)),
     }
+}
+
+/// Which of its sentences a message about a restriction is: for a time
+/// or until someone lifts it, with a reason or without.
+fn how_long(until: Option<u64>, reason: &str) -> &'static str {
+    match (until, reason.is_empty()) {
+        (Some(_), true) => "timed",
+        (Some(_), false) => "timed-why",
+        (None, true) => "forever",
+        (None, false) => "forever-why",
+    }
+}
+
+/// What the server does not let us do, for how long and why.
+fn restricted_line(kind: client::RestrictionKind, until: Option<u64>, reason: &str) -> String {
+    restriction_line(restricted_key(kind), until, reason, "")
+}
+
+/// A message (`restricted-*`, `error-banned`, `removed-banned`) whose
+/// sentences say how long it holds and why; `by`, where they name who.
+fn restriction_line(key: &str, until: Option<u64>, reason: &str, by: &str) -> String {
+    let left = until.map_or_else(String::new, describe_left);
+    t!(
+        key,
+        "how" => how_long(until, reason),
+        "why" => if reason.is_empty() { "none" } else { "given" },
+        "left" => left.as_str(),
+        "reason" => reason,
+        "by" => by
+    )
 }
 
 /// The time between now and `at` in the largest sensible unit.
@@ -2696,7 +2928,7 @@ pub fn fill_tr(tr: &Tr) {
     // A phone picks a route for the call, not a sound card (audio::route).
     tr.set_audio_output_device(
         if SINGLE_WINDOW_HOST {
-            t!("audio-output-device-android")
+            t!("audio-output-device-phone")
         } else {
             t!("audio-output-device")
         }
@@ -2704,7 +2936,7 @@ pub fn fill_tr(tr: &Tr) {
     );
     tr.set_audio_output_hint(
         if SINGLE_WINDOW_HOST {
-            t!("audio-output-hint-android")
+            t!("audio-output-hint-phone")
         } else {
             String::new()
         }
@@ -2812,7 +3044,7 @@ pub mod tray {
             }
         };
         tray.set_show_label(t!("tray-show").into());
-        tray.set_quit_label(t!("tray-quit").into());
+        tray.set_quit_label(t!("quit").into());
         tray.on_show_app(|| {
             with_current(|app| app.show_main());
         });
@@ -2883,5 +3115,93 @@ pub mod tray {
             }
         });
         SHOWN.with(|shown| *shown.borrow_mut() = view);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picked_file_stays_with_its_server() {
+        let picked = PickedFor {
+            server: Some("Home".into()),
+            conv: None,
+        };
+        // Picked, then connected again: the same server.
+        assert!(picked.reaches(Some("Home")));
+        assert!(!picked.reaches(Some("Work")));
+        assert!(!picked.reaches(None));
+    }
+
+    #[test]
+    fn the_pointer_is_handed_on_only_while_the_button_is_down() {
+        let pointer = PointerFeed::default();
+        assert_eq!(pointer.moved(10.0, 20.0), None);
+        // The press brings where it is: nothing else said so.
+        assert_eq!(pointer.button(true), (10.0, 20.0));
+        assert_eq!(pointer.moved(11.0, 25.0), Some((11.0, 25.0)));
+        pointer.button(false);
+        assert_eq!(pointer.moved(30.0, 40.0), None);
+    }
+
+    #[test]
+    fn a_restriction_says_how_long_and_why_in_one_sentence() {
+        // Mid-minute, so the time left reads the same however slow this is.
+        let soon = wall_now_ms() + 90_000;
+        let kind = client::RestrictionKind::GeneralText;
+        let line = |until, why| restricted_line(kind, until, why);
+        assert_eq!(
+            line(None, ""),
+            "You can't write in chat until a moderator allows it."
+        );
+        assert_eq!(
+            line(None, "spam"),
+            "You can't write in chat until a moderator allows it: spam"
+        );
+        assert!(line(Some(soon), "").starts_with("You can't write in chat for "));
+        assert!(line(Some(soon), "spam").ends_with(": spam"));
+        assert_eq!(
+            t!(restricted_key(kind), "how" => "role"),
+            "Your role doesn't allow writing in chat."
+        );
+        assert_eq!(
+            restriction_line("removed-disconnected", None, "", "Ana"),
+            "Ana disconnected you."
+        );
+        assert_eq!(
+            restriction_line("removed-banned", None, "spam", "Ana"),
+            "Ana banned you until a moderator lifts the ban: spam"
+        );
+    }
+
+    #[test]
+    fn a_failed_post_is_told_once_and_by_its_conversation() {
+        use client::DmFailReason as R;
+        // The server's own words are up: they stay.
+        for general in [true, false] {
+            assert_eq!(
+                post_failed_key(R::NoPermission, general, Some(SaidRefusal::Restricted)),
+                None
+            );
+            assert_eq!(
+                post_failed_key(R::Store, general, Some(SaidRefusal::RateLimited)),
+                None
+            );
+        }
+        // Nothing said: "direct messages are for members" is for one.
+        assert_eq!(
+            post_failed_key(R::NoPermission, true, None),
+            Some("file-failed-no-permission")
+        );
+        assert_eq!(
+            post_failed_key(R::NoPermission, false, None),
+            Some("dm-failed-no-permission")
+        );
+        // Words about something else do not hide the reason.
+        assert_eq!(
+            post_failed_key(R::Store, true, Some(SaidRefusal::Restricted)),
+            Some("dm-failed-store")
+        );
     }
 }

@@ -1,247 +1,97 @@
 //! The gateway's session against a real `ChatServer` on the in-process
-//! network (the server's own e2e harness, cut to what a bot does):
-//! admission by invite, the READY snapshot, chat both ways, a voice
-//! frame reaching a listener, and a refusal.
+//! network (the test world of the server's own e2e tests): admission by
+//! invite, the READY snapshot, chat both ways, a voice frame reaching a
+//! listener, and a refusal.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gateway::session::Session;
 use gateway::wire::{Action, Outbound};
-use protocol::permissions::ROLE_MEMBER;
-use protocol::{features, Auth, ClientKeyProof, ClientMessage, Lane, ServerMessage};
+use protocol::{ClientMessage, Lane, ServerMessage};
 use serde_json::Value;
-use server::config::{ChannelSettings, Config};
-use server::server::ChatServer;
-use transport::identity::{CLIENT_AUTH_EXPORTER_BYTES, CLIENT_AUTH_EXPORTER_LABEL};
-use transport::sim::{LinkSpec, NodeId, SimNet};
-use transport::{Budget, ClientKey, Driver, PeerId, ServerIdentity};
+use transport::sim::NodeId;
+use transport::ClientKey;
 
-const TICK: Duration = Duration::from_millis(2);
-const SERVER_ADDR: &str = "10.0.0.1:5000";
-const WAIT: Duration = Duration::from_secs(5);
+use crate::common::{open_channel, test_config, TestClient, World, WAIT};
 
-struct World {
-    net: SimNet,
-    server: NodeId,
-    fingerprint: transport::Fingerprint,
-    member_code: String,
-    next_addr: u8,
+#[path = "../../server/tests/e2e/common.rs"]
+#[expect(
+    dead_code,
+    reason = "the server's tests use all of it, a bot needs less"
+)]
+mod common;
+
+fn world() -> World {
+    World::new(test_config(vec![
+        open_channel("General", true),
+        open_channel("Music", false),
+    ]))
 }
 
-/// A plain client beside the bot: a driver, a key, an inbox.
-struct Person {
-    node: NodeId,
-    peer: PeerId,
-    key: ClientKey,
-    inbox: Vec<ServerMessage>,
-    voice: Vec<Vec<u8>>,
-}
-
-impl World {
-    fn new() -> Self {
-        let _ = env_logger::builder().is_test(true).try_init();
-        let mut config = Config {
-            channels: vec![
-                ChannelSettings {
-                    name: "General".to_string(),
-                    default: true,
-                    password: None,
-                    user_limit: None,
-                },
-                ChannelSettings {
-                    name: "Music".to_string(),
-                    default: false,
-                    password: None,
-                    user_limit: None,
-                },
-            ],
-            ..Config::default()
-        };
-        config.logging.link_stats_interval_secs = 0;
-        config.persistence.enabled = false;
-        config.limits.chat.burst = 1000;
-        let identity = ServerIdentity::generate();
-        let fingerprint = identity.fingerprint();
-        let mut server = ChatServer::new(config, &identity).expect("server start");
-        let (member_code, _) = server
-            .mint_invite(None, ROLE_MEMBER, None, None)
-            .expect("member invite");
-        let mut net = SimNet::new(0xB07);
-        let server = net.add_node(server, SERVER_ADDR.parse().expect("addr"));
-        World {
-            net,
-            server,
-            fingerprint,
-            member_code,
-            next_addr: 2,
-        }
-    }
-
-    fn addr(&mut self) -> SocketAddr {
-        let addr = format!("10.0.0.{}:6000", self.next_addr)
-            .parse()
-            .expect("addr");
-        self.next_addr += 1;
-        addr
-    }
-
-    fn connected_driver(&mut self) -> (Driver, PeerId) {
-        let mut driver =
-            Driver::new_client(Some(self.fingerprint), Budget::client()).expect("client");
-        let now = self.net.now();
-        let peer = driver
-            .connect(now, SERVER_ADDR.parse().expect("addr"))
-            .expect("connect");
-        (driver, peer)
-    }
-
-    /// A gateway session, connecting with `invite` (or by key).
-    fn bot(&mut self, name: &str, invite: Option<&str>, key: Arc<ClientKey>) -> NodeId {
-        let addr = self.addr();
-        let (driver, peer) = self.connected_driver();
-        let session = Session::new(driver, peer, name, invite, key);
-        let node = self.net.add_node(session, addr);
-        self.net.set_link(
-            self.server,
-            node,
-            LinkSpec::clean(Duration::from_millis(10)),
-        );
-        node
-    }
-
-    fn person(&mut self, name: &str) -> Person {
-        let addr = self.addr();
-        let (driver, peer) = self.connected_driver();
-        let node = self.net.add_node(driver, addr);
-        self.net.set_link(
-            self.server,
-            node,
-            LinkSpec::clean(Duration::from_millis(10)),
-        );
-        let mut person = Person {
-            node,
-            peer,
-            key: ClientKey::generate(),
-            inbox: Vec::new(),
-            voice: Vec::new(),
-        };
-        let deadline = self.net.now() + WAIT;
-        while !self.net.driver(person.node).is_connected(person.peer) {
-            assert!(self.net.now() < deadline, "handshake timed out");
-            self.pump(&mut [&mut person], &mut []);
-        }
-        let mut exported = [0u8; CLIENT_AUTH_EXPORTER_BYTES];
-        self.net
-            .driver(person.node)
-            .export_keying_material(person.peer, CLIENT_AUTH_EXPORTER_LABEL, b"", &mut exported)
-            .expect("exporter");
-        let proof = ClientKeyProof {
-            public_key: person.key.public_key(),
-            signature: person.key.sign(&exported),
-        };
-        let code = self.member_code.clone();
-        self.send(
-            &person,
-            &ClientMessage::Hello {
-                username: name.to_string(),
-                auth: Auth::Invite { code },
-                client_key: Some(proof),
-                features: features::CLIENT_1_1,
-                client_version: protocol::CLIENT_VERSION.to_string(),
-            },
-        );
-        self.wait_person(&mut person, |m| matches!(m, ServerMessage::Init { .. }));
-        self.send(
-            &person,
-            &ClientMessage::JoinChannel {
-                channel_id: 0,
-                password: None,
-            },
-        );
-        self.wait_person(&mut person, |m| {
-            matches!(m, ServerMessage::UserMovedChannel { channel_id: 0, .. })
-        });
-        person
-    }
-
-    fn send(&mut self, person: &Person, msg: &ClientMessage) {
-        let bytes = protocol::encode_client_message(msg).expect("encode");
-        let now = self.net.now();
-        self.net
-            .driver(person.node)
-            .send(now, person.peer, msg.lane(), &bytes)
-            .expect("send");
-    }
-
-    /// One tick: the wire moves, the server runs, every bot session
-    /// ticks and its frames are collected, every person's inbox fills.
-    fn pump(&mut self, people: &mut [&mut Person], bots: &mut [(NodeId, &mut Vec<Outbound>)]) {
-        self.net.step(TICK);
-        let now = self.net.now();
-        self.net
-            .host_mut::<ChatServer>(self.server)
-            .expect("server")
-            .update(now);
-        for (node, out) in bots.iter_mut() {
-            let session = self.net.host_mut::<Session>(*node).expect("bot");
-            session.tick(now);
-            out.extend(session.take_outbox());
-        }
-        for p in people.iter_mut() {
-            let driver = self.net.driver(p.node);
-            let _ = driver.drain_events().count();
-            for lane in [Lane::Control, Lane::Signal, Lane::Media] {
-                while let Some(raw) = driver.recv(p.peer, lane) {
-                    if let Some(msg) = protocol::decode_server_message(&raw) {
-                        p.inbox.push(msg);
-                    }
-                }
-            }
-            while let Some(raw) = driver.recv(p.peer, Lane::Voice) {
-                p.voice.push(raw.to_vec());
-            }
-        }
-    }
-
-    fn wait_person(&mut self, person: &mut Person, pred: impl Fn(&ServerMessage) -> bool) {
-        let deadline = self.net.now() + WAIT;
-        while !person.inbox.iter().any(&pred) {
-            assert!(
-                self.net.now() < deadline,
-                "waited in vain: {:?}",
-                person.inbox
-            );
-            self.pump(&mut [person], &mut []);
-        }
-    }
-
-    /// Pump until the bot emitted a frame `pred` accepts; all frames so
-    /// far are returned.
+/// What the test world does with a bot in it.
+trait Bots {
+    fn bot(&mut self, name: &str, invite: Option<&str>, key: Arc<ClientKey>) -> NodeId;
+    fn pump_bot(&mut self, people: &mut [&mut TestClient], bot: NodeId, out: &mut Vec<Outbound>);
     fn wait_bot(
         &mut self,
         bot: NodeId,
         out: &mut Vec<Outbound>,
-        people: &mut [&mut Person],
+        people: &mut [&mut TestClient],
+        pred: impl Fn(&Outbound) -> bool,
+    );
+    fn settle_bot(
+        &mut self,
+        people: &mut [&mut TestClient],
+        bot: NodeId,
+        out: &mut Vec<Outbound>,
+        d: Duration,
+    );
+    fn act(&mut self, bot: NodeId, action: Action);
+}
+
+impl Bots for World {
+    /// A gateway session, connecting with `invite` (or by key).
+    fn bot(&mut self, name: &str, invite: Option<&str>, key: Arc<ClientKey>) -> NodeId {
+        let addr = self.next_addr();
+        let (driver, peer) = self.dial();
+        self.add_client(Session::new(driver, peer, name, invite, key), addr)
+    }
+
+    /// One tick, the bot's session included: its frames are collected.
+    fn pump_bot(&mut self, people: &mut [&mut TestClient], bot: NodeId, out: &mut Vec<Outbound>) {
+        self.pump(people);
+        let now = self.net.now();
+        let session = self.net.host_mut::<Session>(bot).expect("bot");
+        session.tick(now);
+        out.extend(session.take_outbox());
+    }
+
+    /// Pump until the bot emitted a frame `pred` accepts.
+    fn wait_bot(
+        &mut self,
+        bot: NodeId,
+        out: &mut Vec<Outbound>,
+        people: &mut [&mut TestClient],
         pred: impl Fn(&Outbound) -> bool,
     ) {
         let deadline = self.net.now() + WAIT;
         while !out.iter().any(&pred) {
             assert!(self.net.now() < deadline, "the bot never got it: {out:?}");
-            self.pump(people, &mut [(bot, out)]);
+            self.pump_bot(people, bot, out);
         }
     }
 
-    fn settle(
+    fn settle_bot(
         &mut self,
-        people: &mut [&mut Person],
-        bots: &mut [(NodeId, &mut Vec<Outbound>)],
+        people: &mut [&mut TestClient],
+        bot: NodeId,
+        out: &mut Vec<Outbound>,
         d: Duration,
     ) {
         let until = self.net.now() + d;
         while self.net.now() < until {
-            self.pump(people, bots);
+            self.pump_bot(people, bot, out);
         }
     }
 
@@ -253,6 +103,14 @@ impl World {
             .act(now, action)
             .expect("the bot is ready");
     }
+}
+
+/// The voice packets that reached `who` since the last look.
+fn voice_heard(world: &mut World, who: &TestClient) -> Vec<Vec<u8>> {
+    let driver = world.net.driver(who.node);
+    std::iter::from_fn(|| driver.recv(who.peer, Lane::Voice))
+        .map(|raw| raw.to_vec())
+        .collect()
 }
 
 fn dispatch<'a>(out: &'a [Outbound], t: &str) -> Option<&'a Value> {
@@ -280,8 +138,8 @@ fn status<'a>(out: &'a [Outbound], t: &str) -> Option<&'a Value> {
 
 #[test]
 fn a_bot_is_admitted_by_invite_and_gets_the_room_as_ready() {
-    let mut world = World::new();
-    let mut ana = world.person("ana");
+    let mut world = world();
+    let mut ana = world.connect_member("ana");
     let key = Arc::new(ClientKey::generate());
     let code = world.member_code.clone();
     let bot = world.bot("MusicBot", Some(&code), key);
@@ -320,8 +178,8 @@ fn a_bot_is_admitted_by_invite_and_gets_the_room_as_ready() {
 
 #[test]
 fn a_server_stopping_for_a_restart_leaves_the_bot_to_reconnect() {
-    let mut world = World::new();
-    let mut ana = world.person("ana");
+    let mut world = world();
+    let mut ana = world.connect_member("ana");
     let key = Arc::new(ClientKey::generate());
     let code = world.member_code.clone();
     let bot = world.bot("MusicBot", Some(&code), key);
@@ -331,9 +189,7 @@ fn a_server_stopping_for_a_restart_leaves_the_bot_to_reconnect() {
     });
     let now = world.net.now();
     world
-        .net
-        .host_mut::<ChatServer>(world.server)
-        .expect("server")
+        .server()
         .begin_shutdown(now, protocol::SERVER_RESTART_REASON);
     world.wait_bot(bot, &mut out, &mut [&mut ana], |o| {
         matches!(
@@ -361,8 +217,8 @@ fn a_server_stopping_for_a_restart_leaves_the_bot_to_reconnect() {
 
 #[test]
 fn chat_flows_both_ways_with_names() {
-    let mut world = World::new();
-    let mut ana = world.person("ana");
+    let mut world = world();
+    let mut ana = world.connect_member("ana");
     let key = Arc::new(ClientKey::generate());
     let code = world.member_code.clone();
     let bot = world.bot("MusicBot", Some(&code), key);
@@ -388,7 +244,7 @@ fn chat_flows_both_ways_with_names() {
         )
     });
 
-    world.send(&ana, &ClientMessage::Chat("hello bot".to_string()));
+    ana.send(&mut world, &ClientMessage::Chat("hello bot".to_string()));
     world.wait_bot(
         bot,
         &mut out,
@@ -412,9 +268,11 @@ fn chat_flows_both_ways_with_names() {
     );
     // A 1.1 client gets lines as `ChatFrom` (the author's user id
     // along); a 1.0 one as `Chat`.
-    world.wait_person(&mut ana, |m| match m {
-        ServerMessage::Chat(c) | ServerMessage::ChatFrom { msg: c, .. } => c.text == "hi ana",
-        _ => false,
+    ana.wait_for(&mut world, &mut [], |m| match m {
+        ServerMessage::Chat(c) | ServerMessage::ChatFrom { msg: c, .. } if c.text == "hi ana" => {
+            Some(())
+        }
+        _ => None,
     });
     // The bot's own line comes back marked as its own.
     world.wait_bot(
@@ -447,8 +305,8 @@ fn chat_flows_both_ways_with_names() {
 
 #[test]
 fn voice_frames_reach_a_listener_in_the_room() {
-    let mut world = World::new();
-    let mut ana = world.person("ana");
+    let mut world = world();
+    let mut ana = world.connect_member("ana");
     let key = Arc::new(ClientKey::generate());
     let code = world.member_code.clone();
     let bot = world.bot("MusicBot", Some(&code), key);
@@ -479,20 +337,13 @@ fn voice_frames_reach_a_listener_in_the_room() {
         let session = world.net.host_mut::<Session>(bot).expect("bot");
         session.set_speaking(now, true);
         session.send_voice(now, &[0xfc, i, 1, 2, 3]);
-        world.pump(&mut [&mut ana], &mut [(bot, &mut out)]);
+        world.pump_bot(&mut [&mut ana], bot, &mut out);
     }
-    world.settle(
-        &mut [&mut ana],
-        &mut [(bot, &mut out)],
-        Duration::from_millis(200),
-    );
-    assert!(
-        ana.voice.len() >= 10,
-        "ana heard {} of 20 frames",
-        ana.voice.len()
-    );
+    world.settle_bot(&mut [&mut ana], bot, &mut out, Duration::from_millis(200));
+    let voice = voice_heard(&mut world, &ana);
+    assert!(voice.len() >= 10, "ana heard {} of 20 frames", voice.len());
     // Each relayed datagram carries the bot's id, then our packet.
-    let (sender, packet) = protocol::split_sender(&ana.voice[0]).expect("a relayed packet");
+    let (sender, packet) = protocol::split_sender(&voice[0]).expect("a relayed packet");
     let bot_id: u64 = dispatch(&out, "READY").unwrap()["client_id"]
         .as_str()
         .unwrap()
@@ -512,8 +363,68 @@ fn voice_frames_reach_a_listener_in_the_room() {
 }
 
 #[test]
+fn what_the_room_says_does_not_pile_up_in_the_bot() {
+    let mut world = world();
+    let mut ana = world.connect_member("ana");
+    let mut bo = world.connect_member("bo");
+    let key = Arc::new(ClientKey::generate());
+    let code = world.member_code.clone();
+    let bot = world.bot("MusicBot", Some(&code), key);
+    let mut out = Vec::new();
+    world.wait_bot(bot, &mut out, &mut [&mut ana, &mut bo], |o| {
+        matches!(o, Outbound::Dispatch { t: "READY", .. })
+    });
+    world.act(
+        bot,
+        Action::JoinChannel {
+            channel_id: 0,
+            password: None,
+        },
+    );
+    world.wait_bot(bot, &mut out, &mut [&mut ana, &mut bo], |o| {
+        matches!(
+            o,
+            Outbound::Dispatch {
+                t: "VOICE_STATE",
+                ..
+            }
+        )
+    });
+    let mut heard = 0;
+    for seq in 0..50u32 {
+        let packet = protocol::pack_voice(seq, seq * 960, &[0xfc, 1, 2, 3]).expect("a packet");
+        let now = world.net.now();
+        world
+            .net
+            .driver(ana.node)
+            .send(now, ana.peer, Lane::Voice, &packet)
+            .expect("send");
+        world.settle_bot(
+            &mut [&mut ana, &mut bo],
+            bot,
+            &mut out,
+            Duration::from_millis(20),
+        );
+        heard += voice_heard(&mut world, &bo).len();
+    }
+    world.settle_bot(
+        &mut [&mut ana, &mut bo],
+        bot,
+        &mut out,
+        Duration::from_millis(200),
+    );
+    heard += voice_heard(&mut world, &bo).len();
+    assert!(heard >= 25, "the room heard {heard}");
+    let driver = world.net.driver(bot);
+    assert!(
+        driver.readable().is_empty(),
+        "the bot's session left something unread"
+    );
+}
+
+#[test]
 fn a_bad_invite_is_a_refusal_the_bot_hears_about() {
-    let mut world = World::new();
+    let mut world = world();
     let key = Arc::new(ClientKey::generate());
     let bot = world.bot("MusicBot", Some("not-a-code"), key);
     let mut out = Vec::new();
@@ -533,7 +444,7 @@ fn a_bad_invite_is_a_refusal_the_bot_hears_about() {
 
 #[test]
 fn an_action_before_ready_is_refused_with_words() {
-    let mut world = World::new();
+    let mut world = world();
     let key = Arc::new(ClientKey::generate());
     let code = world.member_code.clone();
     let bot = world.bot("MusicBot", Some(&code), key);

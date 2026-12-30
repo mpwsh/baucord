@@ -91,7 +91,7 @@ fn main() {
 
     // Slint keeps the safe area it read at the last resize; after a
     // rotation that is the old orientation's. A probe view makes winit
-    // resend the resize once UIKit has the new one (spec §14 D34).
+    // resend the resize once UIKit has the new one (IOS-SPEC.md D34).
     insets::install();
 
     #[cfg(feature = "hello")]

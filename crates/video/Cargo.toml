@@ -1,6 +1,6 @@
 [package]
 name = "video"
-version = "0.5.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
@@ -42,7 +42,9 @@ windows = { workspace = true, features = [
 # ANDROID-SPEC.md D23): `media` is the AMediaCodec/AMediaFormat
 # binding (links libmediandk), `api-level-29` (= minSdk) unlocks the
 # per-buffer format and crop-rect accessors it uses. Defaults off: the
-# raw-window-handle glue is the Slint backend's business.
+# raw-window-handle glue is the Slint backend's business. The camera
+# (2.0, src/camera2.rs) reads its pictures from the same feature's image
+# reader; libcamera2ndk itself no crate binds.
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { version = "0.9", default-features = false, features = ["media", "api-level-29"] }
 
@@ -65,6 +67,7 @@ objc2-core-media = { version = "0.3", default-features = false, features = [
   "CMFormatDescription",
   "CMSampleBuffer",
   "CMTime",
+  "objc2-core-video",
 ] }
 objc2-core-video = { version = "0.3", default-features = false, features = [
   "std",
@@ -77,6 +80,8 @@ objc2-core-video = { version = "0.3", default-features = false, features = [
 objc2-video-toolbox = { version = "0.3", default-features = false, features = [
   "std",
   "VTBase",
+  "VTCompressionProperties",
+  "VTCompressionSession",
   "VTErrors",
   "VTSession",
   "VTDecompressionProperties",
@@ -84,6 +89,31 @@ objc2-video-toolbox = { version = "0.3", default-features = false, features = [
   "objc2-core-media",
   "objc2-core-video",
 ] }
+# The camera (2.0, src/avcapture.rs), and the queue its pictures come on.
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSDictionary",
+  "NSError",
+  "NSObject",
+  "NSString",
+  "NSValue",
+] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "AVCaptureDevice",
+  "AVCaptureInput",
+  "AVCaptureOutputBase",
+  "AVCaptureSession",
+  "AVCaptureSessionPreset",
+  "AVCaptureVideoDataOutput",
+  "AVMediaFormat",
+  "block2",
+  "dispatch2",
+  "objc2-core-media",
+] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 #xcap = { git = "https://github.com/nashaofu/xcap" }
@@ -106,7 +136,7 @@ xcap = "0.9.8"
 # linked Homebrew's X11 into the same binary), dshow/Media Foundation
 # on Windows. Not linking it is what makes the release static for real.
 # Nor libavfilter or libswresample: the share encodes and scales,
-# nothing more (review 2026-10, P3-38). `format` stays only because
+# nothing more. `format` stays only because
 # ffmpeg-next's `codec` module does not compile without it (8.1 names
 # `crate::format` unconditionally); nothing calls libavformat.
 ffmpeg-next = { version = "8", default-features = false, features = [

@@ -5,9 +5,8 @@
 //! Each is one call: `getrusage` (Unix) or `GetProcessTimes`
 //! (Windows) for the CPU time; `/proc/self/statm` (Android, Linux),
 //! `task_info` (iOS, macOS) or `K32GetProcessMemoryInfo` (Windows) for
-//! the memory. The phones carried `sysinfo` for these two numbers
-//! (review P3-50), and then the desktop did too, beside a second
-//! sampler of its own (review 2026-10, P3-53).
+//! the memory. The phones carried `sysinfo` for these two numbers, and then the desktop did too, beside a second
+//! sampler of its own.
 
 // One system call each, declared by hand where `libc` has no binding.
 #![allow(unsafe_code)]

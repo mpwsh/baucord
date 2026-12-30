@@ -6,9 +6,10 @@
 //! reached through `java.rs`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use app_core::files::PickSlot;
-use frontend::host::{ChimeRoute, Hooks, KeepAlive, Notice, NoticeKind, OnPick, Saved};
+use frontend::host::{ChimeRoute, Hooks, KeepAlive, Notice, NoticeKind, OnAnswer, OnPick, Saved};
 
 use crate::java;
 
@@ -19,6 +20,12 @@ use crate::java;
 /// as lost (the Activity went away with the picker open) and no longer
 /// blocks a new one.
 static PICK: PickSlot<OnPick> = PickSlot::new();
+
+/// Whoever waits to hear about the camera's permission. A second ask
+/// takes the place of the first: one press, one answer.
+static CAMERA_ASKED: Mutex<Option<OnAnswer>> = Mutex::new(None);
+
+const CAMERA: &str = "android.permission.CAMERA";
 
 struct AndroidHost;
 
@@ -136,6 +143,21 @@ impl Hooks for AndroidHost {
         }
     }
 
+    fn ask_camera(&self, then: OnAnswer) {
+        match java::has_permission(CAMERA) {
+            Ok(true) => return then(true),
+            Ok(false) => {}
+            Err(e) => log::warn!("camera permission: {e}"),
+        }
+        if let Ok(mut asked) = CAMERA_ASKED.lock() {
+            *asked = Some(then);
+        }
+        if let Err(e) = java::request_permissions(&[CAMERA]) {
+            log::warn!("camera permission prompt: {e}");
+            permission_answered(CAMERA, false);
+        }
+    }
+
     fn copy_text(&self, text: &str) -> Result<(), String> {
         if java::copy_text("baucord", text)? {
             Ok(())
@@ -153,6 +175,30 @@ impl Hooks for AndroidHost {
                 ChimeRoute::App
             }
         }
+    }
+}
+
+/// `nativePermissionAnswered`: the prompt for `name` was answered. The
+/// microphone and the notifications look for themselves.
+pub(crate) fn permission_answered(name: &str, granted: bool) {
+    log::info!(
+        "permission {name}: {}",
+        if granted { "granted" } else { "refused" }
+    );
+    if name != CAMERA {
+        return;
+    }
+    let asked = CAMERA_ASKED.lock().ok().and_then(|mut asked| asked.take());
+    if let Some(then) = asked {
+        then(granted);
+    }
+}
+
+/// The screen may have been turned: an open camera's picture follows.
+pub(crate) fn follow_the_screen() {
+    match java::screen_turn() {
+        Ok(degrees) => client::camera::set_screen_turn(degrees),
+        Err(e) => log::warn!("screen rotation: {e}"),
     }
 }
 
@@ -183,8 +229,9 @@ pub(crate) fn install() {
         log::warn!("file picker and notification taps unavailable (natives not bound): {e}");
     }
     frontend::host::install(Box::new(AndroidHost));
+    follow_the_screen();
     // A message notification tapped after the app was closed started
-    // it: its conversation opens once a session is up (P3-37).
+    // it: its conversation opens once a session is up.
     match java::launch_conversation() {
         Ok(Some(dm)) if !dm.is_empty() => frontend::host::open_conversation(dm),
         Ok(_) => {}

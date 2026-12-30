@@ -4,8 +4,7 @@
 //! Every test reads the machine's log: the plan as the platform was
 //! told it, each stream opened (on which device, on the call path or
 //! plain) and closed, in order. They were written against the engine
-//! as it stood before its device handling was brought into one place
-//! (review P2-55), to hold that work to what the six separate paths
+//! as it stood before its device handling was brought into one place, to hold that work to what the six separate paths
 //! did; they stay as the description of what it must keep doing.
 //! A trace that changes is a behaviour that changed: on a desktop the
 //! user hears a reopen as a gap, on a phone it moves the call's route.
@@ -84,7 +83,7 @@ impl Rig {
 
     /// The engine announces a supervision deadline that is already
     /// past: its owner's loop would call `service` again at once, and
-    /// again — a core pinned (review 2026-10-27, P1-1).
+    /// again — a core pinned.
     fn due_already(&self) -> bool {
         self.vc
             .next_service()
@@ -130,11 +129,56 @@ fn desktop_starts_playback_first_then_the_microphone() {
 }
 
 #[test]
-fn desktop_keeps_its_streams_out_of_a_room_and_through_the_setting() {
-    let mut rig = Rig::started(Traits::DESKTOP);
+fn desktop_opens_the_microphone_in_a_room_only_and_keeps_playback() {
+    let mut rig = Rig::new(Traits::DESKTOP);
     rig.vc.set_presence(Presence::Lobby);
+    assert!(matches!(rig.vc.start(), StartOutcome::Started));
+    assert_eq!(
+        rig.did(),
+        ["plan: plain streams", "open output speakers (plain)"]
+    );
+    assert!(!rig.tick(), "nothing is missing in the lobby");
     rig.vc.set_presence(Presence::Live);
+    assert_eq!(rig.did(), ["open microphone mic (plain)"]);
+    rig.vc.set_presence(Presence::Lobby);
+    assert_eq!(rig.did(), ["close microphone"]);
+    assert!(!rig.tick());
+    assert_eq!(rig.did(), NOTHING);
+}
+
+/// A microphone picked in the lobby is the one the join opens, and one
+/// that is not there is asked for in the room, not in the lobby.
+#[test]
+fn desktop_a_microphone_missing_at_the_join_is_retried_only_in_the_room() {
+    let machine = Machine::new(Traits::DESKTOP);
+    machine.set(|w| {
+        w.inputs.clear();
+        w.default_input = None;
+    });
+    let mut rig = Rig::on(machine);
+    rig.vc.set_presence(Presence::Lobby);
+    let _ = rig.vc.start();
+    rig.did();
+    let why = rig.vc.set_presence(Presence::Live);
+    assert_eq!(why.as_deref(), Some("no default microphone"));
+    assert_eq!(rig.did(), ["microphone refused: no default microphone"]);
+    assert_eq!(
+        rig.vc.set_presence(Presence::Muted),
+        None,
+        "said once a join"
+    );
+    assert!(!rig.tick());
+    assert_eq!(rig.did(), ["microphone refused: no default microphone"]);
+    rig.vc.set_presence(Presence::Lobby);
+    assert!(!rig.tick());
+    assert_eq!(rig.did(), NOTHING);
+}
+
+#[test]
+fn desktop_keeps_its_streams_through_a_mute_and_the_setting() {
+    let mut rig = Rig::started(Traits::DESKTOP);
     rig.vc.set_presence(Presence::Muted);
+    rig.vc.set_presence(Presence::Live);
     rig.vc.set_echo_cancellation(AecMode::Always);
     rig.vc.set_echo_cancellation(AecMode::Off);
     assert!(!rig.tick());
@@ -172,8 +216,7 @@ fn desktop_without_a_microphone_plays_and_takes_it_when_it_comes() {
 }
 
 /// A side that will not open is asked again after 2 s, then 4, 8, …
-/// up to a minute; a device event starts it over (review 2026-10,
-/// P2-38).
+/// up to a minute; a device event starts it over.
 #[test]
 fn a_missing_microphone_is_asked_for_less_and_less_often() {
     use std::time::Duration;
@@ -471,18 +514,13 @@ fn windows_on_speakers_takes_the_call_path_and_follows_the_communications_defaul
 
 /// The lobby has nothing to cancel, and a Communications stream has
 /// Windows turn every other app down: speakers under Automatic take the
-/// call path at the join and leave it at the leave (review 2026-10,
-/// P1-5). Before, it was taken at connect and held to disconnect.
+/// call path at the join and leave it at the leave. Before, it was taken at connect and held to disconnect.
 #[test]
 fn windows_on_speakers_takes_the_call_path_in_a_room_only() {
     let mut rig = Rig::new(Traits::WINDOWS);
     rig.vc.set_presence(Presence::Lobby);
     let _ = rig.vc.start();
-    let plain = [
-        "plan: plain streams",
-        "open output speakers (plain)",
-        "open microphone mic (plain)",
-    ];
+    let plain = ["plan: plain streams", "open output speakers (plain)"];
     assert_eq!(rig.did(), plain);
     assert_eq!(rig.report(), None, "takes effect when you join voice");
     // The lobby's ticks ask the platform nothing and change nothing.
@@ -495,7 +533,6 @@ fn windows_on_speakers_takes_the_call_path_in_a_room_only() {
     assert_eq!(
         rig.did(),
         [
-            "close microphone",
             "close output",
             "plan: call path",
             "open output speakers (call)",
@@ -517,7 +554,7 @@ fn windows_on_speakers_takes_the_call_path_in_a_room_only() {
 }
 
 #[test]
-fn windows_on_headphones_joins_without_reopening() {
+fn windows_on_headphones_joins_without_reopening_playback() {
     let machine = Machine::new(Traits::WINDOWS);
     machine.set(|w| {
         w.kinds.insert("speakers".into(), OutputKind::Headphones);
@@ -529,8 +566,9 @@ fn windows_on_headphones_joins_without_reopening() {
     assert_eq!(rig.report(), None);
     rig.vc.set_presence(Presence::Live);
     assert_eq!(rig.report().as_deref(), Some("none (headphones)"));
+    assert_eq!(rig.did(), ["open microphone mic (plain)"]);
     rig.vc.set_presence(Presence::Lobby);
-    assert_eq!(rig.did(), NOTHING, "plain streams in a room and out of one");
+    assert_eq!(rig.did(), ["close microphone"]);
     assert_eq!(rig.report(), None);
 }
 
@@ -572,8 +610,7 @@ fn windows_picking_a_headset_leaves_the_call_path_on_both_sides() {
     let mut rig = Rig::started(Traits::WINDOWS);
     rig.machine.plug_output("headset", OutputKind::Headphones);
     rig.vc.set_output_device(Some("headset")).expect("opens");
-    // Playback alone left capture with the canceller and the ducking
-    // (review P1-18).
+    // Playback alone left capture with the canceller and the ducking.
     assert_eq!(
         rig.did(),
         [
@@ -670,7 +707,7 @@ fn windows_off_means_the_console_default_and_the_others_the_communications_one()
     let mut rig = Rig::on(machine);
     let _ = rig.vc.start();
     // A headset set for calls beside speakers: Automatic reads and
-    // opens the same device (review P1-18).
+    // opens the same device.
     assert_eq!(
         rig.did(),
         [
@@ -888,7 +925,7 @@ fn android_opens_nothing_in_the_lobby_and_asks_the_system_nothing() {
         assert!(!rig.tick());
     }
     assert_eq!(rig.did(), NOTHING);
-    // Three device lists every 2 s, for hours of lobby (review P3-25).
+    // Three device lists every 2 s, for hours of lobby.
     assert_eq!(rig.machine.surveys(), asked);
 }
 

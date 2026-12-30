@@ -1,13 +1,12 @@
-//! The rail and Channel view (1.5).
+//! Where the window is, and Channel view.
 //!
-//! A rail down the left of the window at every width: the channel list
-//! or Channel view (in a call; joining one opens it) as the main
-//! column, the chat beside it or not — one of the two on a narrow
-//! window — or Messages (an inbox and the conversation picked in it).
+//! The channel list always shows, and beside it a pane with one of three
+//! places: Channel view, the chat, or Messages (an inbox and the
+//! conversation picked in it). A narrow window and a phone show the list
+//! or the pane.
 //!
-//! Channel view is a grid of the people in our channel — a tile each,
-//! their picture or their camera — with the channel's name, timer and
-//! recording state above it. Its tiles are built from the roster's own
+//! Channel view is a grid of the people in our channel: who gets a tile
+//! is `app_core::stage`'s to say. Its tiles are built from the roster's own
 //! rows, so the look, the speaking edge and the menu are the roster's.
 //!
 //! Cameras: this build receives them. A camera on in our channel is
@@ -30,10 +29,8 @@ const VIEW_STAGE: i32 = 1;
 const VIEW_CHAT: i32 = 2;
 const VIEW_MESSAGES: i32 = 3;
 
-/// `State.view-main`: the main column.
-const MAIN_NONE: i32 = 0;
-const MAIN_LIST: i32 = 1;
-const MAIN_STAGE: i32 = 2;
+/// How many faces the last tile shows.
+const MORE_FACES: usize = 3;
 
 /// Channel view's per-session state.
 #[derive(Debug, Default)]
@@ -49,6 +46,11 @@ pub(crate) struct Stage {
     pub shown: bool,
     /// Each tile's place in the model, by client id.
     pub tiles: HashMap<u64, usize>,
+    /// Who gets a tile, and how many fit.
+    pub picker: app_core::stage::Picker,
+    pub capacity: usize,
+    /// The ids behind the tiles and the rest, as last picked.
+    pub picked: app_core::stage::Pick,
     /// The server relays cameras (`features::CAMERA`).
     pub server_cameras: bool,
     /// Our camera thread is running (asked to start, not yet stopped).
@@ -57,6 +59,11 @@ pub(crate) struct Stage {
     pub announced: bool,
     /// Our tile shows the self-view.
     pub self_view: bool,
+    /// A phone sends its back camera, not the front one.
+    pub back: bool,
+    /// The room our camera was on in when the app left the screen, where
+    /// a phone may not use it: on again when it is back there.
+    pub paused_in: Option<u16>,
 }
 
 fn stream_of(client_id: u64) -> u64 {
@@ -64,40 +71,27 @@ fn stream_of(client_id: u64) -> u64 {
 }
 
 impl AppState {
-    // ── The places: Channel, Chat, Messages ─────────────────────────
+    // ── The places: Channel view, Chat, Messages ────────────────────
 
     fn narrow(&self) -> bool {
         self.main.get_narrow()
     }
 
-    /// In a voice room, so Channel view has a call to show.
-    fn in_voice(&self) -> bool {
-        self.our_channel().is_some() && !self.in_lobby()
-    }
-
-    /// The main column that shows (Channel view only in a call), and
-    /// whether the chat does — the chat when there is no main column,
-    /// and not beside one on a narrow window (main.slint draws the
-    /// same).
-    fn columns(&self) -> (i32, bool) {
+    /// The place on screen, if the pane is: a narrow window may show the
+    /// channel list instead, and a page covers either.
+    fn place(&self) -> Option<Pane> {
         let s = self.main.global::<State>();
-        let main = match s.get_view_main() {
-            MAIN_STAGE if !self.in_voice() => MAIN_LIST,
-            m => m,
-        };
-        let chat = main == MAIN_NONE || (s.get_view_chat() && !self.narrow());
-        (main, chat)
+        let covered = s.get_settings_open() || s.get_admin_open();
+        (!covered && (!self.narrow() || s.get_pane_open())).then(|| s.get_pane())
     }
 
-    /// The server's chat is in the pane and the pane on screen (the
-    /// window aside, as for any chat): its lines are read as they come.
+    /// The server's chat is on screen (the window aside, as for any
+    /// chat): its lines are read as they come.
     pub(super) fn general_on_screen(&self) -> bool {
-        let s = self.main.global::<State>();
-        self.session.chat.active_dm.is_none() && !s.get_view_messages() && self.columns().1
+        self.session.chat.active_dm.is_none() && self.place() == Some(Pane::Chat)
     }
 
-    /// After the columns change: the chat coming on screen has been
-    /// read (its count goes, as opening it from a DM does).
+    /// The chat coming on screen has been read: its count goes.
     fn chat_seen(&mut self) {
         if self.general_on_screen() && self.session.chat.general_unread > 0 {
             self.session.chat.general_unread = 0;
@@ -105,215 +99,183 @@ impl AppState {
         }
     }
 
-    /// A press on the rail. The channel list and Channel view (in a
-    /// call) are one main column, either one: pressing the other swaps
-    /// it, pressing the one showing hides it while the chat is there to
-    /// take the room. Chat shows or hides the chat — on a narrow window,
-    /// where one column shows, it swaps with the main one. From
-    /// Messages, any of them goes back, to the one pressed; Messages
-    /// turns the window to the inbox, and a second press back.
+    /// A place picked, on the rail or a phone's tabs. On a narrow window
+    /// the pane takes the list's room; picking the place that shows
+    /// there goes back to the list, as its header's arrow does.
     pub(super) fn view_picked(&mut self, view: i32) {
-        if view == VIEW_STAGE && !self.in_voice() {
-            return;
-        }
-        if self.main.global::<State>().get_view_messages() {
-            self.leave_messages();
-            let s = self.main.global::<State>();
-            match view {
-                VIEW_LIST => s.set_view_main(MAIN_LIST),
-                VIEW_STAGE => s.set_view_main(MAIN_STAGE),
-                VIEW_CHAT if self.narrow() => {
-                    self.last_main = s.get_view_main().max(MAIN_LIST);
-                    s.set_view_main(MAIN_NONE);
-                    s.set_view_chat(true);
-                }
-                VIEW_CHAT => s.set_view_chat(true),
-                _ => {}
-            }
-            self.save_view_prefs();
-            self.chat_seen();
-            return;
-        }
-        let (main, chat) = self.columns();
-        let narrow = self.narrow();
-        let s = self.main.global::<State>();
-        let pick = |m: i32| {
-            if view == VIEW_LIST {
-                m == MAIN_LIST
-            } else {
-                m == MAIN_STAGE
-            }
+        self.leave_pages();
+        let shown = self.place();
+        let phone = crate::app::SINGLE_WINDOW_HOST;
+        let wanted = match view {
+            VIEW_LIST => return self.pane_back(),
+            VIEW_STAGE => Pane::Call,
+            VIEW_CHAT => Pane::Chat,
+            VIEW_MESSAGES => Pane::Messages,
+            _ => return,
         };
-        match view {
-            // The one showing: hidden, if the chat takes the room (else
-            // the arms below set it again, which changes nothing).
-            VIEW_LIST | VIEW_STAGE if pick(main) && !narrow && s.get_view_chat() => {
-                s.set_view_main(MAIN_NONE);
+        if shown == Some(wanted) {
+            // A phone's tab again: the conversation closes, as the
+            // inbox's own tab would.
+            if phone {
+                self.main.global::<State>().set_narrow_chat_open(false);
+            } else if self.narrow() {
+                self.pane_back();
             }
-            VIEW_LIST => s.set_view_main(MAIN_LIST),
-            VIEW_STAGE => s.set_view_main(MAIN_STAGE),
-            VIEW_CHAT if narrow && chat => {
-                s.set_view_main(self.last_main.max(MAIN_LIST));
-            }
-            VIEW_CHAT if narrow => {
-                self.last_main = main;
-                s.set_view_main(MAIN_NONE);
-                s.set_view_chat(true);
-            }
-            VIEW_CHAT if chat && main != MAIN_NONE => s.set_view_chat(false),
-            VIEW_CHAT if !chat => s.set_view_chat(true),
-            VIEW_MESSAGES => self.enter_messages(),
-            _ => {}
-        }
-        self.save_view_prefs();
-        self.chat_seen();
-    }
-
-    /// Channel view's back arrow: the channel list instead of it.
-    pub(super) fn stage_back(&mut self) {
-        self.main.global::<State>().set_view_main(MAIN_LIST);
-        self.save_view_prefs();
-    }
-
-    /// The chat's back arrow: the chat goes, and the main column comes
-    /// back where there was none (narrow: the one it replaced).
-    pub(super) fn chat_back(&mut self) {
-        let (main, _) = self.columns();
-        let s = self.main.global::<State>();
-        if !self.narrow() {
-            s.set_view_chat(false);
-        }
-        if main == MAIN_NONE {
-            s.set_view_main(self.last_main.max(MAIN_LIST));
-        }
-        self.save_view_prefs();
-        self.chat_seen();
-    }
-
-    /// Into Messages, with the conversation last open there (wide; a
-    /// narrow window opens on the inbox).
-    fn enter_messages(&mut self) {
-        let s = self.main.global::<State>();
-        s.set_view_messages(true);
-        s.set_narrow_chat_open(false);
-        if self.narrow() {
             return;
         }
-        let last = self
-            .session
-            .chat
-            .last_dm
-            .filter(|u| self.session.chat.dm_order.contains(u));
-        if let Some(user) = last {
-            self.switch_conversation(Some(user));
-        }
+        self.show_pane(wanted);
+        self.main.global::<State>().set_pane_open(true);
+        self.chat_seen();
     }
 
-    /// Out of Messages; the chat there is the server's.
-    fn leave_messages(&mut self) {
+    /// Settings or the admin panel, left for a place.
+    fn leave_pages(&mut self) {
         let s = self.main.global::<State>();
-        s.set_view_messages(false);
-        s.set_narrow_chat_open(false);
-        if self.session.chat.active_dm.is_some() {
-            self.session.chat.last_dm = self.session.chat.active_dm;
+        if s.get_admin_open() {
+            crate::adminui::close(self);
         }
-        self.switch_conversation(None);
+        if self.main.global::<State>().get_settings_open() {
+            crate::settingsui::close(self);
+        }
     }
 
-    /// A conversation picked in the inbox: it opens beside it (wide) or
-    /// slides in (narrow).
+    /// What the pane holds. The one chat pane serves the server's chat
+    /// and every conversation, so leaving Messages takes the
+    /// conversation out of it.
+    fn show_pane(&mut self, pane: Pane) {
+        let s = self.main.global::<State>();
+        let was = s.get_pane();
+        if was == pane {
+            return;
+        }
+        s.set_pane(pane);
+        s.set_narrow_chat_open(false);
+        if was == Pane::Messages {
+            if self.session.chat.active_dm.is_some() {
+                self.session.chat.last_dm = self.session.chat.active_dm;
+            }
+            self.switch_conversation(None);
+        } else if pane == Pane::Messages && !self.main.get_drill() {
+            // Room for both: the conversation last open there.
+            let last = self
+                .session
+                .chat
+                .last_dm
+                .filter(|u| self.session.chat.dm_order.contains(u));
+            if let Some(user) = last {
+                self.switch_conversation(Some(user));
+            }
+        }
+    }
+
+    /// From the pane back to the channel list, on a narrow window.
+    pub(super) fn pane_back(&mut self) {
+        self.main.global::<State>().set_pane_open(false);
+    }
+
+    /// The connection begins: the server's chat, and on a phone the
+    /// channels first.
+    pub(super) fn reset_place(&mut self) {
+        let s = self.main.global::<State>();
+        s.set_pane(Pane::Chat);
+        s.set_pane_open(false);
+        s.set_narrow_chat_open(false);
+    }
+
+    /// A conversation picked in the inbox: beside it where there is
+    /// room, over it where there is not.
     pub(super) fn dm_opened(&mut self, user: client::UserId) {
         self.switch_conversation(Some(user));
-        if self.narrow() {
-            self.main.global::<State>().set_narrow_chat_open(true);
-        }
+        self.main.global::<State>().set_narrow_chat_open(true);
     }
 
     /// A DM came on screen, however it was opened (the inbox, a menu's
-    /// Message, `/dm`, a notice): the window goes to Messages.
+    /// Message, `/dm`, a notice): the pane goes to Messages.
     pub(super) fn panel_follows(&mut self, key: Option<client::UserId>) {
         let Some(user) = key else {
             return;
         };
         self.session.chat.last_dm = Some(user);
-        self.main.global::<State>().set_view_messages(true);
+        let s = self.main.global::<State>();
+        s.set_pane(Pane::Messages);
+        s.set_pane_open(true);
+        s.set_narrow_chat_open(true);
     }
 
-    /// We joined a voice channel ourselves: Channel view shows the call
-    /// (its back arrow returns to the list).
+    /// We joined a voice channel ourselves: Channel view shows the call,
+    /// except over the list of a narrow desktop window, which has the
+    /// call's card.
     pub(super) fn joined_voice(&mut self) {
-        self.main.global::<State>().set_view_main(MAIN_STAGE);
+        self.show_pane(Pane::Call);
+        if crate::app::SINGLE_WINDOW_HOST {
+            self.main.global::<State>().set_pane_open(true);
+        }
+    }
+
+    /// Back in the lobby: there is no call to show.
+    pub(super) fn left_voice(&mut self) {
+        if self.main.global::<State>().get_pane() == Pane::Call {
+            self.show_pane(Pane::Chat);
+            if crate::app::SINGLE_WINDOW_HOST {
+                self.pane_back();
+            }
+            self.chat_seen();
+        }
     }
 
     /// Whether the person can see `from`'s conversation, or the inbox,
     /// right now (the window aside): what a DM from them does not chime
     /// for.
     pub(super) fn messages_on_screen(&self, from: client::UserId) -> bool {
-        // The inbox is on screen with any conversation in Messages,
-        // except on a narrow window where another one slid over it;
-        // that one is `from`'s or it chimes.
-        let s = self.main.global::<State>();
-        s.get_view_messages()
-            && (!self.narrow()
-                || !s.get_narrow_chat_open()
+        self.place() == Some(Pane::Messages)
+            && (!self.main.get_drill()
+                || !self.main.global::<State>().get_narrow_chat_open()
                 || self.session.chat.active_dm == Some(from))
-    }
-
-    /// The panel's edge was let go beside Channel view: keep the width.
-    pub(super) fn panel_resized(&mut self, width: f32) {
-        let width = width.clamp(300.0, 1200.0).round() as u16;
-        if width != self.settings.ui.panel_width {
-            self.settings.ui.panel_width = width;
-            self.save_settings();
-        }
-    }
-
-    /// The kept layout, from the settings.
-    pub(super) fn push_view_prefs(&self) {
-        let s = self.main.global::<State>();
-        let ui = &self.settings.ui;
-        s.set_view_main(if ui.view_list { MAIN_LIST } else { MAIN_NONE });
-        s.set_view_chat(ui.view_chat);
-        s.set_panel_width(f32::from(ui.panel_width.clamp(300, 1200)));
-    }
-
-    fn save_view_prefs(&mut self) {
-        let s = self.main.global::<State>();
-        // A main column (the list, or Channel view in a call) or none.
-        let (list, chat) = (s.get_view_main() != MAIN_NONE, s.get_view_chat());
-        let ui = &mut self.settings.ui;
-        if (ui.view_list, ui.view_chat) != (list, chat) {
-            ui.view_list = list;
-            ui.view_chat = chat;
-            self.save_settings();
-        }
     }
 
     // ── Channel view ────────────────────────────────────────────────
 
     /// The tiles, from the roster's rows of our channel: everyone else
-    /// in roster order, then us. Called with every roster rebuild.
+    /// in roster order, then us, as many as the picker says. Called with
+    /// every roster rebuild.
     pub(super) fn rebuild_stage(&mut self) {
         let ours = self.our_channel().filter(|_| !self.in_lobby());
-        let mut tiles: Vec<StageTile> = Vec::new();
-        let mut us: Option<StageTile> = None;
+        let mut rows: Vec<(usize, UserRow)> = Vec::new();
         if let Some(channel) = ours {
-            for i in 0..self.users_model.row_count() {
-                let Some(row) = self.users_model.row_data(i) else {
-                    continue;
-                };
-                if row.is_channel || u16::try_from(row.channel_id).ok() != Some(channel) {
-                    continue;
-                }
-                let tile = self.tile_of(&row, i);
-                if row.is_us {
-                    us = Some(tile);
-                } else {
-                    tiles.push(tile);
-                }
-            }
+            rows = (0..self.users_model.row_count())
+                .filter_map(|i| Some((i, self.users_model.row_data(i)?)))
+                .filter(|(_, row)| {
+                    !row.is_channel && u16::try_from(row.channel_id).ok() == Some(channel)
+                })
+                .collect();
+            // Us last; the sort keeps everyone else in roster order.
+            rows.sort_by_key(|(_, row)| row.is_us);
         }
-        tiles.extend(us);
+        let id_of = |row: &UserRow| roster::join_id(row.client_id_lo, row.client_id_hi);
+        let picked = self.pick_tiles(rows.iter().map(|(_, row)| row));
+        let find = |id: &u64| rows.iter().find(|(_, row)| id_of(row) == *id);
+        let tiles: Vec<StageTile> = picked
+            .tiles
+            .iter()
+            .filter_map(find)
+            .map(|(i, row)| self.tile_of(row, *i))
+            .collect();
+        let faces: Vec<StageTile> = picked
+            .more
+            .iter()
+            .filter_map(find)
+            .take(MORE_FACES)
+            .map(|(i, row)| self.tile_of(row, *i))
+            .collect();
+        let s = self.main.global::<State>();
+        s.set_stage_more_line(if picked.more.is_empty() {
+            "".into()
+        } else {
+            t!("stage-more", "count" => picked.more.len()).into()
+        });
+        s.set_stage_more_faces(ModelRc::new(VecModel::from(faces)));
+        s.set_stage_context(self.stage_context(rows.len()).into());
+        self.session.stage.picked = picked;
         // A tile that already shows a camera keeps its last picture,
         // wherever it moved to; the next frame replaces it.
         let frames: Vec<slint::Image> = tiles
@@ -353,6 +315,111 @@ impl AppState {
             self.stage_frames.set_vec(frames);
         }
         self.refresh_stage_header();
+        // A camera that lost its tile is not decoded, and one that got
+        // one is.
+        self.sync_camera_watch();
+    }
+
+    /// "10 here · 6 on camera".
+    fn stage_context(&self, here: usize) -> String {
+        let stage = &self.session.stage;
+        let cameras = stage.cameras.len() + usize::from(stage.sending);
+        if here == 0 {
+            String::new()
+        } else if cameras == 0 {
+            t!("users-count", "count" => here)
+        } else {
+            t!("stage-context", "here" => here, "cameras" => cameras)
+        }
+    }
+
+    /// Ask the picker who shows, and come back when it would answer
+    /// differently with nobody saying a word: one timer, for that moment.
+    fn pick_tiles<'a>(&mut self, rows: impl Iterator<Item = &'a UserRow>) -> app_core::stage::Pick {
+        let stage = &mut self.session.stage;
+        let people: Vec<app_core::stage::Person> = rows
+            .map(|row| {
+                let id = roster::join_id(row.client_id_lo, row.client_id_hi);
+                app_core::stage::Person {
+                    id,
+                    sharing: row.sharing,
+                    camera: stage.cameras.contains(&id) || (row.is_us && stage.sending),
+                    speaking: row.speaking,
+                }
+            })
+            .collect();
+        let now = Instant::now();
+        let pick = stage.picker.pick(&people, stage.capacity.max(1), now);
+        // Nobody looking: the next look picks again.
+        match pick.again_at.filter(|_| stage.shown) {
+            Some(at) => self.stage_timer.start(
+                slint::TimerMode::SingleShot,
+                at.saturating_duration_since(now) + Duration::from_millis(5),
+                || with_current(AppState::repick_tiles),
+            ),
+            None => self.stage_timer.stop(),
+        }
+        pick
+    }
+
+    /// Speech, or its end: the tiles change only if who shows does.
+    pub(super) fn repick_tiles(&mut self) {
+        let ours = self.our_channel().filter(|_| !self.in_lobby());
+        let mut rows: Vec<UserRow> = (0..self.users_model.row_count())
+            .filter_map(|i| self.users_model.row_data(i))
+            .filter(|row| {
+                !row.is_channel && ours.is_some() && u16::try_from(row.channel_id).ok() == ours
+            })
+            .collect();
+        rows.sort_by_key(|row| row.is_us);
+        let pick = self.pick_tiles(rows.iter());
+        let shown = &self.session.stage.picked;
+        if (&pick.tiles, &pick.more) != (&shown.tiles, &shown.more) {
+            self.rebuild_stage();
+        }
+    }
+
+    /// How many tiles there is room for changed.
+    pub(super) fn stage_capacity(&mut self, count: i32) {
+        let count = usize::try_from(count).unwrap_or(1).max(1);
+        if std::mem::replace(&mut self.session.stage.capacity, count) != count {
+            self.rebuild_stage();
+        }
+    }
+
+    /// A tile clicked: a sharer's opens their stream, or brings it back
+    /// to the front; anyone else's opens their menu, and ours nothing.
+    pub(super) fn tile_activated(&mut self, index: i32, x: f32, y: f32) {
+        let Some(row) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.users_model.row_data(i))
+            .filter(|row| !row.is_us)
+        else {
+            return;
+        };
+        if row.sharing {
+            self.handle_watch_peer(roster::join_id(row.client_id_lo, row.client_id_hi));
+        } else {
+            self.open_user_menu(index, x, y);
+        }
+    }
+
+    /// Enter on a row of the channel list: join the channel, or open the
+    /// person's menu.
+    pub(super) fn roster_activated(&mut self, index: i32, x: f32, y: f32) {
+        let Some(row) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.users_model.row_data(i))
+        else {
+            return;
+        };
+        if !row.is_channel {
+            self.open_user_menu(index, x, y);
+        } else if !row.is_our_channel
+            && let Ok(channel) = u16::try_from(row.channel_id)
+        {
+            self.channel_clicked(channel);
+        }
     }
 
     fn tile_of(&self, row: &UserRow, index: usize) -> StageTile {
@@ -383,6 +450,7 @@ impl AppState {
             self_muted: row.self_muted,
             self_deafened: row.self_deafened,
             sharing: row.sharing,
+            not_recorded: row.not_recorded,
             watching,
             is_us: row.is_us,
             camera: pictured,
@@ -429,25 +497,25 @@ impl AppState {
 
     /// A speaking or audio-state edge, on its tile alone.
     pub(super) fn refresh_stage_tile(
-        &self,
+        &mut self,
         client_id: u64,
         speaking: bool,
         muted: bool,
         deafened: bool,
     ) {
-        let Some(&i) = self.session.stage.tiles.get(&client_id) else {
-            return;
-        };
-        let Some(mut tile) = self.stage_model.row_data(i) else {
-            return;
-        };
-        if (tile.speaking, tile.self_muted, tile.self_deafened) == (speaking, muted, deafened) {
-            return;
+        if let Some(&i) = self.session.stage.tiles.get(&client_id)
+            && let Some(mut tile) = self.stage_model.row_data(i)
+            && (tile.speaking, tile.self_muted, tile.self_deafened) != (speaking, muted, deafened)
+        {
+            tile.speaking = speaking;
+            tile.self_muted = muted;
+            tile.self_deafened = deafened;
+            self.stage_model.set_row_data(i, tile);
         }
-        tile.speaking = speaking;
-        tile.self_muted = muted;
-        tile.self_deafened = deafened;
-        self.stage_model.set_row_data(i, tile);
+        // Only a room where someone has no tile can change by speech.
+        if self.session.stage.shown && !self.session.stage.picked.more.is_empty() {
+            self.repick_tiles();
+        }
     }
 
     // ── Cameras ─────────────────────────────────────────────────────
@@ -479,6 +547,11 @@ impl AppState {
             );
         }
         self.session.stage.shown = shown;
+        if shown {
+            self.repick_tiles();
+        } else {
+            self.stage_timer.stop();
+        }
         self.sync_camera_watch();
         self.sync_self_view();
     }
@@ -506,7 +579,7 @@ impl AppState {
         // Ours, ended by the server: a move, the lobby, a permission
         // taken away. The thread stops too. Only a camera the server
         // was told of is ended by it: after a quick off and on, the
-        // echo of the off stopped the new one (P2-22).
+        // echo of the off stopped the new one.
         if Some(client_id) == self.session.our_client_id {
             if self.session.stage.announced {
                 self.session.stage.announced = false;
@@ -552,7 +625,7 @@ impl AppState {
     pub(super) fn cameras_after_our_move(&mut self) {
         // In the lobby our own camera stops here, not at the server's
         // word: one still opening when we left had not been announced,
-        // so no word came and it ran on (P2-22).
+        // so no word came and it ran on.
         if self.in_lobby() && self.session.stage.sending {
             self.stop_own_camera(true);
         }
@@ -577,7 +650,7 @@ impl AppState {
     /// and the camera of anyone whose stream we watch (it shows in the
     /// stream's window, 1.5.2); let the rest go.
     /// A viewer hid its sharer's camera box or showed it again: watch
-    /// the camera only while some place shows it (P2-52).
+    /// the camera only while some place shows it.
     pub(crate) fn viewer_camera_shown(&mut self, id: u64, shown: bool) {
         if let Some(viewer) = self.viewers.get_mut(&id) {
             if viewer.camera_shown == shown {
@@ -596,7 +669,7 @@ impl AppState {
             let shown = self.session.stage.shown;
             // A stream's page keeps its sharer's camera, but not a phone
             // app in the background: 1.7 Mbit/s came down there for
-            // nobody, dropped undecoded (P1-7). The desktop's viewer
+            // nobody, dropped undecoded. The desktop's viewer
             // windows are always "visible" to the host.
             let page_seen = crate::app::host_visible();
             self.session
@@ -605,7 +678,8 @@ impl AppState {
                 .iter()
                 .copied()
                 .filter(|id| {
-                    (shown || (page_seen && self.viewers.get(id).is_some_and(|v| v.camera_shown)))
+                    ((shown && self.session.stage.picked.tiles.contains(id))
+                        || (page_seen && self.viewers.get(id).is_some_and(|v| v.camera_shown)))
                         && self.session.users.get(id).map(|u| u.channel_id) == ours
                         && !self.client_blocked(*id)
                 })
@@ -706,8 +780,9 @@ impl AppState {
                 .send(client::camera::CameraControl::Stop)
                 .ok();
             self.main.global::<State>().set_camera_on(false);
+            self.push_call_state();
             // Settings → Camera's preview shared that camera: it ends
-            // with it, where it stayed "on" over a closed one (P3-26).
+            // with it, where it stayed "on" over a closed one.
             if crate::settingsui::camera_previewing(self) {
                 crate::settingsui::camera_preview_ended(self);
             }
@@ -754,7 +829,7 @@ impl AppState {
             return false;
         };
         // The tile's row changes once, when its camera comes on; each
-        // frame after that is a row of the frames' model (P2-54).
+        // frame after that is a row of the frames' model.
         if !tile.camera {
             tile.camera = true;
             self.stage_model.set_row_data(i, tile);
@@ -768,18 +843,17 @@ impl AppState {
 // ── Our camera (1.5) ────────────────────────────────────────────────────
 
 impl AppState {
-    /// Whether the camera button is offered: a desktop build, a server
-    /// that relays cameras, and the `camera` permission. The phones get
-    /// it with their capture backends.
+    /// Whether the camera button is offered: a server that relays
+    /// cameras, and the `camera` permission.
     pub(super) fn sync_camera_button(&self) {
-        let can = cfg!(not(any(target_os = "android", target_os = "ios")))
-            && self.session.stage.server_cameras
+        let can = self.session.stage.server_cameras
             && client::permissions::has(self.session.permissions, client::permissions::CAMERA);
         self.main.global::<State>().set_camera_available(can);
+        self.push_call_state();
     }
 
     /// The camera button: on, or off.
-    pub(super) fn toggle_camera(&mut self) {
+    pub(crate) fn toggle_camera(&mut self) {
         if self.session.stage.sending {
             self.stop_own_camera(true);
             return;
@@ -788,28 +862,109 @@ impl AppState {
             self.show_toast(ToastKind::Info, &t!("camera-join-first"));
             return;
         }
+        if crate::app::SINGLE_WINDOW_HOST {
+            // A phone asks for its camera at the first use.
+            crate::host::ask_camera(Box::new(|granted| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_current(move |app| app.camera_answered(granted));
+                });
+            }));
+        } else {
+            self.turn_camera_on();
+        }
+    }
+
+    /// The person answered the phone's question about the camera, which
+    /// may have been up for a while.
+    fn camera_answered(&mut self, granted: bool) {
+        if !granted {
+            self.show_toast(ToastKind::Warning, &t!("camera-not-allowed"));
+        } else if !self.session.stage.sending
+            && !self.in_lobby()
+            && self.our_channel().is_some()
+            && host_visible()
+        {
+            self.turn_camera_on();
+        }
+    }
+
+    fn turn_camera_on(&mut self) {
         self.session.stage.sending = true;
         self.start_camera_thread(true);
+        if crate::app::SINGLE_WINDOW_HOST {
+            // Whether there is another to flip to.
+            self.probe_camera(None);
+        }
         // On at once, so a second press stops it; the server hears
         // when the first frame is encoded (`CameraEvent::Started`).
         self.main.global::<State>().set_camera_on(true);
+        self.push_call_state();
     }
 
     /// Open the camera Settings → Camera names: sending, or for the
     /// preview alone.
     pub(crate) fn start_camera_thread(&self, send: bool) {
         let cam = &self.settings.camera;
+        let (device, mirror) = if crate::app::SINGLE_WINDOW_HOST {
+            let (device, mirror) = self.phone_camera();
+            (Some(device), mirror)
+        } else {
+            (cam.device.clone(), cam.mirror)
+        };
         self.camera
             .tx
             .send(client::camera::CameraControl::Start {
-                device: cam.device.clone(),
+                device,
                 encoder: video::EncoderPreference::from_key(&self.settings.share.encoder)
                     .unwrap_or_default(),
                 send,
-                mirror: cam.mirror,
+                mirror,
                 quality: self.camera_quality(),
             })
             .ok();
+    }
+
+    /// Which of a phone's cameras is on, and whether we see it as a
+    /// mirror: only the one that looks at us.
+    fn phone_camera(&self) -> (String, bool) {
+        if self.session.stage.back {
+            (client::camera::BACK.to_string(), false)
+        } else {
+            (
+                client::camera::FRONT.to_string(),
+                self.settings.camera.mirror,
+            )
+        }
+    }
+
+    /// Flip camera: a phone's other one, on the same tile.
+    pub(super) fn flip_camera(&mut self) {
+        if !self.session.stage.sending {
+            return;
+        }
+        self.session.stage.back = !self.session.stage.back;
+        let (device, mirror) = self.phone_camera();
+        self.camera
+            .tx
+            .send(client::camera::CameraControl::Switch { device, mirror })
+            .ok();
+    }
+
+    /// The app left the screen: a phone may not use its camera there.
+    pub(super) fn pause_camera(&mut self) {
+        if self.session.stage.sending {
+            self.stop_own_camera(true);
+            self.session.stage.paused_in = self.our_channel();
+        }
+    }
+
+    /// Back on the screen: the camera too, if it was on and we are still
+    /// in that room. Moved meanwhile, nobody there was shown it.
+    pub(super) fn resume_camera(&mut self) {
+        let was_in = self.session.stage.paused_in.take();
+        if was_in.is_some() && was_in == self.our_channel() {
+            self.camera_answered(true);
+        }
     }
 
     /// The camera size Settings → Camera asks for.
@@ -876,6 +1031,7 @@ impl AppState {
         self.session.stage.announced = false;
         self.session.stage.self_view = false;
         self.main.global::<State>().set_camera_on(false);
+        self.push_call_state();
         if let Some(us) = self.session.our_client_id {
             self.clear_tile_picture(us);
         }
@@ -915,7 +1071,12 @@ impl AppState {
             }
             // The camera closed: the self-view's buffers go with it.
             CameraEvent::Stopped => self.self_view.clear(),
-            CameraEvent::Cameras(names) => crate::settingsui::camera_list(self, names),
+            CameraEvent::Cameras(names) => {
+                self.main
+                    .global::<State>()
+                    .set_camera_can_flip(crate::app::SINGLE_WINDOW_HOST && names.len() > 1);
+                crate::settingsui::camera_list(self, names);
+            }
             CameraEvent::Heights(heights) => {
                 crate::settingsui::camera_heights(self, &heights);
             }

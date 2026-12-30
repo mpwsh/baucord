@@ -36,8 +36,7 @@ type LevelsMs = [usize; 5];
 /// pass (up to 40 ms, ANDROID-SPEC.md D24), and a mobile radio.
 const PHONE_MS: LevelsMs = [100, 180, 120, 400, 200];
 
-/// A desktop's own stream output, read from a ~10 ms device callback
-/// (review P1-4): the cushion is two of the sharer's 20 ms packets and
+/// A desktop's own stream output, read from a ~10 ms device callback: the cushion is two of the sharer's 20 ms packets and
 /// some network jitter. Sharers send each packet as it is encoded since
 /// 1.2.1 (PRODUCTION-PLAN.md LAT-2); a 1.2.0 sharer's bursts on its
 /// video tick (33 ms at 30 fps) still fit. The phones' 100 ms here would
@@ -136,6 +135,12 @@ impl<const C: usize> PacedReader<C> {
     /// Frames queued.
     pub(crate) fn queued(&self) -> usize {
         self.consumer.slots() / C
+    }
+
+    /// Nothing to play until more is queued: not playing, and short of
+    /// the cushion it waits for.
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.primed && self.queued() < self.pacing.prebuffer
     }
 
     #[cfg(test)]
@@ -246,7 +251,7 @@ impl<const C: usize> PacedReader<C> {
                 .copied()
                 .unwrap_or(0.0)
         };
-        for (i, slots) in out.chunks_exact_mut(C).enumerate() {
+        for (i, slots) in out.as_chunks_mut::<C>().0.iter_mut().enumerate() {
             let pos = self.phase + i as f32 * step;
             let k = pos.floor();
             let frac = pos - k;
@@ -337,7 +342,7 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.0), "not primed yet");
         feed(&mut producer, &mut fed, 1);
         reader.add_to(&mut out);
-        for (i, pair) in out.chunks_exact(2).enumerate() {
+        for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
             let want = (i + 1) as f32 * 1e-5;
             assert!((pair[0] - want).abs() < 1e-9, "left at {i}");
             assert!((pair[1] + want).abs() < 1e-9, "right at {i}");
@@ -355,7 +360,7 @@ mod tests {
         let mut out = vec![0.0; 441 * 2];
         let mut last: Option<(f32, f32)> = None;
         let mut check = |out: &[f32], hop: usize| {
-            for pair in out.chunks_exact(2) {
+            for pair in out.as_chunks::<2>().0 {
                 assert!((pair[0] + pair[1]).abs() < 1e-6, "channels apart at {hop}");
                 if let Some((l, _)) = last {
                     let step = (pair[0] - l) / 1e-5;

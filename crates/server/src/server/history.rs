@@ -12,9 +12,7 @@
 use std::time::Duration;
 
 use log::info;
-use protocol::{
-    features, permissions, ConvRef, HistoryMessage, RestrictionKind, ServerMessage, UserId,
-};
+use protocol::{permissions, ConvRef, HistoryMessage, RestrictionKind, ServerMessage, UserId};
 
 use super::{hex, ChatServer, Waiting};
 use crate::persistence::{
@@ -47,7 +45,10 @@ impl ChatServer {
         let burst = f64::from(limit.burst.max(1));
         let per_secs = limit.per_secs.max(1);
         let now = self.now;
-        let (tokens, last) = self.chat_tokens.entry(client).or_insert((burst, now));
+        let Some(session) = self.sessions.get_mut(&client) else {
+            return false;
+        };
+        let (tokens, last) = session.chat_tokens.get_or_insert((burst, now));
         let refill = now.duration_since(*last).as_secs_f64() * burst / per_secs as f64;
         *tokens = (*tokens + refill).min(burst);
         *last = now;
@@ -76,9 +77,6 @@ impl ChatServer {
 
     /// The last `history.replay` messages, right after `Init`.
     pub(super) fn replay_history(&mut self, client: protocol::ClientId) {
-        if !self.has_feature(client, features::HISTORY) {
-            return;
-        }
         let replay = usize::from(self.config.persistence.history.replay);
         let start = self.recent.len().saturating_sub(replay);
         let rows: Vec<MessageRow> = self.recent.iter().skip(start).cloned().collect();
@@ -89,8 +87,7 @@ impl ChatServer {
     }
 
     /// Rows → a page for `client`, wherever they came from (the ring
-    /// or the store): a file row is named in its text for a session
-    /// without `FILES`, and its card follows the page with it.
+    /// or the store); the cards of its file rows follow the page.
     fn send_rows_as_history(
         &mut self,
         client: protocol::ClientId,
@@ -98,29 +95,18 @@ impl ChatServer {
         rows: &[MessageRow],
         more: bool,
     ) {
-        let rich = self.has_feature(client, features::FILES);
-        let mut page: Vec<HistoryMessage> = rows
-            .iter()
-            .map(|r| {
-                let mut m = to_wire(r);
-                if !rich && let Some(text) = self.plain_history_text(r) {
-                    m.text = text;
-                }
-                m
-            })
-            .collect();
+        let mut page: Vec<HistoryMessage> = rows.iter().map(to_wire).collect();
         // One `History` per page, cut to fit one message: every shipped
         // client takes exactly one per request (it prepends a page and
         // appends the replay), so a page split in two came out in the
-        // wrong order, and anything over 17 KiB was dropped unread
-        // (review P0-1). The newest rows stay; the rest come back with
+        // wrong order, and anything over 17 KiB was dropped unread. The newest rows stay; the rest come back with
         // the next "Load earlier".
         let newest = page.last().cloned();
         let mut dropped = protocol::keep_suffix_that_fits(&mut page, protocol::LIST_ITEMS_BUDGET);
         // Not even the newest row fits (stored before the cap on
         // `max_chat_bytes`): it goes cut short rather than not at all.
         // An empty page that said "more" was asked for again and again,
-        // the cursor never moving (review 2026-10, P2-26).
+        // the cursor never moving.
         if page.is_empty()
             && let Some(mut m) = newest
         {
@@ -139,10 +125,8 @@ impl ChatServer {
                 more: more || dropped > 0,
             },
         );
-        if rich {
-            for attachments in self.history_attachments(conv, rows) {
-                self.send_msg(client, &attachments);
-            }
+        for attachments in self.history_attachments(conv, rows) {
+            self.send_msg(client, &attachments);
         }
     }
 
@@ -155,9 +139,6 @@ impl ChatServer {
         before: Option<u64>,
         limit: u16,
     ) {
-        if !self.has_feature(client, features::HISTORY) {
-            return;
-        }
         let limit = limit.clamp(1, HISTORY_MAX_LIMIT);
         if let ConvRef::Dm(other) = conv {
             // DMs live only in the store (no ring); without one there
@@ -311,6 +292,7 @@ impl ChatServer {
     pub(super) fn handle_edit_message(
         &mut self,
         client: protocol::ClientId,
+        user: UserId,
         msg_id: u64,
         text: String,
     ) {
@@ -321,9 +303,6 @@ impl ChatServer {
         ) {
             return;
         }
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return;
-        };
         let text = protocol::truncate_on_char_boundary(&text, self.config.limits.max_chat_bytes);
         if text.trim().is_empty() {
             return;
@@ -358,12 +337,10 @@ impl ChatServer {
     pub(super) fn handle_delete_message(
         &mut self,
         client: protocol::ClientId,
+        user: UserId,
         msg_id: u64,
         by_admin: bool,
     ) -> bool {
-        let Some(user) = self.user_of.get(&client).copied() else {
-            return false;
-        };
         let Some(pos) = self.recent.iter().position(|m| m.msg_id == msg_id) else {
             return false;
         };
@@ -392,12 +369,16 @@ impl ChatServer {
         let ts = self.wall_now();
         let clients = self.clients();
         for client in &clients {
-            let Some(user) = self.user_of.get(client).copied() else {
+            let Some(user) = self.user_of(*client) else {
                 continue;
             };
+            let spoke = self
+                .sessions
+                .get_mut(client)
+                .is_some_and(|s| std::mem::take(&mut s.spoke));
             let channel = self.channel_of.get(client).copied();
             // Nothing accrues outside a room: the lobby is nowhere
-            // and AFK is away (spec §12, 1.1.5).
+            // and AFK is away (DECISIONS.md S16).
             if channel.is_none_or(|c| c == self.default_channel || Some(c) == self.afk_channel()) {
                 continue;
             }
@@ -406,7 +387,7 @@ impl ChatServer {
                     .iter()
                     .any(|(other, ch)| other != client && *ch == c)
             });
-            let talked = self.spoke.contains(client) && others_in_channel;
+            let talked = spoke && others_in_channel;
             let watching = self
                 .video
                 .sharers()
@@ -430,7 +411,6 @@ impl ChatServer {
                 p.share_seconds += 60;
             }
         }
-        self.spoke.clear();
 
         let deltas: Vec<(UserId, ProgressDelta)> = self.progress.drain().collect();
         for (user, mut delta) in deltas {
@@ -466,12 +446,16 @@ impl ChatServer {
 
     /// Something a session did that counts against idling (spec §5).
     pub(super) fn note_activity(&mut self, client: protocol::ClientId) {
-        self.last_activity.insert(client, self.now);
+        if let Some(session) = self.sessions.get_mut(&client) {
+            session.last_activity = self.now;
+        }
     }
 
     /// Whether the session negotiated `bit`.
     pub(super) fn has_feature(&self, client: protocol::ClientId, bit: u64) -> bool {
-        self.features_of.get(&client).is_some_and(|f| f & bit != 0)
+        self.sessions
+            .get(&client)
+            .is_some_and(|s| s.features & bit != 0)
     }
 
     /// Delete a person (spec §8): an admin's purge.
@@ -503,7 +487,7 @@ impl ChatServer {
     /// (a quiet server's ring can reach back past the window, and
     /// would replay what retention promised was gone), and the file
     /// references they held come off the counts — the store has taken
-    /// them off its own (review P2-11). Then the files it deleted.
+    /// them off its own. Then the files it deleted.
     pub(super) fn apply_prune(
         &mut self,
         history_cutoff: Option<crate::clock::WallMs>,
@@ -518,7 +502,7 @@ impl ChatServer {
             self.blob_ref(blob, -i32::try_from(*count).unwrap_or(i32::MAX));
             // A pruned recording's file: who may fetch it, and which
             // recording it was, went with its row. They stayed here
-            // until a restart (P2-11).
+            // until a restart.
             if self.recording_access.remove(blob).is_some() {
                 self.recording_blob_of.retain(|_, b| b != blob);
                 self.recording_files.retain(|_, files| {
@@ -533,7 +517,7 @@ impl ChatServer {
     /// The retention prune deleted these files. An unreferenced file's
     /// metadata stays here on purpose — a re-announce of the same bytes
     /// is answered "already here" — so it must go with the file, or the
-    /// next post of it points at nothing (review P0-4). One referenced
+    /// next post of it points at nothing. One referenced
     /// again in the moment between the prune's read and this notice has
     /// lost its file; say so.
     fn forget_pruned_files(&mut self, files: &[protocol::BlobId]) {

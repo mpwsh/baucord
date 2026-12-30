@@ -2,10 +2,10 @@
 # so copying rust-toolchain.toml below makes a mismatch self-correct
 # (rustup fetches the pinned version) instead of silently building
 # with whatever the tag says.
-ARG RUST_VERSION=1.95
+ARG RUST_VERSION=1.100.1
 # Debian 13 (trixie), like the runtime image below: builder and runtime
 # share one glibc (2.41), so nothing built here asks for more than the
-# runtime has (review 2026-10, P2-28). Debian 13 since 1.7.0: ONNX
+# runtime has. Debian 13 since 1.7.0: ONNX
 # Runtime, linked in for transcripts, needs glibc 2.38 (its
 # `__isoc23_strtol` family), which Debian 12's 2.36 lacks. The builder
 # also needs OpenSSL's headers: ort's build script downloads ONNX
@@ -37,12 +37,12 @@ COPY third_party third_party
 COPY --from=planner /app/recipe.json recipe.json
 # Dependencies: the cached layer. `deploy` = release + stripped symbols
 # (see the workspace profiles), the same profile the desktop ships with.
-RUN cargo chef cook --profile deploy --package server --bin server --recipe-path recipe.json
+RUN cargo chef cook --profile deploy --package server --bin server --features transcribe --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 # --locked: Cargo.lock is authoritative; a manifest/lock drift fails the
 # build here rather than resolving something new inside the container.
-RUN cargo build --profile deploy --locked --package server --bin server
+RUN cargo build --profile deploy --locked --package server --bin server --features transcribe
 
 # ── Runtime ─────────────────────────────────────────────────────────────
 # Distroless: glibc + CA certs, no shell, no package manager. The server

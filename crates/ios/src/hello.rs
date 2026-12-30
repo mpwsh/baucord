@@ -1,4 +1,4 @@
-//! M0's smoke test (IOS-SPEC.md §12): one page in the theme's colours
+//! M0's smoke test (IOS-SPEC.md D20): one page in the theme's colours
 //! and a button that counts taps. If this shows up in the simulator and
 //! on the phone, Xcode's cargo phase, the Rust iOS targets, the Skia
 //! prebuilt, Metal, signing and installation all work — before the

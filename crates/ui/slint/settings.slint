@@ -1,27 +1,22 @@
-// settings.slint — Settings, a page over the main window.
+// settings.slint — Settings: what the app keeps, by section.
 //
-// Left nav (Profile / General / Audio / Camera / Sounds / Keyboard /
-// Stream / Servers / Debug / Credits / About / Licenses), scrollable content,
-// Save & close + Reset row. Narrow (the Android
-// page on a phone held upright): the nav is a page of its own and a
-// section opens over it, with a back arrow (ANDROID-SPEC.md D28).
-//
-// Live semantics carry over: every control applies immediately through
-// a callback (per keystroke / per tick), persistence happens when the
-// page closes. Meters read levels the shell pushes at 8 Hz while the
-// page is open (the shell stops the timer on close).
-//
-// Layout grammar, the same on every tab: a `PanelHeader` (what this
-// tab is about, one line), then `Setting` groups — label, control,
-// optional hint — with one spacing token between groups and a smaller
-// one inside them, so the eye reads label→control→hint as one unit.
+// A page on the shared shell (page.slint). Every control applies at once
+// through its callback, and the host writes the file; a text field is
+// taken when the focus leaves it. The Audio section's meters read levels
+// the host pushes while the section shows.
 
 import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
-import { Icon, IconSet, IconDisplay } from "@lucide";
+import { IconSet } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, KeybindRow, ServerRow, LicenseRow } from "globals.slint";
-import { Btn, IconBtn, Field, FieldLabel, Hint, SectionHeader, Sep, HSlider, VuMeter, GateMeter, Dropdown, CheckRow } from "widgets.slint";
+import { FocusRing, Pressable, Ring, RovingList } from "kit/pressable.slint";
+import { Btn, BtnKind, ToolIcon, ToolState } from "kit/buttons.slint";
+import { CheckRow, Field, Swatch, TileGrid } from "kit/inputs.slint";
+import { EntryRow, GroupHeader, ListRow, SettingRow } from "kit/list.slint";
+import { Avatar, Glyph, LevelMeter } from "kit/marks.slint";
+import { Banner } from "kit/overlays.slint";
+import { BtnFlow, FieldRow, Lead, Note, PageEntry, PageScroll, PageShell, PickerRow, RowList, SliderRow, SwitchRow, Told, Warning } from "page.slint";
 
 /// Someone this account blocked on the connected server (1.2).
 export struct BlockedRow {
@@ -32,12 +27,14 @@ export struct BlockedRow {
 export global SettingsState {
     // ── Profile (spec §7.1: kept here, sent to servers in 1.1.2) ──
     in-out property <string> nickname;
+    in property <string> nickname-error;
     /// "On <server>: Member · Level 3", or a not-connected line.
     in property <string> role-line;
     in property <bool> connected: false;
     /// The palette (all pass 3:1 on the chat background; none in the
     /// gold band, which the server reserves for admins).
     in property <[color]> name-colors;
+    in property <[string]> name-color-names;
     in-out property <int> name-color-index: -1;  // -1 = theme default
     in property <[string]> name-styles;          // Normal / Bold / Italic
     in-out property <int> name-style-index: 0;
@@ -51,8 +48,8 @@ export global SettingsState {
     in property <string> identity-id;
     in property <string> identity-path;
     in property <string> identity-status;
-    /// Regenerate asks twice: the first click arms, the second acts.
-    /// An Import or Regenerate this visit replaced a key: Undo shows.
+    /// An Import or Regenerate replaced a key since the app started:
+    /// Undo shows.
     in property <bool> identity-undo: false;
     // ── This server (1.2, a server that takes them): who this account
     // blocked there, and deleting the account there for good.
@@ -60,18 +57,24 @@ export global SettingsState {
     in property <[BlockedRow]> blocked;
     /// The connected server's name, for the delete button's line.
     in property <string> account-server;
-    /// Delete asks twice, like Regenerate.
+    /// Delete asks twice: the first press arms it.
     in property <bool> account-delete-armed: false;
     in property <string> account-status;    // "" hides the line
+
+    // ── Appearance ──
+    in property <[string]> themes;            // Graphite / Black
+    in-out property <int> theme-index: 0;
+    in property <[string]> highlights;        // the theme's own, Cobalt, …
+    in-out property <int> highlight-index: 0;
+    in property <[string]> text-sizes;        // Small / Default / Large / Larger
+    in-out property <int> text-size-index: 1;
 
     // ── General ──
     in property <[string]> languages;         // ["System", "English", …]
     in-out property <int> language-index: 0;
-    in property <[string]> text-sizes;        // Small / Default / Large / Larger
-    in-out property <int> text-size-index: 1;
     in property <[string]> log-levels;        // Errors only … Trace
     in-out property <int> log-level-index: 2;
-    in property <string> config-path;
+    in property <string> config-line;         // "Settings file: …"
     // Startup
     in-out property <bool> auto-connect: false;
     in-out property <bool> start-minimized: false;
@@ -100,11 +103,21 @@ export global SettingsState {
 
     // ── Servers — the list plus the editor for the selected entry ──
     in property <[ServerRow]> servers;
-    in-out property <int> server-index: 0;    // selected for editing
+    /// The one in the editor. The host moves it, after it has taken what
+    /// the fields hold for the one before.
+    in property <int> server-index: 0;
     in-out property <string> server-name;
     in-out property <string> server-ip;
     in-out property <string> server-port;
     in-out property <string> server-fingerprint;
+    /// What is wrong in each, and how to fix it. "" when nothing is.
+    in property <string> server-name-error;
+    in property <string> server-ip-error;
+    in property <string> server-port-error;
+    in property <string> server-invite-error;
+    in property <string> server-fingerprint-error;
+    /// "Removed Los Conos", while Undo can bring it back.
+    in property <string> server-removed;
     /// The code to present on the first visit, if any (a pasted link
     /// is accepted; only its code is kept).
     in-out property <string> server-invite-code;
@@ -122,10 +135,11 @@ export global SettingsState {
     in property <string> sensitivity-line;    // localized, host-formatted
     in property <bool> testing-mic: false;
     in property <string> test-hint;
-    /// Voice activity / push to talk, and the PTT key as bound.
+    /// Voice activity / push to talk, and what the pick means, with the
+    /// push-to-talk key as bound.
     in property <[string]> transmission-modes;
     in-out property <int> transmission-index: 0;
-    in property <string> ptt-bind;
+    in property <string> transmission-hint;
     /// Echo cancellation (AEC-SPEC.md §5): Automatic / Always / Off
     /// (audio::AecMode::ALL order), and what the open streams got,
     /// localized by the host ("" hides the line).
@@ -187,11 +201,11 @@ export global SettingsState {
     in property <string> log-tail;
     /// What the last send or clear did ("" hides the line).
     in property <string> debug-status;
+    /// The log was cleared since the app started: Undo shows.
+    in property <bool> log-undo: false;
 
     // ── About — host-formatted blocks ──
-    in property <string> credits-super-heading;
     in property <[string]> credits-super;     // gold-highlighted honors
-    in property <string> credits-beta-heading;
     in property <[string]> credits-testers;
     in property <string> about-head;      // version, url, paths
     in property <string> about-tech;      // "built with" roster
@@ -200,9 +214,13 @@ export global SettingsState {
     in property <[LicenseRow]> licenses;
 }
 
+/// The page's text fields. What is typed is taken when the focus leaves
+/// the field, on Enter, and before anything replaces it.
+export enum SettingsField { nickname, server-name, server-ip, server-port, server-invite, server-identity }
+
 export global SettingsLogic {
+    callback field-done(field: SettingsField);
     // Profile
-    callback nickname-edited(string);
     callback name-color-selected(int);        // -1 = default
     callback name-style-selected(int);
     callback avatar-pick();
@@ -217,9 +235,13 @@ export global SettingsLogic {
     callback account-delete();
     callback account-delete-disarm();
 
+    // Appearance
+    callback theme-selected(int);
+    callback highlight-selected(int);
+    callback text-size-selected(int);
+
     // General
     callback language-selected(int);
-    callback text-size-selected(int);
     callback log-level-selected(int);
     callback open-config-folder();
     callback auto-connect-changed(bool);
@@ -244,11 +266,7 @@ export global SettingsLogic {
     callback server-set-default(int);
     callback server-add();
     callback server-remove();
-    callback server-name-edited(string);
-    callback server-ip-edited(string);
-    callback server-port-edited(string);
-    callback server-fingerprint-edited(string);
-    callback server-invite-edited(string);
+    callback server-restore();
 
     // Audio
     callback input-device-selected(int);
@@ -285,17 +303,16 @@ export global SettingsLogic {
     callback capture-clear();
 
     // Debug: read the log again (the panel just opened), send its end
-    // to the connected server, empty it.
+    // to the connected server, set it aside, bring it back.
     callback refresh-log();
     callback send-log();
     callback copy-log();
     callback clear-log();
+    callback restore-log();
 
-    callback save-and-close();
-    /// The footer's Close: put back what was changed since the page
-    /// opened, then close. Escape, Back and the arrow do the same.
-    callback discard-and-close();
-    callback reset-defaults();
+    callback close();
+    /// Reset to defaults: the host asks first.
+    callback reset-asked();
     // Another tab is showing: the meters run on Audio only.
     callback tab-shown();
     /// Licenses: a component or license group opened or
@@ -303,224 +320,19 @@ export global SettingsLogic {
     callback license-toggled(int);
 }
 
-// ── Building blocks ────────────────────────────────────────────────────
+// ── Sections ────────────────────────────────────────────────────────────
 
-component NavItem inherits Rectangle {
-    in property <string> text;
-    in property <Icon> icon;
-    in property <bool> active;
-    /// The narrow layout's list: a finger-sized row with a chevron
-    /// (the row opens a page there rather than selecting a tab).
-    in property <bool> tall: false;
-    /// Takes something away (the phone list's Reset to defaults): the
-    /// danger color, no chevron.
-    in property <bool> danger: false;
-    callback clicked;
-    height: root.tall ? 48px : 36px;
-    border-radius: Theme.radius-md;
-    background: active ? Theme.accent : t.has-hover ? Theme.hover : transparent;
-    animate background { duration: 150ms; }
+component ProfileSection inherits VerticalLayout {
+    // Who you are, as the roster shows it.
     HorizontalLayout {
-        padding-left: Theme.gap-md;
-        padding-right: Theme.gap-md;
-        spacing: Theme.gap-sm;
-        Rectangle {
-            width: 16px;
-            IconDisplay {
-                icon: root.icon;
-                size: 16px;
-                stroke: root.active ? Theme.on-accent : root.danger ? Theme.danger-text : Theme.text-muted;
-            }
-        }
-        Text {
-            vertical-alignment: center;
-            text: root.text;
-            color: root.active ? Theme.on-accent : root.danger ? Theme.danger-text : Theme.text-secondary;
-            font-size: Theme.font-body;
-            font-weight: root.active ? 600 : 400;
-            horizontal-stretch: 1;
-        }
-        if root.tall && !root.danger : Rectangle {
-            width: 16px;
-            IconDisplay {
-                icon: IconSet.ChevronRight;
-                size: 16px;
-                stroke: Theme.text-muted;
-            }
-        }
-    }
-    t := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
-}
-
-/// The first thing on a tab: what it is about, in one line.
-component PanelHeader inherits VerticalLayout {
-    in property <string> title;
-    in property <string> lead;
-    spacing: 2px;
-    padding-bottom: Theme.gap-xs;
-    Text {
-        text: root.title;
-        color: Theme.text-primary;
-        font-size: Theme.font-lg;
-        font-weight: 600;
-    }
-    if root.lead != "" : Text {
-        text: root.lead;
-        color: Theme.text-muted;
-        font-size: Theme.font-sm;
-        wrap: word-wrap;
-    }
-}
-
-/// Label, control, optional hint — one unit.
-/// A standing warning inside a panel: the icon and a text that wraps.
-/// The same box as the chat's standing notice — its height follows the
-/// wrapped text, which a layout alone gets wrong.
-component WarningNote inherits Rectangle {
-    in property <string> text;
-    height: note.preferred-height + 2 * Theme.gap-sm;
-    border-radius: Theme.radius-sm;
-    background: Theme.warning.with-alpha(0.12);
-    border-width: 1px;
-    border-color: Theme.warning.with-alpha(0.5);
-    HorizontalLayout {
-        padding-left: Theme.gap-md;
-        padding-right: Theme.gap-md;
-        spacing: Theme.gap-sm;
-        Rectangle {
-            width: 14px;
-            IconDisplay {
-                icon: IconSet.TriangleAlert;
-                size: 14px;
-                stroke: Theme.warning;
-            }
-        }
-        note := Text {
-            text: root.text;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
-            vertical-alignment: center;
-            wrap: word-wrap;
-            horizontal-stretch: 1;
-        }
-    }
-}
-
-component Setting inherits VerticalLayout {
-    in property <string> label;
-    in property <string> hint;
-    spacing: Theme.gap-xs;
-    // Wraps: a label that cannot is as wide as its text at the least,
-    // and that minimum widens the whole form. The content column
-    // stops at 560 px whatever the window, so Servers' "Server
-    // identity (SHA256:…)" label in Spanish at the Large text size
-    // gave the page a horizontal scrollbar on any window.
-    FieldLabel { text: root.label; wrap: word-wrap; }
-    @children
-    if root.hint != "" : Hint { text: root.hint; }
-}
-
-/// A round avatar with an initial as the fallback.
-component AvatarView inherits Rectangle {
-    in property <image> source;
-    in property <bool> has-image: false;
-    in property <string> initial;
-    in property <length> diameter: 64px;
-    width: diameter;
-    height: diameter;
-    border-radius: diameter / 2;
-    background: has-image ? transparent : Theme.bg-tertiary;
-    border-width: has-image ? 0px : 1px;
-    border-color: Theme.border;
-    clip: true;
-    if has-image : Image {
-        width: 100%;
-        height: 100%;
-        source: root.source;
-        image-fit: cover;
-    }
-    if !has-image : Text {
-        text: root.initial;
-        color: Theme.text-secondary;
-        font-size: root.diameter * 0.4;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-/// One color in the palette; index -1 is "theme default".
-component Swatch inherits Rectangle {
-    in property <color> tint;
-    in property <bool> is-default: false;
-    in property <bool> selected: false;
-    callback clicked;
-    width: 28px;
-    height: 28px;
-    Rectangle {
-        width: 22px;
-        height: 22px;
-        border-radius: 11px;
-        background: root.is-default ? transparent : root.tint;
-        border-width: root.is-default ? 2px : 0px;
-        border-color: Theme.text-muted;
-        if root.is-default : Rectangle {
-            width: 2px;
-            height: 22px;
-            background: Theme.text-muted;
-            transform-rotation: 45deg;
-        }
-    }
-    // Selection ring, outside the dot so the color stays whole.
-    if root.selected : Rectangle {
-        width: 28px;
-        height: 28px;
-        border-radius: 14px;
-        border-width: 2px;
-        border-color: Theme.text-primary;
-    }
-    t := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-// ── Panels ──────────────────────────────────────────────────────────────
-
-component ProfilePanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-profile; lead: Tr.profile-lead; }
-
-    // Who you are, as the roster would show it: the picture (with its
-    // own change and remove controls) and the name preview.
-    HorizontalLayout {
-        spacing: Theme.gap-md;
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            Rectangle {
-                width: 64px;
-                height: 64px;
-                AvatarView {
-                    source: SettingsState.avatar;
-                    has-image: SettingsState.has-avatar;
-                    initial: SettingsState.initial;
-                }
-                // Remove: a small ✕ on the picture's corner.
-                if SettingsState.has-avatar : IconBtn {
-                    x: 64px - 14px;
-                    y: -6px;
-                    size: 20px;
-                    icon-size: 12px;
-                    icon: IconSet.X;
-                    tooltip: Tr.profile-avatar-remove;
-                    tooltip-below: true;
-                    clicked => { SettingsLogic.avatar-clear(); }
-                }
-            }
-            Btn {
-                text: Tr.profile-avatar-choose;
-                clicked => { SettingsLogic.avatar-pick(); }
-            }
+        padding-top: Theme.gap-sm;
+        padding-bottom: Theme.gap-md;
+        spacing: Theme.gap-lg;
+        Avatar {
+            side: 64px;
+            source: SettingsState.avatar;
+            has-image: SettingsState.has-avatar;
+            initial: SettingsState.initial;
         }
         VerticalLayout {
             alignment: center;
@@ -531,862 +343,738 @@ component ProfilePanel inherits VerticalLayout {
                 color: SettingsState.name-color-index >= 0
                     && SettingsState.name-color-index < SettingsState.name-colors.length
                     ? SettingsState.name-colors[SettingsState.name-color-index]
-                    : Theme.text-primary;
-                font-size: Theme.font-md;
-                font-weight: SettingsState.name-style-index == 1 ? 700 : 500;
+                    : Theme.strong;
+                font-size: Theme.large;
+                font-weight: SettingsState.name-style-index == 1 ? Theme.bold : Theme.semibold;
                 font-italic: SettingsState.name-style-index == 2;
                 overflow: elide;
             }
             Text {
                 text: SettingsState.role-line;
-                color: Theme.text-muted;
-                font-size: Theme.font-sm;
-                overflow: elide;
-            }
-        }
-    }
-
-    Setting {
-        label: Tr.nickname;
-        hint: Tr.profile-nickname-hint;
-        Field {
-            text <=> SettingsState.nickname;
-            edited => { SettingsLogic.nickname-edited(self.text); }
-        }
-    }
-
-    Setting {
-        label: Tr.profile-name-color;
-        VerticalLayout {
-            spacing: Theme.gap-xs;
-            HorizontalLayout {
-                spacing: Theme.gap-xs;
-                Swatch {
-                    is-default: true;
-                    selected: SettingsState.name-color-index < 0;
-                    clicked => { SettingsState.name-color-index = -1; SettingsLogic.name-color-selected(-1); }
-                }
-                for i in 8 : Swatch {
-                    tint: i < SettingsState.name-colors.length ? SettingsState.name-colors[i] : transparent;
-                    selected: SettingsState.name-color-index == i;
-                    clicked => { SettingsState.name-color-index = i; SettingsLogic.name-color-selected(i); }
-                }
-                Rectangle { }
-            }
-            HorizontalLayout {
-                spacing: Theme.gap-xs;
-                Rectangle { width: 28px; }
-                // Nine slots: the 17th color is gold, on the palette
-                // only for admins (the server refuses it otherwise).
-                for i in 9 : Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    if i + 8 < SettingsState.name-colors.length : Swatch {
-                        tint: SettingsState.name-colors[i + 8];
-                        selected: SettingsState.name-color-index == i + 8;
-                        clicked => { SettingsState.name-color-index = i + 8; SettingsLogic.name-color-selected(i + 8); }
-                    }
-                }
-                Rectangle { }
-            }
-        }
-    }
-
-    Setting {
-        label: Tr.profile-name-style;
-        Dropdown {
-            options: SettingsState.name-styles;
-            current <=> SettingsState.name-style-index;
-            selected(i) => { SettingsLogic.name-style-selected(i); }
-        }
-    }
-
-    Sep { }
-
-    // Identity: the device key is who you are on every server.
-    SectionHeader { text: Tr.identity-header; }
-    HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Rectangle {
-            width: 16px;
-            IconDisplay { icon: IconSet.KeyRound; size: 16px; stroke: Theme.text-muted; }
-        }
-        Text {
-            text: SettingsState.identity-id;
-            color: Theme.text-primary;
-            font-size: Theme.font-body;
-            font-family: "monospace";
-            vertical-alignment: center;
-        }
-    }
-    Hint { text: SettingsState.identity-path; }
-    HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Btn { text: Tr.identity-export; clicked => { SettingsLogic.identity-export(); } }
-        Btn { text: Tr.identity-import; clicked => { SettingsLogic.identity-import(); } }
-        // Done at once: the old key is kept, and Undo puts it back.
-        Btn { text: Tr.identity-regenerate; clicked => { SettingsLogic.identity-regenerate(); } }
-        Rectangle { }   // keep the buttons their natural width
-    }
-    // Undo on a row of its own: four buttons do not fit a phone.
-    if SettingsState.identity-undo : HorizontalLayout {
-        Btn {
-            text: Tr.identity-undo;
-            clicked => { SettingsLogic.identity-undo(); }
-        }
-        Rectangle { }
-    }
-    Hint { text: Tr.identity-note; }
-    if SettingsState.identity-status != "" : Text {
-        text: SettingsState.identity-status;
-        color: Theme.text-secondary;
-        font-size: Theme.font-sm;
-        wrap: word-wrap;
-    }
-
-    // Blocked people, on the server this session is on: what you see
-    // of them comes back the moment you unblock.
-    Sep { }
-    SectionHeader { text: Tr.blocked-header; }
-    if !SettingsState.safety : Hint { text: Tr.blocked-not-connected; }
-    if SettingsState.safety : VerticalLayout {
-        spacing: Theme.gap-xs;
-        Hint { text: Tr.blocked-lead; }
-        if SettingsState.blocked.length == 0 : Text {
-            text: Tr.blocked-none;
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-        }
-        for b in SettingsState.blocked : HorizontalLayout {
-            spacing: Theme.gap-sm;
-            height: 36px;
-            Text {
-                text: b.name;
-                color: Theme.text-primary;
-                font-size: Theme.font-body;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-            Btn {
-                text: Tr.unblock;
-                clicked => { SettingsLogic.unblock(b.user-id); }
-            }
-        }
-    }
-
-    // Leaving a server for good: the account there and everything it
-    // posted. Armed on the first click, done on the second.
-    if SettingsState.safety : VerticalLayout {
-        spacing: Theme.gap-sm;
-        Sep { }
-        SectionHeader { text: Tr.account-delete-header; }
-        Hint { text: SettingsState.account-server; }
-        Hint { text: Tr.account-delete-note; }
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn {
-                text: SettingsState.account-delete-armed ? Tr.account-delete-confirm : Tr.account-delete;
-                danger: true;
-                clicked => { SettingsLogic.account-delete(); }
-            }
-            if SettingsState.account-delete-armed : Btn {
-                text: Tr.cancel;
-                clicked => { SettingsLogic.account-delete-disarm(); }
-            }
-            Rectangle { }
-        }
-        if SettingsState.account-status != "" : Text {
-            text: SettingsState.account-status;
-            color: Theme.danger-text;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-    }
-    Rectangle { }
-}
-
-component GeneralPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-general; lead: Tr.general-lead; }
-    Setting {
-        label: Tr.language;
-        hint: Tr.language-note;
-        Dropdown {
-            options: SettingsState.languages;
-            current <=> SettingsState.language-index;
-            selected(i) => { SettingsLogic.language-selected(i); }
-        }
-    }
-    Setting {
-        label: Tr.text-size;
-        hint: Tr.text-size-hint;
-        Dropdown {
-            options: SettingsState.text-sizes;
-            current <=> SettingsState.text-size-index;
-            selected(i) => { SettingsLogic.text-size-selected(i); }
-        }
-    }
-
-    Sep { }
-    SectionHeader { text: Tr.startup-header; }
-    VerticalLayout {
-        spacing: 2px;
-        CheckRow {
-            text: Tr.startup-auto-connect;
-            hint: Tr.startup-auto-connect-hint;
-            checked <=> SettingsState.auto-connect;
-            toggled(on) => { SettingsLogic.auto-connect-changed(on); }
-        }
-        if SettingsState.tray-available : CheckRow {
-            text: Tr.startup-minimized;
-            hint: Tr.startup-minimized-hint;
-            checked <=> SettingsState.start-minimized;
-            toggled(on) => { SettingsLogic.start-minimized-changed(on); }
-        }
-        CheckRow {
-            text: Tr.startup-check-updates;
-            checked <=> SettingsState.check-updates;
-            toggled(on) => { SettingsLogic.check-updates-changed(on); }
-        }
-    }
-
-    Sep { }
-    SectionHeader { text: Tr.chat-header; }
-    VerticalLayout {
-        spacing: 2px;
-        CheckRow {
-            text: Tr.chat-show-timestamps;
-            checked <=> SettingsState.show-timestamps;
-            toggled(on) => { SettingsLogic.show-timestamps-changed(on); }
-        }
-        CheckRow {
-            text: Tr.chat-compact-rows;
-            checked <=> SettingsState.compact-rows;
-            toggled(on) => { SettingsLogic.compact-rows-changed(on); }
-        }
-    }
-    Setting {
-        label: Tr.chat-image-size;
-        hint: Tr.chat-image-size-hint;
-        Dropdown {
-            options: SettingsState.image-sizes;
-            current <=> SettingsState.image-size-index;
-            selected(i) => { SettingsLogic.image-size-selected(i); }
-        }
-    }
-
-    Sep { }
-    SectionHeader { text: Tr.files-header; }
-    Hint { text: Tr.about-config-file + " " + SettingsState.config-path; }
-    // A phone has no file manager that opens an app's private folder
-    // (on iOS the share sheet would even offer the device key); the
-    // path above says where it is.
-    if !State.touch-host : HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Btn {
-            text: Tr.about-open-config;
-            clicked => { SettingsLogic.open-config-folder(); }
-        }
-        Rectangle { }   // keep the button its natural width
-    }
-    Hint { text: Tr.files-note; }
-
-    Sep { }
-    SectionHeader { text: Tr.privacy-header; }
-    Text {
-        text: Tr.privacy-note;
-        color: Theme.text-secondary;
-        font-size: Theme.font-sm;
-        wrap: word-wrap;
-    }
-    CheckRow {
-        text: Tr.telemetry-send;
-        hint: Tr.telemetry-send-hint;
-        checked <=> SettingsState.send-telemetry;
-        toggled(on) => { SettingsLogic.send-telemetry-changed(on); }
-    }
-    Rectangle { }
-}
-
-component ServersPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-servers; lead: Tr.servers-lead; }
-
-    // Saved servers. Clicking a row selects it for the editor below;
-    // the radio dot on the left marks/sets the default (the entry the
-    // connect screen preselects at startup).
-    VerticalLayout {
-        spacing: 2px;
-        for srv[i] in SettingsState.servers : Rectangle {
-            height: 48px;
-            border-radius: Theme.radius-md;
-            background: i == SettingsState.server-index ? Theme.bg-tertiary
-                : row-t.has-hover ? Theme.hover : transparent;
-            animate background { duration: 150ms; }
-            row-t := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    SettingsState.server-index = i;
-                    SettingsLogic.server-selected(i);
-                }
-            }
-            HorizontalLayout {
-                padding-left: Theme.gap-md;
-                padding-right: Theme.gap-md;
-                spacing: Theme.gap-md;
-                // Default radio dot: sits above the row's TouchArea, so
-                // a click both selects and sets the default.
-                Rectangle {
-                    width: 18px;
-                    ring := Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 18px;
-                        height: 18px;
-                        border-radius: 9px;
-                        border-width: 2px;
-                        border-color: srv.is-default ? Theme.accent
-                            : dot-t.has-hover ? Theme.text-secondary : Theme.border;
-                        if srv.is-default : Rectangle {
-                            width: 8px;
-                            height: 8px;
-                            border-radius: 4px;
-                            background: Theme.accent;
-                        }
-                        dot-t := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                SettingsState.server-index = i;
-                                SettingsLogic.server-set-default(i);
-                            }
-                        }
-                    }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 1px;
-                    Text {
-                        text: srv.name;
-                        color: Theme.text-primary;
-                        font-size: Theme.font-body;
-                        font-weight: 600;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: srv.address;
-                        color: Theme.text-muted;
-                        font-size: Theme.font-sm;
-                        overflow: elide;
-                    }
-                }
-                if srv.is-default : Text {
-                    text: Tr.server-default;
-                    color: Theme.accent-text;
-                    font-size: Theme.font-sm;
-                    vertical-alignment: center;
-                }
-            }
-        }
-    }
-
-    HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Btn {
-            width: Math.max(120px, self.preferred-width + 2 * Theme.gap-lg);
-            text: Tr.server-add;
-            clicked => { SettingsLogic.server-add(); }
-        }
-        Btn {
-            width: Math.max(100px, self.preferred-width + 2 * Theme.gap-lg);
-            text: Tr.server-remove;
-            danger: true;
-            enabled: SettingsState.servers.length > 1;
-            clicked => { SettingsLogic.server-remove(); }
-        }
-        Rectangle { }
-    }
-
-    Sep { }
-
-    // Editor for the selected entry — live like every other settings
-    // control; the host mirrors keystrokes into the settings model.
-    Setting {
-        label: Tr.server-name;
-        Field {
-            text <=> SettingsState.server-name;
-            edited => { SettingsLogic.server-name-edited(self.text); }
-        }
-    }
-    HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Setting {
-            horizontal-stretch: 1;
-            label: Tr.server-ip;
-            Field {
-                text <=> SettingsState.server-ip;
-                edited => { SettingsLogic.server-ip-edited(self.text); }
-            }
-        }
-        Setting {
-            width: 110px;
-            label: Tr.server-port;
-            Field {
-                // Under Field's 120 px floor: Slint 1.18 enforces a
-                // child's min-width over this column's fixed width
-                // (1.17 let the column win), which pushed the field
-                // 10 px past the form's right edge.
-                min-width: 80px;
-                text <=> SettingsState.server-port;
-                edited => { SettingsLogic.server-port-edited(self.text); }
-            }
-        }
-    }
-    Setting {
-        label: Tr.invite-code;
-        hint: Tr.server-invite-note;
-        Field {
-            text <=> SettingsState.server-invite-code;
-            placeholder: Tr.invite-code-placeholder;
-            edited => { SettingsLogic.server-invite-edited(self.text); }
-        }
-    }
-    Setting {
-        label: Tr.server-fingerprint;
-        hint: Tr.server-config-note;
-        Field {
-            text <=> SettingsState.server-fingerprint;
-            edited => { SettingsLogic.server-fingerprint-edited(self.text); }
-        }
-    }
-    Rectangle { }
-}
-
-// ── Sounds ─────────────────────────────────────────────────────────────
-// A master switch, then each sound: the picks are indented under it
-// and greyed while it is off. Ordinary chat messages never sound.
-component SoundsPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    // Short panel: stack at the top instead of spreading over the
-    // column's full height.
-    alignment: start;
-    PanelHeader { title: Tr.sounds-header; lead: Tr.sounds-lead; }
-
-    // The global switch on its own, then every sound at one level,
-    // greyed and inert while the switch is off.
-    CheckRow {
-        text: Tr.sounds-enabled;
-        checked <=> SettingsState.sounds-enabled;
-        toggled(on) => { SettingsLogic.sounds-enabled-changed(on); }
-    }
-    Sep { }
-    VerticalLayout {
-        spacing: 2px;
-        CheckRow {
-            text: Tr.sounds-join-leave;
-            enabled: SettingsState.sounds-enabled;
-            checked <=> SettingsState.join-leave-sounds;
-            toggled(on) => { SettingsLogic.join-leave-sounds-changed(on); }
-        }
-        CheckRow {
-            text: Tr.sounds-share-started;
-            enabled: SettingsState.sounds-enabled;
-            checked <=> SettingsState.share-started-sound;
-            toggled(on) => { SettingsLogic.share-started-sound-changed(on); }
-        }
-        CheckRow {
-            text: Tr.sounds-viewer-joined;
-            hint: Tr.sounds-viewer-joined-hint;
-            enabled: SettingsState.sounds-enabled;
-            checked <=> SettingsState.viewer-joined-sound;
-            toggled(on) => { SettingsLogic.viewer-joined-sound-changed(on); }
-        }
-        CheckRow {
-            text: Tr.sounds-mute-toggle;
-            hint: Tr.sounds-mute-toggle-hint;
-            enabled: SettingsState.sounds-enabled;
-            checked <=> SettingsState.mute-toggle-sound;
-            toggled(on) => { SettingsLogic.mute-toggle-sound-changed(on); }
-        }
-        CheckRow {
-            text: Tr.sounds-dm;
-            enabled: SettingsState.sounds-enabled;
-            checked <=> SettingsState.dm-sound;
-            toggled(on) => { SettingsLogic.dm-sound-changed(on); }
-        }
-        CheckRow {
-            text: Tr.sounds-mention;
-            hint: Tr.sounds-mention-hint;
-            enabled: SettingsState.sounds-enabled;
-            checked <=> SettingsState.mention-sound;
-            toggled(on) => { SettingsLogic.mention-sound-changed(on); }
-        }
-    }
-
-    // A phone: what reaches you while the app is in the background.
-    // The system shows these, so its silent and Do Not Disturb modes
-    // apply — and to the message chimes above as well.
-    if SettingsState.notifications-available : VerticalLayout {
-        spacing: Theme.gap-lg;
-        padding-top: Theme.gap-md;
-        Sep { }
-        PanelHeader { title: Tr.notifs-header; lead: Tr.notifs-lead; }
-        VerticalLayout {
-            spacing: 2px;
-            CheckRow {
-                text: Tr.notifs-messages;
-                hint: Tr.notifs-messages-hint;
-                checked <=> SettingsState.notify-messages;
-                toggled(on) => { SettingsLogic.notify-messages-changed(on); }
-            }
-            CheckRow {
-                text: Tr.notifs-first-join;
-                hint: Tr.notifs-first-join-hint;
-                checked <=> SettingsState.notify-first-join;
-                toggled(on) => { SettingsLogic.notify-first-join-changed(on); }
-            }
-        }
-    }
-}
-
-/// How a screen share starts (desktop only, 1.4.0): the picture, the
-/// encoder, who sees it, and on Windows whether the share goes ahead
-/// of a game on the GPU. The share dialog opens on these and writes
-/// its own picks back, so the two never disagree.
-component StreamPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    alignment: start;
-    PanelHeader { title: Tr.tab-stream; lead: Tr.stream-lead; }
-
-    SectionHeader { text: Tr.stream-picture-header; }
-    // Resolution and frame rate side by side: one choice in the
-    // sharer's mind ("1080p at 60"), two pickers on screen because the
-    // presets do not offer every pair — the rate list follows the
-    // resolution.
-    HorizontalLayout {
-        spacing: Theme.gap-md;
-        Setting {
-            label: Tr.stream-resolution;
-            horizontal-stretch: 1;
-            Dropdown {
-                options: SettingsState.stream-resolutions;
-                current <=> SettingsState.stream-resolution-index;
-                selected(i) => { SettingsLogic.stream-resolution-selected(i); }
-            }
-        }
-        Setting {
-            label: Tr.stream-frame-rate;
-            horizontal-stretch: 1;
-            Dropdown {
-                options: SettingsState.stream-frame-rates;
-                current <=> SettingsState.stream-frame-rate-index;
-                selected(i) => { SettingsLogic.stream-frame-rate-selected(i); }
-            }
-        }
-    }
-    Hint { text: Tr.stream-quality-hint; }
-    Setting {
-        label: Tr.stream-encoder;
-        hint: Tr.stream-encoder-hint;
-        Dropdown {
-            options: SettingsState.stream-encoders;
-            current <=> SettingsState.stream-encoder-index;
-            selected(i) => { SettingsLogic.stream-encoder-selected(i); }
-        }
-    }
-
-    Sep { }
-    SectionHeader { text: Tr.stream-sharing-header; }
-    // The share dialog's own words (Visibility: My channel / Everyone).
-    Setting {
-        label: Tr.share-visibility;
-        Dropdown {
-            options: [Tr.share-channel-only, Tr.share-everyone];
-            current <=> SettingsState.stream-visibility-index;
-            selected(i) => { SettingsLogic.stream-visibility-selected(i); }
-        }
-    }
-    CheckRow {
-        text: Tr.stream-pointer;
-        hint: Tr.stream-pointer-hint;
-        checked <=> SettingsState.stream-pointer;
-        toggled(on) => { SettingsLogic.stream-pointer-changed(on); }
-    }
-
-    // Windows' GPU scheduler has the knob; macOS and Linux do not, and
-    // a switch that does nothing is worse than none.
-    if SettingsState.stream-gpu-priority-available : VerticalLayout {
-        spacing: Theme.gap-lg;
-        Sep { }
-        SectionHeader { text: Tr.stream-gpu-header; }
-        CheckRow {
-            text: Tr.stream-gpu-priority;
-            hint: Tr.stream-gpu-priority-hint;
-            checked <=> SettingsState.stream-gpu-priority;
-            toggled(on) => { SettingsLogic.stream-gpu-priority-changed(on); }
-        }
-    }
-}
-
-component CameraPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    alignment: start;
-    PanelHeader { title: Tr.tab-camera; lead: Tr.camera-lead; }
-    HorizontalLayout {
-        spacing: Theme.gap-md;
-        Setting {
-            label: Tr.camera-device;
-            hint: SettingsState.camera-found ? "" : Tr.camera-none;
-            horizontal-stretch: 2;
-            Dropdown {
-                options: SettingsState.cameras;
-                current <=> SettingsState.camera-index;
-                selected(i) => { SettingsLogic.camera-selected(i); }
-            }
-        }
-        Setting {
-            label: Tr.camera-quality;
-            horizontal-stretch: 1;
-            Dropdown {
-                options: SettingsState.camera-qualities;
-                current <=> SettingsState.camera-quality-index;
-                selected(i) => { SettingsLogic.camera-quality-selected(i); }
-            }
-        }
-    }
-    Hint { text: Tr.camera-quality-hint; }
-    // The preview: what the others would see (mirrored as your own
-    // tile shows it, when the mirror is on).
-    HorizontalLayout {
-        alignment: start;
-        Rectangle {
-            width: 320px;
-            height: 180px;
-            border-radius: Theme.radius-md;
-            background: #000000;
-            clip: true;
-            if SettingsState.camera-has-preview : Image {
-                width: parent.width;
-                height: parent.height;
-                source: SettingsState.camera-preview;
-                image-fit: contain;
-            }
-            if !SettingsState.camera-has-preview : Text {
-                width: parent.width - 24px;
-                x: 12px;
-                height: parent.height;
-                text: SettingsState.camera-previewing ? Tr.camera-starting : Tr.camera-preview-hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-sm;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                color: Theme.text-dim;
+                font-size: Theme.small;
                 wrap: word-wrap;
             }
         }
     }
     HorizontalLayout {
+        padding-bottom: Theme.gap-sm;
+        spacing: Theme.gap-sm;
         alignment: start;
-        Btn {
-            text: SettingsState.camera-previewing ? Tr.camera-preview-stop : Tr.camera-preview-start;
-            clicked => { SettingsLogic.camera-preview-toggle(); }
+        choose := Btn {
+            text: Tr.profile-avatar-choose;
+            clicked => { SettingsLogic.avatar-pick(); }
+        }
+        if SettingsState.has-avatar : Btn {
+            text: Tr.profile-avatar-remove;
+            kind: BtnKind.flat;
+            clicked => {
+                SettingsLogic.avatar-clear();
+                if (self.focused) { choose.take-focus(); }
+            }
         }
     }
-    Sep { }
-    CheckRow {
+    FieldRow {
+        text: Tr.nickname;
+        help: Tr.profile-nickname-hint;
+        value <=> SettingsState.nickname;
+        error: SettingsState.nickname-error;
+        done => { SettingsLogic.field-done(SettingsField.nickname); }
+    }
+    SettingRow {
+        text: Tr.profile-name-color;
+        stacked: true;
+        colors := TileGrid {
+            property <int> at: self.current;
+            count: SettingsState.name-colors.length + 1;
+            name: self.at == 0 ? Tr.name-color-default : SettingsState.name-color-names[self.at - 1];
+            activated(i) => { self.pick(i); }
+            function pick(i: int) {
+                self.current = i;
+                SettingsState.name-color-index = i - 1;
+                SettingsLogic.name-color-selected(i - 1);
+            }
+            init => { self.current = SettingsState.name-color-index + 1; }
+            Swatch {
+                x: colors.x-of(0);
+                y: colors.y-of(0);
+                width: colors.tile;
+                height: colors.tile;
+                none: true;
+                name: Tr.name-color-default;
+                chosen: SettingsState.name-color-index < 0;
+                ringed: colors.active && colors.current == 0;
+                clicked => { colors.pick(0); }
+            }
+            for tint[i] in SettingsState.name-colors : Swatch {
+                x: colors.x-of(i + 1);
+                y: colors.y-of(i + 1);
+                width: colors.tile;
+                height: colors.tile;
+                tint: tint;
+                name: SettingsState.name-color-names[i];
+                chosen: SettingsState.name-color-index == i;
+                ringed: colors.active && colors.current == i + 1;
+                clicked => { colors.pick(i + 1); }
+            }
+        }
+    }
+    PickerRow {
+        text: Tr.profile-name-style;
+        options: SettingsState.name-styles;
+        current <=> SettingsState.name-style-index;
+        selected(i) => { SettingsLogic.name-style-selected(i); }
+    }
+
+    // The key on this device is who you are on every server.
+    GroupHeader { text: Tr.identity-header; }
+    VerticalLayout {
+        spacing: Theme.gap-md;
+        Note { text: Tr.identity-note; }
+        HorizontalLayout {
+            spacing: Theme.gap-md;
+            Glyph { icon: IconSet.KeyRound; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text {
+                    text: SettingsState.identity-id;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-family: "monospace";
+                }
+                Note { text: SettingsState.identity-path; }
+            }
+        }
+        BtnFlow {
+            labels: [Tr.identity-export, Tr.identity-import, Tr.identity-regenerate];
+            picked(i) => {
+                if (i == 0) { SettingsLogic.identity-export(); }
+                else if (i == 1) { SettingsLogic.identity-import(); }
+                else { SettingsLogic.identity-regenerate(); }
+            }
+        }
+        if SettingsState.identity-undo : Banner {
+            text: SettingsState.identity-status;
+            action: Tr.undo;
+            clicked => {
+                SettingsLogic.identity-undo();
+                FocusRing.leaving();
+            }
+        }
+        if !SettingsState.identity-undo && SettingsState.identity-status != "" : Told {
+            text: SettingsState.identity-status;
+        }
+    }
+
+    GroupHeader { text: Tr.blocked-header; }
+    if !SettingsState.safety : Note { text: Tr.blocked-not-connected; }
+    if SettingsState.safety : VerticalLayout {
+        Note { text: Tr.blocked-lead; }
+        if SettingsState.blocked.length == 0 : HorizontalLayout {
+            padding-top: Theme.gap-sm;
+            Told { text: Tr.blocked-none; }
+        }
+        for b in SettingsState.blocked : EntryRow {
+            text: b.name;
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    text: Tr.menu-unblock;
+                    small: true;
+                    description: b.name;
+                    clicked => {
+                        SettingsLogic.unblock(b.user-id);
+                        FocusRing.leaving();
+                    }
+                }
+            }
+        }
+    }
+
+    // Leaving a server for good. Armed on the first press, done on the
+    // second.
+    if SettingsState.safety : GroupHeader { text: Tr.account-delete-header; }
+    if SettingsState.safety : VerticalLayout {
+        spacing: Theme.gap-md;
+        VerticalLayout {
+            Told { text: SettingsState.account-server; }
+            Note { text: Tr.account-delete-note; }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap-sm;
+            alignment: start;
+            drop := Btn {
+                text: SettingsState.account-delete-armed ? Tr.account-delete-confirm : Tr.account-delete;
+                kind: SettingsState.account-delete-armed ? BtnKind.negative : BtnKind.normal;
+                clicked => { SettingsLogic.account-delete(); }
+            }
+            if SettingsState.account-delete-armed : Btn {
+                text: Tr.cancel;
+                clicked => {
+                    SettingsLogic.account-delete-disarm();
+                    if (self.focused) { drop.take-focus(); }
+                }
+            }
+        }
+        if SettingsState.account-status != "" : Told { text: SettingsState.account-status; }
+    }
+}
+
+component AppearanceSection inherits VerticalLayout {
+    PickerRow {
+        text: Tr.theme;
+        options: SettingsState.themes;
+        current <=> SettingsState.theme-index;
+        selected(i) => { SettingsLogic.theme-selected(i); }
+    }
+    PickerRow {
+        text: Tr.highlight;
+        help: Tr.highlight-hint;
+        options: SettingsState.highlights;
+        current <=> SettingsState.highlight-index;
+        selected(i) => { SettingsLogic.highlight-selected(i); }
+    }
+    PickerRow {
+        text: Tr.text-size;
+        options: SettingsState.text-sizes;
+        current <=> SettingsState.text-size-index;
+        selected(i) => { SettingsLogic.text-size-selected(i); }
+    }
+}
+
+component GeneralSection inherits VerticalLayout {
+    property <bool> privacy-open: false;
+    PickerRow {
+        text: Tr.language;
+        help: Tr.language-note;
+        options: SettingsState.languages;
+        current <=> SettingsState.language-index;
+        selected(i) => { SettingsLogic.language-selected(i); }
+    }
+
+    GroupHeader { text: Tr.startup-header; }
+    SwitchRow {
+        text: Tr.startup-auto-connect;
+        help: Tr.startup-auto-connect-hint;
+        checked <=> SettingsState.auto-connect;
+        toggled(on) => { SettingsLogic.auto-connect-changed(on); }
+    }
+    if SettingsState.tray-available : SwitchRow {
+        text: Tr.startup-minimized;
+        help: Tr.startup-minimized-hint;
+        checked <=> SettingsState.start-minimized;
+        toggled(on) => { SettingsLogic.start-minimized-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.startup-check-updates;
+        checked <=> SettingsState.check-updates;
+        toggled(on) => { SettingsLogic.check-updates-changed(on); }
+    }
+
+    GroupHeader { text: Tr.chat; }
+    SwitchRow {
+        text: Tr.chat-show-timestamps;
+        checked <=> SettingsState.show-timestamps;
+        toggled(on) => { SettingsLogic.show-timestamps-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.chat-compact-rows;
+        checked <=> SettingsState.compact-rows;
+        toggled(on) => { SettingsLogic.compact-rows-changed(on); }
+    }
+    PickerRow {
+        text: Tr.chat-image-size;
+        help: Tr.chat-image-size-hint;
+        options: SettingsState.image-sizes;
+        current <=> SettingsState.image-size-index;
+        selected(i) => { SettingsLogic.image-size-selected(i); }
+    }
+
+    GroupHeader { text: Tr.files; }
+    VerticalLayout {
+        spacing: Theme.gap-md;
+        VerticalLayout {
+            spacing: Theme.gap-xs;
+            Told { text: SettingsState.config-line; }
+            Note { text: Tr.files-note; }
+        }
+        // A phone has no file manager that opens an app's private folder
+        // (on iOS the share sheet would even offer the device key); the
+        // path above says where it is.
+        if !State.touch-host : HorizontalLayout {
+            alignment: start;
+            Btn {
+                text: Tr.about-open-config;
+                clicked => { SettingsLogic.open-config-folder(); }
+            }
+        }
+    }
+
+    GroupHeader { text: Tr.privacy-header; }
+    VerticalLayout {
+        Note { text: Tr.privacy-note; }
+        HorizontalLayout {
+            alignment: start;
+            more := Pressable {
+                name: Tr.privacy-more;
+                accessible-expandable: true;
+                accessible-expanded: root.privacy-open;
+                ring-corner: Theme.radius-sm;
+                height: Theme.touch ? Theme.target : Theme.small + 12px;
+                width: words.preferred-width;
+                clicked => { root.privacy-open = !root.privacy-open; }
+                words := Text {
+                    text: Tr.privacy-more;
+                    color: Theme.highlight-text;
+                    font-size: Theme.small;
+                }
+                Rectangle {
+                    y: (parent.height + words.preferred-height) / 2 - 1px;
+                    width: words.preferred-width;
+                    height: 1px;
+                    background: Theme.highlight-text;
+                }
+            }
+        }
+        if root.privacy-open : Note { text: Tr.privacy-detail; }
+    }
+    SwitchRow {
+        text: Tr.telemetry-send;
+        help: Tr.telemetry-send-hint;
+        checked <=> SettingsState.send-telemetry;
+        toggled(on) => { SettingsLogic.send-telemetry-changed(on); }
+    }
+}
+
+component ServersSection inherits VerticalLayout {
+    // A row picks the server for the editor under the list; its mark
+    // makes it the one the connect screen starts on.
+    list := RovingList {
+        height: rows.preferred-height;
+        count: SettingsState.servers.length;
+        name: SettingsState.servers[self.current].name;
+        activated(i) => { SettingsLogic.server-selected(i); }
+        rows := VerticalLayout {
+            spacing: 2px;
+            for srv[i] in SettingsState.servers : ListRow {
+                text: srv.name;
+                sub: srv.address;
+                chosen: i == SettingsState.server-index;
+                tab-stop: false;
+                ringed: list.active && list.current == i;
+                clicked => {
+                    list.current = i;
+                    SettingsLogic.server-selected(i);
+                }
+                if srv.is-default : Text {
+                    text: Tr.server-default;
+                    color: Theme.text-dim;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToolIcon {
+                        icon: srv.is-default ? IconSet.CircleDot : IconSet.Circle;
+                        name: srv.is-default ? Tr.server-default : Tr.server-make-default;
+                        tab-stop: list.current == i;
+                        clicked => {
+                            list.current = i;
+                            SettingsLogic.server-set-default(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-top: Theme.gap-md;
+        padding-bottom: Theme.gap-md;
+        spacing: Theme.gap-lg;
+        alignment: space-between;
+        Btn {
+            text: Tr.server-add;
+            has-icon: true;
+            icon: IconSet.Plus;
+            clicked => { SettingsLogic.server-add(); }
+        }
+        Btn {
+            text: Tr.remove;
+            enabled: SettingsState.servers.length > 1;
+            clicked => { SettingsLogic.server-remove(); }
+        }
+    }
+    if SettingsState.server-removed != "" : Banner {
+        text: SettingsState.server-removed;
+        action: Tr.undo;
+        clicked => {
+            SettingsLogic.server-restore();
+            FocusRing.leaving();
+        }
+    }
+
+    GroupHeader { text: Tr.server-editor-header; }
+    FieldRow {
+        text: Tr.name;
+        value <=> SettingsState.server-name;
+        error: SettingsState.server-name-error;
+        done => { SettingsLogic.field-done(SettingsField.server-name); }
+    }
+    FieldRow {
+        text: Tr.server-ip;
+        value <=> SettingsState.server-ip;
+        error: SettingsState.server-ip-error;
+        done => { SettingsLogic.field-done(SettingsField.server-ip); }
+    }
+    FieldRow {
+        text: Tr.server-port;
+        numeric: true;
+        value <=> SettingsState.server-port;
+        error: SettingsState.server-port-error;
+        done => { SettingsLogic.field-done(SettingsField.server-port); }
+    }
+    FieldRow {
+        text: Tr.invite-code;
+        help: Tr.server-invite-note;
+        placeholder: Tr.invite-code-placeholder;
+        value <=> SettingsState.server-invite-code;
+        error: SettingsState.server-invite-error;
+        done => { SettingsLogic.field-done(SettingsField.server-invite); }
+    }
+    FieldRow {
+        text: Tr.server-fingerprint;
+        help: Tr.server-config-note;
+        value <=> SettingsState.server-fingerprint;
+        error: SettingsState.server-fingerprint-error;
+        done => { SettingsLogic.field-done(SettingsField.server-identity); }
+    }
+}
+
+// The global switch on its own, then every sound at one level, inert
+// while it is off. Ordinary chat messages never sound.
+component SoundsSection inherits VerticalLayout {
+    SwitchRow {
+        text: Tr.sounds-enabled;
+        checked <=> SettingsState.sounds-enabled;
+        toggled(on) => { SettingsLogic.sounds-enabled-changed(on); }
+    }
+    GroupHeader { text: Tr.sounds-events-header; }
+    SwitchRow {
+        text: Tr.sounds-join-leave;
+        enabled: SettingsState.sounds-enabled;
+        checked <=> SettingsState.join-leave-sounds;
+        toggled(on) => { SettingsLogic.join-leave-sounds-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.sounds-share-started;
+        enabled: SettingsState.sounds-enabled;
+        checked <=> SettingsState.share-started-sound;
+        toggled(on) => { SettingsLogic.share-started-sound-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.sounds-viewer-joined;
+        help: Tr.sounds-viewer-joined-hint;
+        enabled: SettingsState.sounds-enabled;
+        checked <=> SettingsState.viewer-joined-sound;
+        toggled(on) => { SettingsLogic.viewer-joined-sound-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.sounds-mute-toggle;
+        help: Tr.sounds-mute-toggle-hint;
+        enabled: SettingsState.sounds-enabled;
+        checked <=> SettingsState.mute-toggle-sound;
+        toggled(on) => { SettingsLogic.mute-toggle-sound-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.sounds-dm;
+        enabled: SettingsState.sounds-enabled;
+        checked <=> SettingsState.dm-sound;
+        toggled(on) => { SettingsLogic.dm-sound-changed(on); }
+    }
+    SwitchRow {
+        text: Tr.sounds-mention;
+        help: Tr.sounds-mention-hint;
+        enabled: SettingsState.sounds-enabled;
+        checked <=> SettingsState.mention-sound;
+        toggled(on) => { SettingsLogic.mention-sound-changed(on); }
+    }
+
+    // A phone: what reaches you while the app is in the background. The
+    // system shows these, so its silent and Do Not Disturb modes apply —
+    // and to the message sounds above as well.
+    if SettingsState.notifications-available : GroupHeader { text: Tr.notifs-header; }
+    if SettingsState.notifications-available : VerticalLayout {
+        Note { text: Tr.notifs-lead; }
+        SwitchRow {
+            text: Tr.notifs-messages;
+            help: Tr.notifs-messages-hint;
+            checked <=> SettingsState.notify-messages;
+            toggled(on) => { SettingsLogic.notify-messages-changed(on); }
+        }
+        SwitchRow {
+            text: Tr.notifs-first-join;
+            help: Tr.notifs-first-join-hint;
+            checked <=> SettingsState.notify-first-join;
+            toggled(on) => { SettingsLogic.notify-first-join-changed(on); }
+        }
+    }
+}
+
+/// How a screen share starts. The share dialog opens on these and writes
+/// its own picks back, so the two never disagree.
+component StreamSection inherits VerticalLayout {
+    GroupHeader { text: Tr.stream-video-header; }
+    // Two pickers for one choice ("1080p at 60"): the presets do not have
+    // every pair, so the rates follow the resolution.
+    PickerRow {
+        text: Tr.stream-resolution;
+        help: Tr.stream-quality-hint;
+        options: SettingsState.stream-resolutions;
+        current <=> SettingsState.stream-resolution-index;
+        selected(i) => { SettingsLogic.stream-resolution-selected(i); }
+    }
+    PickerRow {
+        text: Tr.stream-frame-rate;
+        options: SettingsState.stream-frame-rates;
+        current <=> SettingsState.stream-frame-rate-index;
+        selected(i) => { SettingsLogic.stream-frame-rate-selected(i); }
+    }
+    PickerRow {
+        text: Tr.stream-encoder;
+        help: Tr.stream-encoder-hint;
+        options: SettingsState.stream-encoders;
+        current <=> SettingsState.stream-encoder-index;
+        selected(i) => { SettingsLogic.stream-encoder-selected(i); }
+    }
+
+    GroupHeader { text: Tr.stream-sharing-header; }
+    PickerRow {
+        text: Tr.share-visibility;
+        options: [Tr.share-channel-only, Tr.share-everyone];
+        current <=> SettingsState.stream-visibility-index;
+        selected(i) => { SettingsLogic.stream-visibility-selected(i); }
+    }
+    SwitchRow {
+        text: Tr.stream-pointer;
+        help: Tr.stream-pointer-hint;
+        checked <=> SettingsState.stream-pointer;
+        toggled(on) => { SettingsLogic.stream-pointer-changed(on); }
+    }
+
+    // Windows' GPU scheduler has the knob; macOS and Linux do not, and a
+    // switch that does nothing is worse than none.
+    if SettingsState.stream-gpu-priority-available : GroupHeader { text: Tr.stream-gpu-header; }
+    if SettingsState.stream-gpu-priority-available : SwitchRow {
+        text: Tr.stream-gpu-priority;
+        help: Tr.stream-gpu-priority-hint;
+        checked <=> SettingsState.stream-gpu-priority;
+        toggled(on) => { SettingsLogic.stream-gpu-priority-changed(on); }
+    }
+}
+
+component CameraSection inherits VerticalLayout {
+    PickerRow {
+        text: Tr.camera;
+        help: SettingsState.camera-found ? "" : Tr.camera-none;
+        options: SettingsState.cameras;
+        current <=> SettingsState.camera-index;
+        selected(i) => { SettingsLogic.camera-selected(i); }
+    }
+    PickerRow {
+        text: Tr.quality;
+        help: Tr.camera-quality-hint;
+        options: SettingsState.camera-qualities;
+        current <=> SettingsState.camera-quality-index;
+        selected(i) => { SettingsLogic.camera-quality-selected(i); }
+    }
+    SwitchRow {
         text: Tr.camera-mirror;
-        hint: Tr.camera-mirror-hint;
+        help: Tr.camera-mirror-hint;
         checked <=> SettingsState.camera-mirror;
         toggled(on) => { SettingsLogic.camera-mirror-changed(on); }
     }
-}
-
-component AudioPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-audio; lead: Tr.audio-lead; }
-    Setting {
-        label: Tr.audio-input-device;
-        Dropdown {
-            options: SettingsState.input-devices;
-            current <=> SettingsState.input-index;
-            selected(i) => { SettingsLogic.input-device-selected(i); }
-        }
-    }
-    Setting {
-        label: Tr.audio-output-device;
-        hint: Tr.audio-output-hint;
-        Dropdown {
-            options: SettingsState.output-devices;
-            current <=> SettingsState.output-index;
-            selected(i) => { SettingsLogic.output-device-selected(i); }
-        }
-    }
-    Setting {
-        label: Tr.audio-aec;
-        hint: Tr.audio-aec-hint;
-        Dropdown {
-            options: SettingsState.aec-modes;
-            current <=> SettingsState.aec-index;
-            selected(i) => { SettingsLogic.aec-selected(i); }
-        }
-        if SettingsState.aec-status != "" : Text {
-            text: SettingsState.aec-status;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-        // What Windows does to the other apps, and the one place it can
-        // be turned off (it goes away by itself once it is).
-        if SettingsState.aec-lowering : WarningNote {
-            text: Tr.aec-lowering;
-        }
-        if SettingsState.aec-lowering : HorizontalLayout {
-            Btn {
-                text: Tr.aec-lowering-fix;
-                clicked => { SettingsLogic.open-sound-settings(); }
-            }
-            Rectangle { }   // keep the button its natural width
-        }
-    }
-    Setting {
-        label: Tr.audio-transmission;
-        hint: SettingsState.transmission-index == 1
-            ? (SettingsState.ptt-bind == "" ? Tr.audio-ptt-unbound : Tr.audio-ptt-hint + " " + SettingsState.ptt-bind)
-            : Tr.audio-vad-hint;
-        Dropdown {
-            options: SettingsState.transmission-modes;
-            current <=> SettingsState.transmission-index;
-            selected(i) => { SettingsLogic.transmission-selected(i); }
-        }
-    }
-    Sep { }
-    SectionHeader { text: Tr.audio-input-header; }
-    Setting {
-        label: Tr.audio-capture-level;
-        GateMeter {
-            level: SettingsState.mic-level;
-            threshold: SettingsState.gate-threshold;
-        }
-    }
-    Setting {
-        label: Tr.audio-input-gain;
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            HSlider {
-                horizontal-stretch: 1;
-                minimum: 0.0; maximum: 2.0;
-                value <=> SettingsState.input-gain;
-                live-changed(v) => { SettingsLogic.input-gain-changed(v); }
-            }
-            Text {
-                width: 44px;
-                text: "\{Math.round(SettingsState.input-gain * 100)}%";
-                color: Theme.text-muted; font-size: Theme.font-sm;
-                vertical-alignment: center; horizontal-alignment: right;
-            }
-        }
-    }
-    Setting {
-        label: Tr.audio-input-sensitivity;
-        hint: Tr.audio-gate-hint;
-        HSlider {
-            minimum: 0.005; maximum: 0.10;
-            value <=> SettingsState.gate-threshold;
-            live-changed(v) => { SettingsLogic.gate-threshold-changed(v); }
-        }
-        Hint { text: SettingsState.sensitivity-line; }
-    }
-    HorizontalLayout {
-        spacing: Theme.gap-sm;
-        Btn {
-            text: SettingsState.testing-mic ? Tr.audio-stop-testing : Tr.audio-test-mic;
-            engaged: SettingsState.testing-mic;
-            clicked => { SettingsLogic.toggle-test-mic(); }
-        }
-        Hint {
-            text: SettingsState.test-hint;
-            color: SettingsState.testing-mic ? Theme.warning : Theme.text-muted;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-    }
-    Sep { }
-    SectionHeader { text: Tr.audio-output-header; }
-    VuMeter { level: SettingsState.out-level; }
-    Setting {
-        label: Tr.audio-master-volume;
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            HSlider {
-                horizontal-stretch: 1;
-                minimum: 0.0; maximum: 2.0;
-                value <=> SettingsState.output-gain;
-                live-changed(v) => { SettingsLogic.output-gain-changed(v); }
-            }
-            Text {
-                width: 44px;
-                text: "\{Math.round(SettingsState.output-gain * 100)}%";
-                color: Theme.text-muted; font-size: Theme.font-sm;
-                vertical-alignment: center; horizontal-alignment: right;
-            }
-        }
-    }
-    Rectangle { }
-}
-
-component KeyboardPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-keyboard; lead: Tr.keybinds-hint; }
-    // macOS without the Accessibility permission. The prompt comes
-    // from this button and from nowhere else.
-    if SettingsState.keybinds-need-access : VerticalLayout {
-        spacing: Theme.gap-sm;
-        WarningNote {
-            text: Tr.keybinds-access;
-        }
-        HorizontalLayout {
-            Btn {
-                text: Tr.keybinds-access-ask;
-                clicked => { SettingsLogic.ask-keybind-access(); }
-            }
-            Rectangle { }   // keep the button its natural width
-        }
-    }
+    GroupHeader { text: Tr.camera-preview-header; }
+    // What the others would see, mirrored as your own tile shows it when
+    // the mirror is on.
     VerticalLayout {
-        spacing: Theme.gap-xs;
-        for kb[i] in SettingsState.keybinds : Rectangle {
-            height: 44px;
-            border-radius: Theme.radius-md;
-            background: kb.recording ? Theme.bg-tertiary : transparent;
-            animate background { duration: 150ms; }
-            HorizontalLayout {
-                padding-left: Theme.gap-sm;
-                padding-right: Theme.gap-xs;
-                spacing: Theme.gap-sm;
-                Text {
-                    text: kb.action-label;
-                    color: Theme.text-primary;
-                    font-size: Theme.font-body;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
+        spacing: Theme.gap-md;
+        HorizontalLayout {
+            alignment: start;
+            frame := Rectangle {
+                width: 320px;
+                height: 180px;
+                border-radius: Theme.radius-md;
+                background: Theme.bar;
+                border-width: 1px;
+                border-color: Theme.rule;
+                clip: true;
+                if SettingsState.camera-has-preview : Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: SettingsState.camera-preview;
+                    image-fit: contain;
                 }
-                Btn {
-                    // 180 px, or the label's own width where a
-                    // translation needs more (P2-40).
-                    width: Math.max(180px, self.min-width);
-                    text: kb.recording ? Tr.keybind-press-combo
-                        : kb.bind == "" ? Tr.keybind-not-set : kb.bind;
-                    engaged: kb.recording;
-                    clicked => { SettingsLogic.record-keybind(i); }
+                if !SettingsState.camera-has-preview : Text {
+                    width: parent.width - 2 * Theme.margin;
+                    height: parent.height;
+                    text: SettingsState.camera-previewing ? Tr.camera-starting : Tr.camera-preview-hint;
+                    color: Theme.text-dim;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }
+        HorizontalLayout {
+            alignment: start;
+            Btn {
+                text: SettingsState.camera-previewing ? Tr.camera-preview-stop : Tr.camera-preview-start;
+                clicked => { SettingsLogic.camera-preview-toggle(); }
+            }
+        }
     }
-    Rectangle { }
+}
+
+component AudioSection inherits VerticalLayout {
+    GroupHeader { text: Tr.audio-devices-header; }
+    PickerRow {
+        text: Tr.audio-input-device;
+        options: SettingsState.input-devices;
+        current <=> SettingsState.input-index;
+        selected(i) => { SettingsLogic.input-device-selected(i); }
+    }
+    PickerRow {
+        text: Tr.audio-output-device;
+        help: Tr.audio-output-hint;
+        options: SettingsState.output-devices;
+        current <=> SettingsState.output-index;
+        selected(i) => { SettingsLogic.output-device-selected(i); }
+    }
+    PickerRow {
+        text: Tr.audio-aec;
+        help: Tr.audio-aec-hint;
+        options: SettingsState.aec-modes;
+        current <=> SettingsState.aec-index;
+        selected(i) => { SettingsLogic.aec-selected(i); }
+    }
+    if SettingsState.aec-status != "" : Told { text: SettingsState.aec-status; }
+    // What Windows does to the other apps, and the one place it can be
+    // turned off. It goes away by itself once it is.
+    if SettingsState.aec-lowering : HorizontalLayout {
+        padding-top: Theme.gap-md;
+        Warning {
+            icon: IconSet.TriangleAlert;
+            text: Tr.aec-lowering;
+            action: Tr.aec-lowering-fix;
+            clicked => { SettingsLogic.open-sound-settings(); }
+        }
+    }
+
+    GroupHeader { text: Tr.audio-input-header; }
+    PickerRow {
+        text: Tr.audio-transmission;
+        help: SettingsState.transmission-hint;
+        options: SettingsState.transmission-modes;
+        current <=> SettingsState.transmission-index;
+        selected(i) => { SettingsLogic.transmission-selected(i); }
+    }
+    SettingRow {
+        text: Tr.audio-capture-level;
+        control-width: Math.min(240px, self.width / 2);
+        LevelMeter {
+            level: SettingsState.mic-level;
+            // As the engine scales what it measures.
+            threshold: SettingsState.gate-threshold * 3;
+        }
+    }
+    SliderRow {
+        text: SettingsState.sensitivity-line;
+        help: Tr.audio-gate-hint;
+        minimum: 0.005;
+        maximum: 0.10;
+        value <=> SettingsState.gate-threshold;
+        moved(v) => { SettingsLogic.gate-threshold-changed(v); }
+    }
+    SliderRow {
+        text: Tr.audio-input-gain;
+        minimum: 0;
+        maximum: 2;
+        step: 0.05;
+        value <=> SettingsState.input-gain;
+        shown: "\{Math.round(SettingsState.input-gain * 100)}%";
+        moved(v) => { SettingsLogic.input-gain-changed(v); }
+    }
+    test := SettingRow {
+        text: SettingsState.test-hint;
+        stacked: self.width < 460px * Theme.scale;
+        control-width: 0px;
+        HorizontalLayout {
+            alignment: test.stacked ? start : end;
+            Btn {
+                text: SettingsState.testing-mic ? Tr.audio-stop-testing : Tr.audio-test-mic;
+                kind: SettingsState.testing-mic ? BtnKind.primary : BtnKind.normal;
+                clicked => { SettingsLogic.toggle-test-mic(); }
+            }
+        }
+    }
+
+    GroupHeader { text: Tr.audio-output-header; }
+    SettingRow {
+        text: Tr.audio-capture-level;
+        control-width: Math.min(240px, self.width / 2);
+        LevelMeter { level: SettingsState.out-level; }
+    }
+    SliderRow {
+        text: Tr.volume;
+        minimum: 0;
+        maximum: 2;
+        step: 0.05;
+        value <=> SettingsState.output-gain;
+        shown: "\{Math.round(SettingsState.output-gain * 100)}%";
+        moved(v) => { SettingsLogic.output-gain-changed(v); }
+    }
+}
+
+component KeyboardSection inherits VerticalLayout {
+    /// The row being recorded, to give it the keyboard back.
+    property <int> last: -1;
+    property <int> done: 0;
+    property <bool> capturing: SettingsState.capturing;
+    changed capturing => { if (!self.capturing) { self.done += 1; } }
+    // macOS without the Accessibility permission. The prompt comes from
+    // this button and from nowhere else.
+    if SettingsState.keybinds-need-access : HorizontalLayout {
+        padding-bottom: Theme.gap-md;
+        Warning {
+            icon: IconSet.TriangleAlert;
+            text: Tr.keybinds-access;
+            action: Tr.keybinds-access-ask;
+            clicked => { SettingsLogic.ask-keybind-access(); }
+        }
+    }
+    for kb[i] in SettingsState.keybinds : SettingRow {
+        text: kb.action-label;
+        control-width: 180px;
+        set := Btn {
+            property <int> done: root.done;
+            changed done => { if (root.last == i) { self.take-focus(); } }
+            text: kb.recording ? Tr.keybind-press-combo
+                : kb.bind == "" ? Tr.keybind-not-set : kb.bind;
+            name: kb.action-label;
+            description: self.text;
+            kind: kb.recording ? BtnKind.primary : BtnKind.normal;
+            clicked => {
+                root.last = i;
+                SettingsLogic.record-keybind(i);
+            }
+        }
+    }
 }
 
 /// The log's last lines, small and monospace, in a box of its own that
 /// scrolls. It follows the end as lines arrive, unless the reader has
-/// scrolled up to read; scrolling back to the bottom follows again.
+/// scrolled up to read; back at the bottom it follows again.
 component LogView inherits Rectangle {
     in property <string> text;
     in property <string> empty-text;
@@ -1394,12 +1082,16 @@ component LogView inherits Rectangle {
     height: 300px;
     border-radius: Theme.radius-md;
     border-width: 1px;
-    border-color: Theme.border;
-    background: Theme.surface;
-    clip: true;
+    border-color: Theme.edge;
+    background: Theme.bar;
 
     function to-end() {
         scroll.content-y = Math.min(0px, scroll.visible-height - scroll.content-height);
+    }
+    function by(dy: length) {
+        scroll.content-y = Math.clamp(scroll.content-y - dy,
+            Math.min(0px, scroll.visible-height - scroll.content-height), 0px);
+        root.follow = scroll.content-y <= scroll.visible-height - scroll.content-height + 4px;
     }
     init => { root.to-end(); }
     changed text => {
@@ -1407,162 +1099,123 @@ component LogView inherits Rectangle {
             root.to-end();
         }
     }
-
+    keys := FocusScope {
+        focus-on-click: false;
+        accessible-role: AccessibleRole.text;
+        accessible-label: Tr.debug-tail-label;
+        accessible-value: root.text;
+        focus-gained(reason) => {
+            if (reason == FocusReason.tab-navigation) { FocusRing.keyboard(); }
+            FocusRing.at(root.absolute-position.x, root.absolute-position.y, root.height);
+        }
+        key-pressed(ev) => {
+            if (ev.text == Key.UpArrow) { root.by(-40px); return accept; }
+            if (ev.text == Key.DownArrow) { root.by(40px); return accept; }
+            if (ev.text == Key.PageUp) { root.by(-scroll.visible-height); return accept; }
+            if (ev.text == Key.PageDown) { root.by(scroll.visible-height); return accept; }
+            if (ev.text == Key.Home) { root.by(-scroll.content-height); return accept; }
+            if (ev.text == Key.End) { root.by(scroll.content-height); return accept; }
+            reject
+        }
+    }
     scroll := ScrollView {
-        width: 100%;
-        height: 100%;
-        // A finger drags the text, as in the rest of Settings on a
-        // phone (ANDROID-SPEC.md D27).
-        mouse-drag-pan-enabled: State.touch-host;
-        // Wrap at the box's width rather than scroll sideways.
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        // A finger drags the text, as in the rest of the page.
+        mouse-drag-pan-enabled: Theme.touch;
+        horizontal-scrollbar-policy: always-off;
         content-width: self.visible-width;
         scrolled => {
             root.follow = self.content-y <= self.visible-height - self.content-height + 4px;
         }
         VerticalLayout {
-            padding: Theme.gap-sm;
+            padding: Theme.gap-md;
             Text {
                 text: root.text == "" ? root.empty-text : root.text;
-                color: root.text == "" ? Theme.text-muted : Theme.text-secondary;
-                font-family: "monospace";
-                font-size: Theme.font-xs;
+                color: Theme.text-dim;
+                font-family: root.text == "" ? "" : "monospace";
+                font-size: Theme.small;
                 wrap: word-wrap;
             }
         }
     }
+    Ring { on: keys.has-focus; }
 }
 
 /// For reporting a problem: how much is logged, the log's last lines,
-/// and a way to get it out — to the server's admin, or onto the
-/// clipboard to paste anywhere — or to empty it.
-component DebugPanel inherits VerticalLayout {
-    /// Clear log was pressed once: the next press clears. Lets go
-    /// after a few seconds.
-    property <bool> clear-armed: false;
-    Timer {
-        interval: 5s;
-        running: root.clear-armed;
-        triggered => { root.clear-armed = false; }
-    }
-    spacing: Theme.gap-lg;
-    // The panel exists only while its tab shows: read the log now; the
-    // settings timer reads it again every 2 s while it stays open.
+/// and ways to get it out — to the server's admin, or onto the clipboard
+/// — or to start it over.
+component DebugSection inherits VerticalLayout {
+    // The section exists only while it shows: read the log now; the host
+    // looks again while it stays open.
     init => { SettingsLogic.refresh-log(); }
-    PanelHeader { title: Tr.tab-debug; lead: Tr.debug-lead; }
-    Setting {
-        label: Tr.log-level;
-        hint: Tr.log-level-hint;
-        Dropdown {
-            options: SettingsState.log-levels;
-            current <=> SettingsState.log-level-index;
-            selected(i) => { SettingsLogic.log-level-selected(i); }
-        }
+    PickerRow {
+        text: Tr.log-level;
+        help: Tr.log-level-hint;
+        options: SettingsState.log-levels;
+        current <=> SettingsState.log-level-index;
+        selected(i) => { SettingsLogic.log-level-selected(i); }
     }
 
-    Sep { }
-    SectionHeader { text: Tr.debug-log-header; }
-    if !SettingsState.log-file-available : Hint { text: Tr.debug-no-log-file; }
+    GroupHeader { text: Tr.debug-log-header; }
+    if !SettingsState.log-file-available : Note { text: Tr.debug-no-log-file; }
     if SettingsState.log-file-available : VerticalLayout {
-        spacing: Theme.gap-sm;
-        // One row on a desktop; on a phone Send gets a row of its own,
-        // so three buttons never crowd a narrow screen.
-        if !State.touch-host : HorizontalLayout {
+        spacing: Theme.gap-md;
+        BtnFlow {
+            labels: [Tr.debug-send-log, Tr.debug-copy-log, Tr.debug-clear-log];
+            on: [SettingsState.connected, true, true];
+            picked(i) => {
+                if (i == 0) { SettingsLogic.send-log(); }
+                else if (i == 1) { SettingsLogic.copy-log(); }
+                else { SettingsLogic.clear-log(); }
+            }
+        }
+        if SettingsState.log-undo : Banner {
+            text: Tr.debug-cleared;
+            action: Tr.undo;
+            clicked => {
+                SettingsLogic.restore-log();
+                FocusRing.leaving();
+            }
+        }
+        if SettingsState.debug-status != "" : Told { text: SettingsState.debug-status; }
+        Note { text: Tr.debug-send-hint; }
+        VerticalLayout {
             spacing: Theme.gap-sm;
-            Btn {
-                text: Tr.debug-send-log;
-                accent: true;
-                enabled: SettingsState.connected;
-                clicked => { SettingsLogic.send-log(); }
+            Text {
+                text: Tr.debug-tail-label;
+                color: Theme.text;
+                font-size: Theme.body;
             }
-            Btn {
-                text: Tr.debug-copy-log;
-                clicked => { SettingsLogic.copy-log(); }
+            LogView {
+                text: SettingsState.log-tail;
+                empty-text: Tr.debug-tail-empty;
             }
-            Btn {
-                // Armed first, as Delete everything is: the log is
-                // gone at the second press (P3-47).
-                text: root.clear-armed ? Tr.debug-clear-log-confirm : Tr.debug-clear-log;
-                danger: root.clear-armed;
-                clicked => {
-                    if (root.clear-armed) {
-                        root.clear-armed = false;
-                        SettingsLogic.clear-log();
-                    } else {
-                        root.clear-armed = true;
-                    }
-                }
-            }
-            Rectangle { }   // keep the buttons their natural width
-        }
-        if State.touch-host : HorizontalLayout {
-            Btn {
-                text: Tr.debug-send-log;
-                accent: true;
-                enabled: SettingsState.connected;
-                clicked => { SettingsLogic.send-log(); }
-            }
-            Rectangle { }
-        }
-        if State.touch-host : HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Btn {
-                text: Tr.debug-copy-log;
-                clicked => { SettingsLogic.copy-log(); }
-            }
-            Btn {
-                // Armed first, as Delete everything is: the log is
-                // gone at the second press (P3-47).
-                text: root.clear-armed ? Tr.debug-clear-log-confirm : Tr.debug-clear-log;
-                danger: root.clear-armed;
-                clicked => {
-                    if (root.clear-armed) {
-                        root.clear-armed = false;
-                        SettingsLogic.clear-log();
-                    } else {
-                        root.clear-armed = true;
-                    }
-                }
-            }
-            Rectangle { }
-        }
-        Hint { text: Tr.debug-send-hint; }
-        if SettingsState.debug-status != "" : Text {
-            text: SettingsState.debug-status;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
+            Note { text: SettingsState.log-file-line; }
         }
     }
-    if SettingsState.log-file-available : Setting {
-        label: Tr.debug-tail-label;
-        hint: SettingsState.log-file-line;
-        LogView {
-            text: SettingsState.log-tail;
-            empty-text: Tr.debug-tail-empty;
-        }
-    }
-    Rectangle { }
 }
 
-component AboutPanel inherits VerticalLayout {
+component AboutSection inherits VerticalLayout {
     spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-about; }
+    padding-top: Theme.gap-sm;
     Text {
         text: SettingsState.about-head;
-        color: Theme.text-secondary;
-        font-size: Theme.font-body;
+        color: Theme.text;
+        font-size: Theme.body;
         wrap: word-wrap;
     }
     Text {
         text: SettingsState.about-tech;
-        color: Theme.text-secondary;
-        font-size: Theme.font-body;
+        color: Theme.text-dim;
+        font-size: Theme.body;
         wrap: word-wrap;
     }
     // Slint's royalty-free license asks for this widget in the About
-    // screen (Settings → Licenses has the license). It
-    // draws itself from the style's palette: the main window sets it
-    // dark.
+    // screen (Licenses has the license). It draws itself from the style's
+    // palette: the main window sets it dark.
     HorizontalLayout {
         alignment: start;
         AboutSlint {
@@ -1570,362 +1223,209 @@ component AboutPanel inherits VerticalLayout {
             height: self.min-height;
         }
     }
-    Rectangle { }
 }
 
+component CreditsSection inherits VerticalLayout {
+    GroupHeader { text: Tr.credits-super-testers; }
+    for name in SettingsState.credits-super : Text {
+        text: name;
+        color: Theme.strong;
+        font-size: Theme.large;
+        font-weight: Theme.bold;
+        horizontal-alignment: center;
+    }
+    GroupHeader { text: Tr.credits-beta-testers; }
+    VerticalLayout {
+        spacing: Theme.gap-xs;
+        for name in SettingsState.credits-testers : Text {
+            text: name;
+            color: Theme.text;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// ── Licenses ────────────────────────────────────────────────────────────
+
 /// A line of the licenses list: text that wraps, and the row exactly as
-/// tall as it (sized from the text itself — a layout here reports one
+/// tall as it (sized from the text itself: a layout here reports one
 /// line's height inside a ListView, and the rows overlapped).
 component LicenseLine inherits Rectangle {
     in property <string> text;
-    in property <color> tint: Theme.text-muted;
-    in property <length> indent: 32px;
+    in property <color> tint: Theme.text-faint;
+    in property <length> indent: Theme.gap-2xl;
     in property <length> above: 0px;
     in property <length> below: Theme.gap-sm;
-    in property <int> weight: 400;
+    in property <int> weight: Theme.regular;
     height: root.above + body.preferred-height + root.below;
     body := Text {
         x: root.indent;
         y: root.above;
-        // Clear of the scrollbar.
-        width: parent.width - root.indent - 14px;
+        width: parent.width - root.indent - Theme.gap-md;
         text: root.text;
         color: root.tint;
-        font-size: Theme.font-sm;
+        font-size: Theme.small;
         font-weight: root.weight;
         wrap: word-wrap;
     }
 }
 
-/// A component or a license group: tap to open or close its text.
-component LicenseEntry inherits Rectangle {
+/// A component or a license group: opens or closes its text.
+component LicenseEntry inherits Pressable {
     in property <LicenseRow> data;
-    height: Theme.gap-sm + name.preferred-height + 1px + detail.preferred-height + Theme.gap-sm;
+    name: root.data.text;
+    description: root.data.detail;
+    tab-stop: false;
+    accessible-expandable: true;
+    accessible-expanded: root.data.open;
+    height: Theme.gap-sm + name-text.preferred-height + detail.preferred-height + Theme.gap-sm;
     border-radius: Theme.radius-sm;
-    background: touch.has-hover ? Theme.hover : transparent;
-    IconDisplay {
-        x: Theme.gap-sm;
-        y: Theme.gap-sm + 3px;
-        icon: root.data.open ? IconSet.ChevronDown : IconSet.ChevronRight;
-        size: 16px;
-        stroke: Theme.text-muted;
-    }
-    name := Text {
-        x: 32px;
+    ring-corner: root.border-radius;
+    background: root.down ? Theme.pressed : root.hovered ? Theme.hover : transparent;
+    clicked => { SettingsLogic.license-toggled(root.data.entry); }
+    Glyph {
+        x: Theme.gap-xs;
         y: Theme.gap-sm;
-        width: parent.width - 32px - 14px;
+        height: name-text.preferred-height;
+        icon: root.data.open ? IconSet.ChevronDown : IconSet.ChevronRight;
+    }
+    name-text := Text {
+        x: Theme.gap-2xl;
+        y: Theme.gap-sm;
+        width: parent.width - self.x - Theme.gap-md;
         text: root.data.text;
-        color: Theme.text-primary;
-        font-size: Theme.font-body;
-        font-weight: 600;
+        color: Theme.text;
+        font-size: Theme.body;
+        font-weight: Theme.semibold;
         wrap: word-wrap;
     }
     detail := Text {
-        x: 32px;
-        y: name.y + name.preferred-height + 1px;
-        width: name.width;
+        x: Theme.gap-2xl;
+        y: name-text.y + name-text.preferred-height;
+        width: name-text.width;
         text: root.data.detail;
-        color: Theme.text-secondary;
-        font-size: Theme.font-sm;
+        color: Theme.text-dim;
+        font-size: Theme.small;
         wrap: word-wrap;
-    }
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { SettingsLogic.license-toggled(root.data.entry); }
     }
 }
 
-/// Licenses (1.2): what baucord is built on, each part with
-/// its license; a row opens to the full text. A list of its own, not
-/// the scrolling column: an open group is thousands of paragraphs.
-component LicensesView inherits VerticalLayout {
-    in property <length> pad;
-    vertical-stretch: 1;
-    padding: root.pad;
-    padding-bottom: 0;
-    spacing: Theme.gap-md;
-    HorizontalLayout {
-        VerticalLayout {
-            max-width: 560px;
-            horizontal-stretch: 100;
-            PanelHeader {
-                title: Tr.licenses-title;
-                lead: Tr.licenses-lead;
+/// What baucord is built on, each part with its license; a row opens to
+/// the full text. A list of its own, not the scrolling column: an open
+/// group is thousands of paragraphs. The ring walks the paragraphs too,
+/// which is how the keyboard reads them.
+component LicensesSection inherits VerticalLayout {
+    in property <string> lead;
+    padding-left: Theme.margin - Theme.gap-sm;
+    padding-top: Theme.margin;
+    spacing: Theme.gap-sm;
+    if root.lead != "" : HorizontalLayout {
+        padding-left: Theme.gap-sm;
+        padding-right: Theme.margin;
+        Lead { text: root.lead; }
+    }
+    list := RowList {
+        vertical-stretch: 1;
+        count: SettingsState.licenses.length;
+        name: SettingsState.licenses[self.current].text;
+        pos <=> rows.content-y;
+        view: rows.visible-height;
+        total: rows.content-height;
+        activated(i) => {
+            if (SettingsState.licenses[i].kind == 1) {
+                SettingsLogic.license-toggled(SettingsState.licenses[i].entry);
             }
         }
-        Rectangle { horizontal-stretch: 1; }
-    }
-    HorizontalLayout {
-        vertical-stretch: 1;
-        ListView {
-            max-width: 574px;
-            horizontal-stretch: 100;
-            mouse-drag-pan-enabled: State.touch-host;
-            for row in SettingsState.licenses : Rectangle {
+        rows := ListView {
+            accessible-role: none;
+            width: 100%;
+            height: 100%;
+            mouse-drag-pan-enabled: Theme.touch;
+            horizontal-scrollbar-policy: always-off;
+            for row[i] in SettingsState.licenses : cell-box := Rectangle {
+                property <bool> here: list.active && list.current == i;
+                property <length> at: self.here ? self.absolute-position.y : -1px;
+                changed at => {
+                    if (self.here) { list.reached(self.absolute-position.y, self.height); }
+                }
                 // Each kind is as tall as its own text says (fixed
                 // heights, which a layout passes through as they are).
                 height: cell.preferred-height;
                 cell := VerticalLayout {
+                    width: Math.min(parent.width - Theme.gap-md, 600px);
+                    x: 0;
                     if row.kind == 0 : LicenseLine {
                         text: row.text;
+                        tint: Theme.text-dim;
                         indent: Theme.gap-sm;
                         above: Theme.gap-md;
                         below: Theme.gap-xs;
-                        weight: 600;
+                        weight: Theme.semibold;
                     }
-                    if row.kind == 1 : LicenseEntry { data: row; }
+                    if row.kind == 1 : LicenseEntry {
+                        data: row;
+                        clicked => { list.current = i; }
+                    }
                     if row.kind == 2 : LicenseLine {
                         text: row.text;
-                        tint: Theme.text-secondary;
+                        tint: Theme.text-dim;
                         above: Theme.gap-xs;
                     }
                     if row.kind == 3 : LicenseLine { text: row.text; }
                 }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-    }
-}
-
-component CreditsPanel inherits VerticalLayout {
-    spacing: Theme.gap-lg;
-    PanelHeader { title: Tr.tab-credits; }
-    VerticalLayout {
-        spacing: 2px;
-        Text {
-            text: SettingsState.credits-super-heading;
-            color: Theme.text-secondary;
-            font-size: Theme.font-body;
-        }
-        for name in SettingsState.credits-super : Text {
-            text: name;
-            color: Theme.gold;
-            font-size: Theme.font-body;
-            font-weight: 700;
-        }
-    }
-    VerticalLayout {
-        spacing: 2px;
-        Text {
-            text: SettingsState.credits-beta-heading;
-            color: Theme.text-secondary;
-            font-size: Theme.font-body;
-        }
-        for name in SettingsState.credits-testers : Text {
-            text: name;
-            color: Theme.text-secondary;
-            font-size: Theme.font-body;
-        }
-    }
-    Rectangle { }
-}
-
-// ── The panel ───────────────────────────────────────────────────────────
-
-// The settings UI itself: nav, the tab panels, the button row, shown
-// as a page over `MainWindow` on every host (`State.settings-open`;
-// ANDROID-SPEC.md D22, D71).
-/// The section list: the wide layout's left column, the narrow
-/// layout's first page.
-component SettingsNav inherits VerticalLayout {
-    in property <int> tab;
-    in property <bool> narrow: false;
-    callback picked(int);
-    /// Narrow: the list's Reset to defaults row was tapped.
-    callback reset-asked();
-    padding: Theme.gap-md;
-    spacing: Theme.gap-xs;
-    // Indices are mirrored by `settingsui::TAB_*`. The narrow list
-    // highlights nothing: a row there opens its page.
-    NavItem { text: Tr.tab-profile;   icon: IconSet.UserRound;         tall: root.narrow; active: !root.narrow && root.tab == 0; clicked => { root.picked(0); } }
-    NavItem { text: Tr.tab-general;   icon: IconSet.SlidersHorizontal; tall: root.narrow; active: !root.narrow && root.tab == 1; clicked => { root.picked(1); } }
-    NavItem { text: Tr.tab-audio;     icon: IconSet.Volume2;           tall: root.narrow; active: !root.narrow && root.tab == 2; clicked => { root.picked(2); } }
-    if SettingsState.camera-supported : NavItem { text: Tr.tab-camera; icon: IconSet.Video; tall: root.narrow; active: !root.narrow && root.tab == 11; clicked => { root.picked(11); } }
-    NavItem { text: Tr.sounds-header; icon: IconSet.Bell;              tall: root.narrow; active: !root.narrow && root.tab == 3; clicked => { root.picked(3); } }
-    // Shortcuts need a keyboard the OS lets us watch: not on a phone.
-    if !State.touch-host : NavItem { text: Tr.tab-keyboard;  icon: IconSet.Keyboard; tall: root.narrow; active: !root.narrow && root.tab == 4; clicked => { root.picked(4); } }
-    // A phone watches streams and does not send one (1.4.0).
-    if !State.touch-host : NavItem { text: Tr.tab-stream;    icon: IconSet.MonitorUp; tall: root.narrow; active: !root.narrow && root.tab == 10; clicked => { root.picked(10); } }
-    NavItem { text: Tr.tab-servers;   icon: IconSet.Server;            tall: root.narrow; active: !root.narrow && root.tab == 5; clicked => { root.picked(5); } }
-    NavItem { text: Tr.tab-debug;     icon: IconSet.Bug;               tall: root.narrow; active: !root.narrow && root.tab == 8; clicked => { root.picked(8); } }
-    // Credits and About: their own group. The wide column puts it
-    // at the bottom; the phone's list keeps it under the rest, a group
-    // gap apart, instead of past a screen of empty space.
-    if !root.narrow : Rectangle { }
-    if root.narrow : Rectangle { height: Theme.gap-lg; }
-    NavItem { text: Tr.tab-credits;   icon: IconSet.Heart;             tall: root.narrow; active: !root.narrow && root.tab == 6; clicked => { root.picked(6); } }
-    NavItem { text: Tr.tab-about;     icon: IconSet.Info;              tall: root.narrow; active: !root.narrow && root.tab == 7; clicked => { root.picked(7); } }
-    NavItem { text: Tr.tab-licenses;  icon: IconSet.Scale;             tall: root.narrow; active: !root.narrow && root.tab == 9; clicked => { root.picked(9); } }
-    // Narrow: Reset to defaults ends the list, a group gap under the
-    // rest — the phone's footer has room for Close and Save and close
-    // only. The footer still asks first.
-    if root.narrow : Rectangle { height: Theme.gap-lg; }
-    if root.narrow : NavItem {
-        text: Tr.reset-defaults;
-        icon: IconSet.RotateCcw;
-        tall: true;
-        danger: true;
-        clicked => { root.reset-asked(); }
-    }
-    if root.narrow : Rectangle { }
-}
-
-/// A tab list (Settings', the admin panel's) that scrolls when the
-/// page is shorter than it — upright on an iPhone SE the phone's list
-/// is 584 px between a 52 px bar and the footer, 49 px too many; on its
-/// side a phone has 375 px for the wide column's 384 — and pans under a
-/// finger (ANDROID-SPEC.md D27). With room to spare it is the page's
-/// height, so a stretch in the list still pushes its last group down.
-component NavScroll inherits ScrollView {
-    mouse-drag-pan-enabled: State.touch-host;
-    // The list sits in a layout of this component's own: Slint sizes a
-    // scroll view's content from the layouts it finds where the scroll
-    // view is defined, and a list passed in from outside counted as
-    // nothing — it never scrolled.
-    VerticalLayout {
-        @children
-    }
-}
-
-/// The selected section, scrolling: the wide layout's right column,
-/// the narrow layout's second page.
-component SettingsContent inherits ScrollView {
-    in property <int> tab;
-    in property <length> pad: Theme.gap-xl;
-    vertical-stretch: 1;
-    // Fluent's ScrollView does not pan on a drag; on a phone a finger
-    // needs it to (ANDROID-SPEC.md D27).
-    mouse-drag-pan-enabled: State.touch-host;
-    VerticalLayout {
-        padding: root.pad;
-        // The scroll view makes this layout at least as tall as the
-        // page. Without `start`, a page taller than the form (a
-        // maximized window) shared the difference out among the
-        // form's rows, nobody asking for it more than the rest: a
-        // label hundreds of pixels above its field. The admin page's
-        // scroll view does the same.
-        alignment: start;
-        // Readable measure: the content column stops growing past
-        // ~560px on a wide window.
-        HorizontalLayout {
-            VerticalLayout {
-                max-width: 560px;
-                horizontal-stretch: 100;
-                if root.tab == 0 : ProfilePanel { }
-                if root.tab == 1 : GeneralPanel { }
-                if root.tab == 2 : AudioPanel { }
-                if root.tab == 3 : SoundsPanel { }
-                if root.tab == 4 : KeyboardPanel { }
-                if root.tab == 5 : ServersPanel { }
-                if root.tab == 6 : CreditsPanel { }
-                if root.tab == 7 : AboutPanel { }
-                if root.tab == 8 : DebugPanel { }
-                if root.tab == 10 : StreamPanel { }
-                if root.tab == 11 : CameraPanel { }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-    }
-}
-
-/// Reset to defaults · Save & close. Resetting erases the saved
-/// servers, the nickname and the picture, so it asks first, right here:
-/// the footer turns into the question (one place for the wide page
-/// and the phone's, no dialog on top of a dialog).
-component SettingsFooter inherits Rectangle {
-    /// Asking whether to reset: the footer is the question.
-    in-out property <bool> confirming: false;
-    /// Narrow: Reset to defaults is the section list's last row.
-    in property <bool> narrow: false;
-    height: footer.preferred-height;
-    background: Theme.bg-primary;
-    Rectangle { y: 0; height: 1px; width: 100%; background: Theme.border; }
-    footer := VerticalLayout {
-        padding: Theme.gap-md;
-        spacing: Theme.gap-sm;
-        if root.confirming : Text {
-            text: Tr.reset-confirm-body;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-        // Reset apart on the left, the two ways out together on the
-        // right: Close puts back what was changed, Save and close keeps
-        // it.
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            if !root.confirming && !root.narrow : Btn {
-                text: Tr.reset-defaults;
-                clicked => { root.confirming = true; }
-            }
-            Rectangle { }
-            if !root.confirming : Btn {
-                text: Tr.settings-close;
-                clicked => { SettingsLogic.discard-and-close(); }
-            }
-            if !root.confirming : Btn {
-                text: Tr.save-and-close;
-                accent: true;
-                clicked => { SettingsLogic.save-and-close(); }
-            }
-            if root.confirming : Btn {
-                text: Tr.cancel;
-                clicked => { root.confirming = false; }
-            }
-            if root.confirming : Btn {
-                text: Tr.reset-confirm;
-                danger: true;
-                clicked => {
-                    root.confirming = false;
-                    SettingsLogic.reset-defaults();
-                }
+                Ring { on: cell-box.here; inside: true; corner: Theme.radius-sm; }
             }
         }
     }
 }
 
+// ── The page ────────────────────────────────────────────────────────────
+
+/// Settings, inside whatever rectangle the window gives it.
 export component SettingsPanel inherits FocusScope {
+    // The page around it (main.slint) is Tab's stop, not this too.
     /// 0 profile, 1 general, 2 audio, 3 sounds, 4 keyboard, 5 servers,
-    /// 6 credits, 7 about, 8 debug, 9 open-source licenses, 10 stream,
-    /// 11 camera (numbered as added; the nav orders them). Mirrored by
-    /// `settingsui::TAB_*`.
+    /// 6 credits, 7 about, 8 debug, 9 licenses, 10 stream, 11 camera,
+    /// 12 appearance (numbered as added; the list orders them). Mirrored
+    /// by `settingsui::TAB_*`.
     in-out property <int> tab: 0;
     changed tab => { SettingsLogic.tab-shown(); }
-    /// The narrow layout (a phone held upright; ANDROID-SPEC.md D28):
-    /// the section list and the open section are two pages, as the
-    /// sidebar and the chat are in the main window.
+    /// One at a time: the section list, or the open section over it.
     in property <bool> narrow: false;
-    /// Narrow only: a section's page is showing, not the list.
     in-out property <bool> section-open: false;
     // The Audio section's meter and microphone run while it shows.
     changed section-open => { SettingsLogic.tab-shown(); }
+    /// As `PageShell`'s.
+    in property <bool> rail: false;
+    in property <bool> ends-window: true;
+    in property <bool> starts-window: true;
 
-    // Recording a keybind (the Keyboard tab's rows): the keys have to
-    // reach the capture handler below, so the panel takes the keyboard
-    // — whatever had it (a field, the page around the panel) would
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+
+    // Recording a keybind: the keys have to reach the capture handler
+    // below, so the page takes the keyboard — whatever had it would
     // otherwise see them first or not pass them in.
     property <bool> recording: SettingsState.capturing;
     changed recording => {
         if (self.recording) { root.focus(); }
     }
 
-    /// One step back: out of the footer's question, from a section to
-    /// the list (narrow), else out of Settings without keeping what
-    /// changed — the footer's Close; only Save and close keeps it. The
-    /// top bar's arrow, Escape and Android's Back.
+    public function take-focus() { shell.take-focus(); }
+
+    /// One step back: from a section to the list (narrow), else out of
+    /// Settings. The header's arrow, Escape and Android's Back.
     public function back() {
-        if (root.reset-asking) {
-            root.reset-asking = false;
-        } else if (root.narrow && root.section-open) {
+        if (root.narrow && root.section-open) {
             root.section-open = false;
         } else {
-            SettingsLogic.discard-and-close();
+            SettingsLogic.close();
         }
     }
 
-    // While a keybind is recording, swallow everything here —
-    // Escape cancels, Backspace clears, anything else is the new
-    // bind. Outside recording, keys flow normally.
+    // While a keybind is recording, swallow everything here — Escape
+    // cancels, Backspace clears, anything else is the new bind.
     capture-key-pressed(ev) => {
         if (!SettingsState.capturing) { return reject; }
         if (ev.text == Key.Escape) { SettingsLogic.capture-cancel(); return accept; }
@@ -1934,90 +1434,108 @@ export component SettingsPanel inherits FocusScope {
         accept
     }
 
-    // The footer's question (Reset to defaults?), shared by both
-    // layouts: narrow, the list's last row asks it.
-    property <bool> reset-asking: false;
-    if !root.narrow : HorizontalLayout {
-        width: 100%;
-        height: 100%;
-        Rectangle {
-            width: 188px;
-            background: Theme.surface;
-            NavScroll {
-                width: 100%;
-                height: 100%;
-                SettingsNav {
-                    tab: root.tab;
-                    picked(i) => { root.tab = i; }
-                }
-            }
-        }
-        // The rest of the window beside the nav: the section scrolls in
-        // all of it (its form keeps to its 560 px measure, at the left),
-        // and the footer is a bar across it with the ways out in the
-        // bottom-right corner (ANDROID-SPEC.md D75, amending D72's column).
-        VerticalLayout {
-            if root.tab != 9 : SettingsContent { tab: root.tab; }
-            if root.tab == 9 : LicensesView { pad: Theme.gap-xl; }
-            SettingsFooter { confirming <=> root.reset-asking; }
-        }
-    }
+    property <PageEntry> profile:    { id: 0, icon: IconSet.UserRound, text: Tr.tab-profile };
+    property <PageEntry> general:    { id: 1, icon: IconSet.SlidersHorizontal, text: Tr.tab-general };
+    property <PageEntry> appearance: { id: 12, icon: IconSet.Palette, text: Tr.tab-appearance };
+    property <PageEntry> audio:      { id: 2, icon: IconSet.Volume2, text: Tr.tab-audio };
+    property <PageEntry> camera:     { id: 11, icon: IconSet.Video, text: Tr.camera };
+    property <PageEntry> sounds:     { id: 3, icon: IconSet.Bell, text: Tr.tab-sounds };
+    property <PageEntry> keyboard:   { id: 4, icon: IconSet.Keyboard, text: Tr.tab-keyboard };
+    property <PageEntry> stream:     { id: 10, icon: IconSet.MonitorUp, text: Tr.tab-stream };
+    property <PageEntry> servers:    { id: 5, icon: IconSet.Server, text: Tr.tab-servers };
+    property <PageEntry> debug:      { id: 8, icon: IconSet.Bug, text: Tr.tab-debug };
+    property <PageEntry> credits:    { id: 6, icon: IconSet.Heart, text: Tr.tab-credits, group: Tr.about-header };
+    property <PageEntry> about:      { id: 7, icon: IconSet.Info, text: Tr.tab-about };
+    property <PageEntry> licenses:   { id: 9, icon: IconSet.Scale, text: Tr.tab-licenses };
+    property <PageEntry> reset:      { id: -1, icon: IconSet.RotateCcw, text: Tr.reset-defaults, apart: true, negative: true };
+    // Shortcuts need a keyboard the system lets us watch, and a phone
+    // watches streams but sends none.
+    property <[PageEntry]> desk: SettingsState.camera-supported
+        ? [root.profile, root.general, root.appearance, root.audio, root.camera, root.sounds, root.keyboard,
+            root.stream, root.servers, root.debug, root.credits, root.about, root.licenses, root.reset]
+        : [root.profile, root.general, root.appearance, root.audio, root.sounds, root.keyboard,
+            root.stream, root.servers, root.debug, root.credits, root.about, root.licenses, root.reset];
+    property <[PageEntry]> phone: SettingsState.camera-supported
+        ? [root.profile, root.general, root.appearance, root.audio, root.camera, root.sounds,
+            root.servers, root.debug, root.credits, root.about, root.licenses, root.reset]
+        : [root.profile, root.general, root.appearance, root.audio, root.sounds,
+            root.servers, root.debug, root.credits, root.about, root.licenses, root.reset];
 
-    if root.narrow : VerticalLayout {
+    shell := PageShell {
         width: 100%;
         height: 100%;
-        // The way back, and where you are.
-        Rectangle {
-            height: 52px;
-            background: Theme.surface;
-            HorizontalLayout {
-                padding-left: Theme.gap-sm;
-                padding-right: Theme.gap-md;
-                spacing: Theme.gap-xs;
-                Rectangle {
-                    width: 40px;
-                    IconBtn {
-                        size: 40px;
-                        icon-size: 20px;
-                        icon: IconSet.ArrowLeft;
-                        idle-color: Theme.text-primary;
-                        clicked => { root.back(); }
-                    }
-                }
-                Text {
-                    text: Tr.settings-title;
-                    color: Theme.text-primary;
-                    font-size: Theme.font-md;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
+        name: Tr.settings;
+        entries: State.touch-host ? root.phone : root.desk;
+        chosen: root.tab;
+        narrow: root.narrow;
+        section-open: root.section-open;
+        rail: root.rail;
+        ends-window: root.ends-window;
+        starts-window: root.starts-window;
+        title: root.tab == 0 ? Tr.tab-profile
+            : root.tab == 1 ? Tr.tab-general
+            : root.tab == 2 ? Tr.tab-audio
+            : root.tab == 3 ? Tr.tab-sounds
+            : root.tab == 4 ? Tr.tab-keyboard
+            : root.tab == 5 ? Tr.tab-servers
+            : root.tab == 6 ? Tr.tab-credits
+            : root.tab == 7 ? Tr.tab-about
+            : root.tab == 8 ? Tr.tab-debug
+            : root.tab == 9 ? Tr.licenses-title
+            : root.tab == 10 ? Tr.tab-stream
+            : root.tab == 11 ? Tr.camera
+            : Tr.tab-appearance;
+        lead: root.tab == 0 ? Tr.profile-lead
+            : root.tab == 1 ? Tr.general-lead
+            : root.tab == 2 ? Tr.audio-lead
+            : root.tab == 3 ? Tr.sounds-lead
+            : root.tab == 4 ? Tr.keybinds-hint
+            : root.tab == 5 ? Tr.servers-lead
+            : root.tab == 8 ? Tr.debug-lead
+            : root.tab == 9 ? Tr.licenses-lead
+            : root.tab == 10 ? Tr.stream-lead
+            : root.tab == 11 ? Tr.camera-lead
+            : root.tab == 12 ? Tr.appearance-lead
+            : "";
+        picked(id) => {
+            if (id < 0) {
+                SettingsLogic.reset-asked();
+            } else {
+                root.tab = id;
+                root.section-open = true;
             }
         }
-        if !root.section-open : NavScroll {
-            vertical-stretch: 1;
-            SettingsNav {
-                narrow: true;
-                tab: root.tab;
-                picked(i) => {
-                    root.tab = i;
-                    root.section-open = true;
-                }
-                reset-asked => { root.reset-asking = true; }
-            }
+        back => { root.back(); }
+    }
+    if shell.content-shown && root.tab == 9 : LicensesSection {
+        x: shell.content-x;
+        y: shell.content-y;
+        width: shell.content-width;
+        height: shell.content-height;
+        lead: shell.lead-under;
+    }
+    if shell.content-shown && root.tab != 9 : PageScroll {
+        x: shell.content-x;
+        y: shell.content-y;
+        width: shell.content-width;
+        height: shell.content-height;
+        property <int> tab: root.tab;
+        changed tab => { self.content-y = 0px; }
+        if shell.lead-under != "" : HorizontalLayout {
+            padding-bottom: Theme.gap-sm;
+            Lead { text: shell.lead-under; }
         }
-        if root.section-open && root.tab != 9 : SettingsContent {
-            tab: root.tab;
-            pad: Theme.gap-lg;
-        }
-        if root.section-open && root.tab == 9 : LicensesView { pad: Theme.gap-lg; }
-        SettingsFooter {
-            narrow: true;
-            confirming <=> root.reset-asking;
-        }
+        if root.tab == 0 : ProfileSection { }
+        if root.tab == 1 : GeneralSection { }
+        if root.tab == 2 : AudioSection { }
+        if root.tab == 3 : SoundsSection { }
+        if root.tab == 4 : KeyboardSection { }
+        if root.tab == 5 : ServersSection { }
+        if root.tab == 6 : CreditsSection { }
+        if root.tab == 7 : AboutSection { }
+        if root.tab == 8 : DebugSection { }
+        if root.tab == 10 : StreamSection { }
+        if root.tab == 11 : CameraSection { }
+        if root.tab == 12 : AppearanceSection { }
     }
 }
-
-// Shared with the admin panel (admin.slint).
-export { NavItem, NavScroll, PanelHeader }

@@ -290,9 +290,6 @@ mod tests {
         assert!(stage.current_gain() < 1.0);
         stage.reset();
         // `reset` assigns the literal 1.0; nothing is computed.
-        #[expect(clippy::float_cmp)]
-        {
-            assert_eq!(stage.current_gain(), 1.0);
-        }
+        assert_eq!(stage.current_gain(), 1.0);
     }
 }

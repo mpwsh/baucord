@@ -7,7 +7,7 @@
 //! `transport/jitter_buffer.rs` or the Opus settings.
 //!
 //! - `resampler`: one 10 ms device chunk through the sinc resampler, the
-//!   input (44.1 kHz → 48 kHz) and output (48 kHz → 44.1 kHz) builds
+//!   input (44.1 kHz → 48 kHz) and output (48 kHz → 44.1 kHz) ones
 //!   `input.rs` and `output.rs` use for a non-48 kHz device.
 //! - `jitter_buffer`: one 20 ms tick of the output worker — a packet per
 //!   speaking peer pushed, one frame pulled and mixed — for one and for
@@ -17,12 +17,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio::resampler::{build_input_resampler, build_output_resampler, frames_for_ms};
+use audio::resampler::{frames_for_ms, Chunk, Resampler};
 use audio::transport::jitter_buffer::{AdaptiveJitterBuffer, PeerTable};
 use audio::{AudioPacket, FRAME_SIZE};
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use criterion::{criterion_group, criterion_main, Criterion};
-use rubato::Resampler;
 
 /// A 10 ms mono chunk of a 440 Hz tone at `rate`.
 fn tone(rate: u32, frames: usize) -> Vec<f32> {
@@ -39,34 +37,28 @@ fn resampler(c: &mut Criterion) {
 
     // Input path: a 44.1 kHz device callback's worth of frames to 48 kHz.
     let chunk = frames_for_ms(44_100, 10);
-    let mut r = build_input_resampler(44_100, chunk, 1).expect("input resampler");
-    let input = vec![tone(44_100, r.input_frames_next())];
-    let mut output = vec![vec![0.0f32; r.output_frames_max()]];
+    let mut r = Resampler::<1>::new(44_100, 48_000, Chunk::Input(chunk)).expect("input resampler");
+    let input = tone(44_100, chunk);
+    let mut output = Vec::with_capacity(r.output_frames_max());
     group.bench_function("input_44100_to_48k_10ms", |b| {
         b.iter(|| {
-            let n = r.input_frames_next();
-            let expected = r.output_frames_next();
-            let ia = SequentialSliceOfVecs::new(&input, 1, n).expect("input adapter");
-            let mut oa =
-                SequentialSliceOfVecs::new_mut(&mut output, 1, expected).expect("output adapter");
-            let (_, out_len) = r.process_into_buffer(&ia, &mut oa, None).expect("resample");
-            black_box(out_len)
+            output.clear();
+            r.push(&input, &mut output).expect("resample");
+            black_box(output.len())
         });
     });
 
-    // Output path: 48 kHz mix down to a 44.1 kHz device, 10 ms of device
-    // frames per call.
-    let mut r = build_output_resampler(44_100, chunk, 1).expect("output resampler");
-    let input = vec![tone(48_000, r.input_frames_max())];
-    let mut output = vec![vec![0.0f32; chunk]];
+    // Output path: 48 kHz mix down to a 44.1 kHz device, one 10 ms hop
+    // per call.
+    let mut r =
+        Resampler::<1>::new(48_000, 44_100, Chunk::Output(chunk)).expect("output resampler");
+    let input = tone(48_000, 480);
+    let mut output = Vec::with_capacity(2 * r.output_frames_max());
     group.bench_function("output_48k_to_44100_10ms", |b| {
         b.iter(|| {
-            let n = r.input_frames_next();
-            let ia = SequentialSliceOfVecs::new(&input, 1, n).expect("input adapter");
-            let mut oa =
-                SequentialSliceOfVecs::new_mut(&mut output, 1, chunk).expect("output adapter");
-            let (_, out_len) = r.process_into_buffer(&ia, &mut oa, None).expect("resample");
-            black_box(out_len)
+            output.clear();
+            r.push(&input, &mut output).expect("resample");
+            black_box(output.len())
         });
     });
 

@@ -77,8 +77,7 @@ impl AppState {
     pub(super) fn alert_direct_message(&mut self, from: client::UserId, sender: &str, text: &str) {
         // A burst from one person sounds once: the next alert within
         // 10 s of the last one that sounded is posted (and shown)
-        // silently — each DM of a burst rang and bannered (review
-        // 2026-10, P3-15).
+        // silently — each DM of a burst rang and bannered.
         let recent = self
             .session
             .dm_sounded
@@ -94,7 +93,7 @@ impl AppState {
         let notice = Notice {
             kind: NoticeKind::Message,
             key: dm_key(&from),
-            channel: t!("notif-channel-messages"),
+            channel: t!("messages"),
             title: sender.to_string(),
             body: preview(text),
             open_dm: Some(hex(&from)),
@@ -122,7 +121,7 @@ impl AppState {
             Notice {
                 kind: NoticeKind::Message,
                 key: "mention".to_string(),
-                channel: t!("notif-channel-messages"),
+                channel: t!("messages"),
                 title: sender.to_string(),
                 body: preview(text),
                 open_dm: None,
@@ -166,7 +165,7 @@ impl AppState {
             kind: NoticeKind::Activity,
             key: JOIN_KEY.to_string(),
             channel: t!("notif-channel-activity"),
-            title: t!("notif-first-join-title", "name" => name, "channel" => channel.as_str()),
+            title: t!("chat-user-joined-channel", "name" => name, "channel" => channel.as_str()),
             body: t!("notif-first-join-text", "server" => self.server_name.as_str()),
             open_dm: None,
             sound: true,
@@ -235,31 +234,17 @@ impl AppState {
             return;
         };
         // No session yet (the tap started the app): opened when one is
-        // up, `open_pending_notice` (P3-37).
+        // up, `open_pending_notice`.
         if !self.connected {
             self.pending_notice_dm = Some(dm.to_string());
             return;
         }
-        // The conversation may be gone from the list (a reconnect clears
-        // it, a close hides it): its name from the record, else from
-        // whoever is online with that id.
-        let name = self
-            .session
-            .chat
-            .dm_meta
-            .get(&user)
-            .map(|m| m.name.clone())
-            .filter(|n| !n.is_empty())
-            .or_else(|| {
-                self.session_of(&user)
-                    .map(|client| self.username_of(client))
-            })
-            .unwrap_or_default();
+        let name = self.dm_name(&user);
         // A page over the chat goes first: the conversation used to
         // open hidden under Settings, the admin panel or a stream, and
-        // the next Back ended the app (review 2026-10, P3-19). Settings
+        // the next Back ended the app. Settings
         // closes as its Close does.
-        crate::settingsui::close_if_open(self);
+        crate::settingsui::close(self);
         crate::adminui::close(self);
         crate::viewers::close_gallery(self);
         if let Some(id) = self.page_viewer_id() {

@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::messages::{BlobId, ClientId, UserId};
-use crate::permissions::RoleId;
+use crate::permissions::{self, RoleId};
 
 /// What a restriction takes away (spec §4.2). The discriminants are the
 /// database encoding; never renumber.
@@ -29,6 +29,21 @@ pub enum RestrictionKind {
 }
 
 impl RestrictionKind {
+    /// What setting or lifting one takes: any one of these bits. The
+    /// server decides by it and the app offers by it. A `Server` one is
+    /// a ban, whichever command names it: a role that may restrict and
+    /// not ban must not lift one.
+    #[must_use]
+    pub const fn permission(self) -> u64 {
+        match self {
+            Self::Server => permissions::BAN,
+            Self::Voice => permissions::MUTE | permissions::RESTRICT,
+            Self::GeneralText | Self::Dm | Self::Upload | Self::Share | Self::Profile => {
+                permissions::RESTRICT
+            }
+        }
+    }
+
     /// The kind the database stores as `value`; `None` for a discriminant
     /// this build does not know.
     #[must_use]
@@ -126,7 +141,7 @@ pub enum AdminCommand {
         target: AdminTarget,
         roles: Vec<RoleId>,
     },
-    /// Add a restriction (needs `RESTRICT`, or `MUTE` for `voice`).
+    /// Add a restriction ([`RestrictionKind::permission`]).
     /// `duration_secs: None` = until lifted. `/mute` is this with
     /// `voice` or `text`.
     Restrict {
@@ -135,8 +150,8 @@ pub enum AdminCommand {
         duration_secs: Option<u64>,
         reason: String,
     },
-    /// Remove a restriction by id (needs `RESTRICT`, or `MUTE` for a
-    /// `voice` one).
+    /// Remove a restriction by id ([`RestrictionKind::permission`]: a ban
+    /// takes `BAN`).
     Lift { restriction_id: u64 },
     /// Remove every restriction of `kind` on a user (`/unmute`). Same
     /// permission as `Restrict`.

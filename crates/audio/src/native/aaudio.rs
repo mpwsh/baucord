@@ -22,7 +22,7 @@
 //! or two of latency; it is the path calls take. With the session, the
 //! canceller is also created on it explicitly and read back
 //! ([`super::android::attach_echo_canceller`]), so the verdict says what
-//! the phone did (`AEC-SPEC.md` §9.3, `ANDROID-SPEC.md` D46).
+//! the phone did (`AEC-SPEC.md` §9, `ANDROID-SPEC.md` D46).
 //!
 //! The data callbacks run on `AAudio`'s real-time thread: no locks, no
 //! allocation, no logging there. Their state reaches them through a

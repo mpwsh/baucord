@@ -1,110 +1,160 @@
-// theme.slint — the "workbench" palette as design tokens.
+// theme.slint — every colour, size and duration the app draws with.
 //
-// Same hues the FLTK build shipped (layered dark greys + cobalt accent,
-// Slack-adjacent, no purple), promoted from per-widget constants to one
-// global every component reads. New in the Slint skin: a radius scale
-// (flat but curved) and an 8px spacing scale.
-//
-// | name      | hex       | role                 |
-// |-----------|-----------|----------------------|
-// | graphite  | #1A1D21   | ground               |
-// | gunmetal  | #222529   | raised panels        |
-// | fog       | #D1D2D3   | primary text         |
-// | steel     | #ABADB0   | secondary text       |
-// | ash       | #929598   | muted text (4.5:1 on every surface) |
-// | cobalt    | #1264A3   | accent fills         |
-// | sky       | #4A9AE0   | accent as text: names, links (4.5:1+) |
-// | green     | #2BAC76   | positive / speaking  |
-// | amber     | #ECB22E   | caution              |
-// | raspberry | #E01E5A   | errors / live        |
+// Tokens are named by role. A component reads tokens and holds no
+// colour, size or duration of its own, so Theme and Highlight repaint
+// the app with no component code. Every text pair here is at least
+// 4.5:1 and every edge or ring at least 3:1 on the grounds it is used
+// on; `scripts/contrast.py` measures them from this file.
+
+/// Settings → Appearance → Theme: the grounds and the text.
+export enum ThemeName { graphite, black }
+
+/// Settings → Appearance → Highlight: the one tone that says selected,
+/// primary, focused, unread. `own` is the theme's, with no hue. A new
+/// preset stays clear of green, amber and red, which mean something.
+export enum HighlightName { own, cobalt, violet, cyan }
 
 export global Theme {
-    // ── Backgrounds ────────────────────────────────────────────────
-    out property <brush> bg-primary:   #1A1D21;
-    out property <brush> bg-secondary: #222529;
-    out property <brush> bg-tertiary:  #2B2E33;
-    out property <brush> surface:      #15171A;
-    out property <brush> hover:        #272A2F;
-    out property <brush> subtle:       #303338;
-    out property <brush> border:       #3A3D42;
-    // 1.5: the chat beside Channel view or the channel list, a step
-    // lighter than the ground so its edge reads; the strip at that
-    // edge and its grip; a conversation's bubbles (ours in a dark
-    // cobalt, fog on it 6.0:1; theirs the tertiary panel).
-    out property <brush> bg-panel:     #26292E;
-    out property <brush> grip:         #6B6E73;
-    out property <brush> bubble-own:   #164E7A;
-    out property <color> bubble-own-meta: #A9C9E6;
-    // What a dialog dims the window with (`Modal` in widgets.slint).
-    out property <brush> scrim:        #000000AA;
+    // ── Inputs, set by the host on every window ────────────────────
+    in-out property <ThemeName> theme: ThemeName.graphite;
+    in-out property <HighlightName> highlight-name: HighlightName.own;
+    /// Phone density: sizes for a finger.
+    in-out property <bool> touch: false;
+    /// The "Text size" setting.
+    in-out property <float> scale: 1.0;
+    /// 0 when the system asks for reduced motion.
+    in-out property <float> motion: 1.0;
+
+    property <bool> black: self.theme == ThemeName.black;
+    property <bool> own: self.highlight-name == HighlightName.own;
+
+    // ── Grounds ────────────────────────────────────────────────────
+    /// Window, panes, lists.
+    out property <color> ground:  self.black ? #000000 : #1A1D21;
+    /// Title strip, tab bar, the stream window's bar.
+    out property <color> bar:     self.black ? #0C0C0C : #15171A;
+    /// Fields, cards, menus, dialogs, sheets.
+    out property <color> surface: self.black ? #161616 : #222529;
+    /// Normal buttons, call controls.
+    out property <color> raised:  self.black ? #262626 : #2B2E33;
+    out property <color> pressed: self.black ? #3A3A3A : #3A3D42;
+    out property <color> hover:   #FFFFFF14;
+    /// Lines that decorate: a group's rule, a card's edge.
+    out property <color> rule:    self.black ? #2A2A2A : #33363B;
+    /// Lines that mean something: a field, a track, a switch that is off.
+    out property <color> edge:    self.black ? #6E6E6E : #7A7D82;
+    /// What a dialog dims the window with.
+    out property <color> scrim:   #000000AA;
 
     // ── Text ───────────────────────────────────────────────────────
-    out property <color> text-primary:   #D1D2D3;
-    out property <color> text-secondary: #ABADB0;
-    // Measured, not eyeballed: 5.6:1 on graphite, 5.1:1 on gunmetal,
-    // 4.5:1 on the tertiary panels — the old #808386 fell short of
-    // AA on all three at the 11–12 px it is used at.
-    out property <color> text-muted:     #929598;
-    out property <color> mono-text:      #86AA90;
-    out property <color> on-accent:      #FFFFFF;
+    out property <color> strong:     #FFFFFF;
+    out property <color> text:       self.black ? #FFFFFF : #D1D2D3;
+    out property <color> text-dim:   self.black ? #A6A8AB : #ABADB0;
+    /// Timestamps, hints, placeholders.
+    out property <color> text-faint: self.black ? #8C8C8C : #929598;
+    out property <color> code:       #86AA90;
 
-    // ── Accents & status ───────────────────────────────────────────
-    out property <color> accent:       #1264A3;   // fills: buttons, selection
-    out property <color> accent-hover: #0E5082;
-    // Cobalt is a fill, not a text color: 2.7:1 on graphite. This is
-    // the same hue lifted until names and links read (5.6:1).
-    out property <color> accent-text:  #4A9AE0;
-    out property <color> success:      #2BAC76;
-    out property <color> warning:      #ECB22E;
-    out property <color> gold:         #ECB22E;   // honors (credits super-testers) — amber hue, celebratory role
-    out property <color> admin:        #2BAC76;   // the admin marker (shield, label, button): green, not gold
-    out property <color> danger:       #E01E5A;
-    // Raspberry is a fill too: 2.9:1 on the tertiary panels. The same
-    // hue lifted until a destructive menu entry reads (5.0:1).
-    out property <color> danger-text:  #FF6B8E;
-    out property <color> meter:        #ABADB0;
+    // ── Highlight ──────────────────────────────────────────────────
+    /// Primary button, unread count, a switch that is on.
+    out property <color> highlight:
+        self.highlight-name == HighlightName.cobalt ? #1264A3
+        : self.highlight-name == HighlightName.violet ? #6B4FC4
+        : self.highlight-name == HighlightName.cyan ? #0E7480
+        : self.black ? #EDEDED : #D7D8DA;
+    /// Words and icons on that fill.
+    out property <color> on-highlight: self.own ? self.ground : #FFFFFF;
+    /// The selected label, links, the focus ring.
+    out property <color> highlight-text:
+        self.highlight-name == HighlightName.cobalt ? (self.black ? #58A6E8 : #5AA5E6)
+        : self.highlight-name == HighlightName.violet ? #A99BF0
+        : self.highlight-name == HighlightName.cyan ? #4FB9C9
+        : #FFFFFF;
+    /// The chosen row's ground.
+    out property <color> highlight-soft:
+        self.own ? #FFFFFF1F : self.highlight.with-alpha(0.34);
+    /// Our own bubble in a conversation.
+    out property <color> bubble-own: self.own ? self.raised : self.highlight.with-alpha(0.34);
 
-    // ── Row tints (sidebar) ────────────────────────────────────────
-    out property <brush> row-muted-tint:  #2E1C23;
-    out property <brush> row-volume-tint: #1C232D;
+    // ── Status: one meaning each, in every theme and highlight ─────
+    out property <color> live:        #2BAC76;
+    out property <color> caution:     #ECB22E;
+    out property <color> danger:      #FF6B8E;
+    out property <color> danger-fill: #D61C55;
+    out property <color> on-danger:   #FFFFFF;
+    out property <color> danger-soft: self.danger-fill.with-alpha(0.28);
 
-    // ── Radii — "flat but curved" ──────────────────────────────────
-    out property <length> radius-lg: 14px;  // cards, panels, popovers
-    out property <length> radius-md: 10px;  // buttons, inputs, rows
-    out property <length> radius-sm: 6px;   // chips, badges
+    // ── Type ───────────────────────────────────────────────────────
+    out property <int> regular: 400;
+    out property <int> semibold: 600;
+    out property <int> bold: 700;
+    /// Whole pixels, so glyphs stay crisp.
+    pure function step(desktop: float, phone: float) -> length {
+        return Math.round((self.touch ? phone : desktop) * self.scale) * 1px;
+    }
+    /// Timestamps, counts, hints.
+    out property <length> small:   self.step(12, 13);
+    out property <length> body:    self.step(14, 16);
+    out property <length> message: self.step(15, 16);
+    out property <length> large:   self.step(16, 18);
+    out property <length> title:   self.step(18, 22);
 
-    // ── Spacing scale ──────────────────────────────────────────────
+    // ── Space ──────────────────────────────────────────────────────
     out property <length> gap-xs: 4px;
     out property <length> gap-sm: 8px;
     out property <length> gap-md: 12px;
     out property <length> gap-lg: 16px;
     out property <length> gap-xl: 24px;
+    out property <length> gap-2xl: 32px;
+    /// Between a page's edge and what is on it.
+    out property <length> margin: 16px;
+
+    // ── Shape ──────────────────────────────────────────────────────
+    out property <length> radius-sm: 6px;    // small marks
+    out property <length> radius-md: 10px;   // controls, cards, rows
+    out property <length> radius-lg: 16px;   // dialogs, sheets
+    out property <length> radius-btn: self.touch ? 14px : 10px;
+    /// A picture's corner, as a part of its side.
+    out property <float> avatar-corner: 0.28;
+
+    // ── Size ───────────────────────────────────────────────────────
+    // Heights grow with the text, so a larger setting never clips.
+    out property <length> header-h:  self.touch
+        ? Math.max(56px, Math.ceil((self.title + self.small) * 1.36 / 1px) * 1px + 8px)
+        : Math.max(44px, self.large + 24px);
+    out property <length> call-h:    self.touch ? 56px : 52px;
+    out property <length> row-h:     Math.max(self.touch ? 56px : 40px, self.body + 20px);
+    out property <length> row2-h:    Math.max(self.touch ? 64px : 52px, self.body + self.small + 24px);
+    out property <length> control-h: Math.max(self.touch ? 48px : 34px, self.body + 16px);
+    /// The least a pointer or a finger can be asked to hit.
+    out property <length> target:    self.touch ? 44px : 24px;
+    out property <length> rail-w:    56px;
+    out property <length> side-w:    288px;
+    out property <length> icon-sm: 14px;
+    out property <length> icon-md: 18px;
+    out property <length> icon-lg: 22px;
+    /// Icon strokes, by the weight of the words beside them.
+    out property <float> stroke-regular: 1.5;
+    out property <float> stroke-strong: 2;
+    out property <length> ring-w: 2px;
+    /// The ring sits outside its control, with ground between: against
+    /// the control's own fill it would not reach 3:1.
+    out property <length> ring-gap: 2px;
+
+    // ── Depth: only for what floats, and a button's lift ───────────
+    out property <color>  shadow: #00000080;
+    out property <length> shadow-blur: 24px;
+    out property <length> shadow-y: 8px;
+    out property <color>  lift: #00000066;
+    out property <length> lift-blur: 2px;
+    out property <length> lift-y: 1px;
+
+    // ── Motion: every one ends by itself ───────────────────────────
+    out property <duration> quick: 150ms * self.motion;
+    out property <duration> slide: 250ms * self.motion;
+    /// A meter's glide between two readings: data, not decoration.
+    out property <duration> meter: 80ms;
 
     // ── Chat grid ──────────────────────────────────────────────────
-    // The gutter holds a 36 px picture with gap-sm each side; header
-    // lines are one text line tall.
     out property <length> chat-gutter: 52px;
-    out property <length> chat-header: 20px;
-
-    // ── Type scale ─────────────────────────────────────────────────
-    // 11 px is the floor: counts, timestamps and hints sit there, body
-    // one step up. (10/11 read as noise at typical desktop DPI.)
-    // `scale` is the "Text size" setting; the host sets it on every
-    // window's Theme (globals are per window instance). Rounded to
-    // whole pixels so glyphs stay crisp.
-    in-out property <float> scale: 1.0;
-    out property <length> font-xs:    Math.round(11 * scale) * 1px;
-    out property <length> font-sm:    Math.round(12 * scale) * 1px;
-    out property <length> font-body:  Math.round(13 * scale) * 1px;
-    out property <length> font-md:    Math.round(14 * scale) * 1px;
-    // What a chat message reads in (1.5: a step over the UI's body).
-    out property <length> font-message: Math.round(14 * scale) * 1px;
-    out property <length> font-lg:    Math.round(16 * scale) * 1px;
-    /// A page's own heading (Messages): between `font-lg` and the title.
-    out property <length> font-heading: Math.round(18 * scale) * 1px;
-    /// Inside the fixed 16 px badges (the unread count, REC): not scaled
-    /// with the text size, which would burst the badge (P3-42).
-    out property <length> font-badge: 9px;
-    out property <length> font-tag: 10px;
-    out property <length> font-title: Math.round(30 * scale) * 1px;
+    out property <length> chat-header: self.body + 7px;
 }

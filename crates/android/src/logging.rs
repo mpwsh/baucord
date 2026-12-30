@@ -13,7 +13,7 @@ use log::{LevelFilter, Log, Metadata, Record};
 struct Tee {
     logcat: android_logger::AndroidLogger,
     /// `baucord.log`, rolled over to `baucord.log.1` past 5 MB — as it
-    /// is written, not only at launch (review P3-45).
+    /// is written, not only at launch.
     file: Option<FileSink>,
 }
 

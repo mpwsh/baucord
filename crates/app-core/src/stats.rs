@@ -20,23 +20,14 @@ pub fn latency_grade(rtt_ms: f64) -> LatencyGrade {
     }
 }
 
-/// The network half of the latency line: `<1ms`, `23ms`, or what
-/// `with_loss` makes of the round trip and the loss, both formatted
-/// (`23ms · 1.2% loss`, in the user's language: review 2026-10,
-/// P3-54) — loss shown the moment it's nonzero (≥0.05%), because a
-/// lossy link is the #1 cause of bad streams.
+/// A round trip in whole milliseconds, as shown: `<1` for a server in
+/// the same room.
 #[must_use]
-pub fn net_str(
-    rtt_ms: f64,
-    loss_pct: f64,
-    with_loss: impl FnOnce(String, String) -> String,
-) -> String {
+pub fn rtt_ms(rtt_ms: f64) -> String {
     if rtt_ms < 1.0 {
-        "<1ms".to_string()
-    } else if loss_pct >= 0.05 {
-        with_loss(format!("{rtt_ms:.0}"), format!("{loss_pct:.1}"))
+        "<1".to_string()
     } else {
-        format!("{rtt_ms:.0}ms")
+        format!("{rtt_ms:.0}")
     }
 }
 
@@ -71,10 +62,8 @@ mod tests {
     }
 
     #[test]
-    fn net_str_shows_loss_from_five_hundredths() {
-        let loss = |rtt: String, loss: String| format!("{rtt}ms · {loss}% perda");
-        assert_eq!(net_str(23.0, 0.0, loss), "23ms");
-        assert_eq!(net_str(23.0, 1.2, loss), "23ms · 1.2% perda");
-        assert_eq!(net_str(0.4, 0.0, loss), "<1ms");
+    fn a_round_trip_shows_whole_milliseconds() {
+        assert_eq!(rtt_ms(0.4), "<1");
+        assert_eq!(rtt_ms(23.4), "23");
     }
 }

@@ -141,8 +141,7 @@ const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest wait between tries of a side that will not open: the
 /// wait doubles from [`RESTART_BACKOFF`] up to this. A missing device
 /// was tried every 2 s for the whole connection — on Windows a thread,
-/// COM and a warning each time, ~1,800 lines an hour (review 2026-10,
-/// P2-38). A device event, a pick, a room change or a success starts
+/// COM and a warning each time, ~1,800 lines an hour. A device event, a pick, a room change or a success starts
 /// it over.
 const RETRY_MAX: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -169,9 +168,8 @@ const SHARED_VOICE_UNIT: bool = cfg!(target_os = "ios");
 /// microphone to the user, muted or not, and every open stream costs
 /// battery. Out of a voice room nothing records and nothing takes the
 /// call path; muted in one, the microphone is closed (Android) or muted
-/// on the voice unit (iOS). The desktop keeps its streams open
-/// (PRODUCTION-PLAN.md §6, item 5) and only drops the samples out of a
-/// room ([`VoiceChat::set_presence`]).
+/// on the voice unit (iOS). The desktop opens it in a room too, and
+/// keeps it while muted ([`VoiceChat::set_presence`]).
 pub const RELEASES_MIC: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// What kind of host this is, for the device decisions below: one
@@ -179,7 +177,7 @@ pub const RELEASES_MIC: bool = cfg!(any(target_os = "android", target_os = "ios"
 /// `cfg` branches so the same decisions can be run under each
 /// platform's rules on any machine — the engine's tests do (`fake`),
 /// and until they could, four platforms' worth of rules were checked
-/// on none (review P2-55).
+/// on none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Traits {
@@ -201,7 +199,7 @@ pub(crate) struct Traits {
     /// A phone's routing is the system's, and on Linux cpal's ALSA
     /// default is the `default` PCM whatever the sound server routes it
     /// to: its name never changes, so polling it found nothing, every
-    /// 2 s (P2-46). The sound server moves that PCM itself.
+    /// 2 s. The sound server moves that PCM itself.
     pub(crate) follows_default: bool,
 }
 
@@ -229,7 +227,7 @@ impl Traits {
 pub(crate) struct Survey {
     pub(crate) output: aec::OutputKind,
     /// Android: the devices a call can use, listed once for a whole
-    /// plan (review P3-25). `None` when Android will not say, and
+    /// plan. `None` when Android will not say, and
     /// everywhere else.
     pub(crate) devices: Option<Vec<route::RouteDevice>>,
 }
@@ -319,7 +317,7 @@ fn platform_output_kind(_output_device: Option<&str>, _mode: aec::AecMode) -> ae
 
 /// Windows: the engine's "Default" is the communications device, and
 /// the device lists mark that one as the default — the one voice
-/// follows — not cpal's console default (review 2026-10, P2-9).
+/// follows — not cpal's console default.
 #[cfg(windows)]
 static LISTS_MARK_COMMUNICATIONS: AtomicBool = AtomicBool::new(false);
 
@@ -345,7 +343,7 @@ fn voice_default_name(console: Option<String>, input: bool) -> Option<String> {
 /// streams open (on the call path or not) and the default the watcher
 /// follows. Automatic used to read the console default and then open
 /// the communications one, so a headset set for calls beside speakers
-/// got the canceller and the ducking (review P1-18). False elsewhere.
+/// got the canceller and the ducking. False elsewhere.
 #[cfg(windows)]
 fn communications_default(mode: aec::AecMode) -> bool {
     mode != aec::AecMode::Off
@@ -353,7 +351,7 @@ fn communications_default(mode: aec::AecMode) -> bool {
 
 /// Android: the devices a call can use, listed once for a whole plan
 /// — the output's kind, then the route. Each used to list them itself,
-/// so the 2 s plan check asked Android three times (review P3-25).
+/// so the 2 s plan check asked Android three times.
 /// `None` when Android will not say.
 #[cfg(target_os = "android")]
 fn android_devices() -> Option<Vec<route::RouteDevice>> {
@@ -420,7 +418,7 @@ pub struct IncomingSender {
 
 /// The open output worker's ring for the packets and the chimes, where
 /// the network thread finds it: a new output, a new ring. Rings only a
-/// worker that rests (P2-44), so a busy one is not woken twice.
+/// worker that rests, so a busy one is not woken twice.
 #[derive(Clone, Default)]
 struct Doorbell(Arc<Mutex<Option<latch::Ring>>>);
 
@@ -484,11 +482,11 @@ pub struct VoiceChat {
     loopback_tx: Sender<PcmFrame>,
     loopback_rx: Receiver<PcmFrame>,
     sound_tx: Sender<sounds::SoundType>,
-    /// The playback worker's ring for packets and chimes (P2-44).
+    /// The playback worker's ring for packets and chimes.
     doorbell: Doorbell,
     sound_rx: Option<Receiver<sounds::SoundType>>,
     /// The chimes, decoded once here for every output this engine
-    /// opens (review 2026-10, P3-25).
+    /// opens.
     sounds: Arc<sounds::SoundBank>,
 
     // ── Thread handles ───────────────────────────────────────────────
@@ -573,12 +571,11 @@ pub struct VoiceChat {
     /// the watcher's copy ([`Self::set_comms_default`]).
     comms_default: bool,
 
-    // ── What the phones keep open (`RELEASES_MIC`) ───────────────────
+    // ── What stays open (`RELEASES_MIC`) ─────────────────────────────
     /// In a voice room (`set_presence`). Out of one — the lobby, the
     /// AFK room — Android opens nothing and iOS plays through a plain
     /// output only (an app with no audio running is suspended in the
-    /// background); the desktop keeps both streams and drops what the
-    /// microphone hears (`InputConfig::in_room`).
+    /// background); the desktop keeps playback.
     in_room: bool,
     /// The microphone is wanted: not muted, deafened or waiting for
     /// push-to-talk. Always true on the desktop.
@@ -598,8 +595,8 @@ pub struct VoiceChat {
 /// nothing at the call site (review 2026-10-27).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
-    /// Not in a voice room: the desktop keeps its streams and drops
-    /// what the microphone hears; a phone keeps playback only.
+    /// Not in a voice room: no microphone. The desktop and the iPhone
+    /// keep playback.
     Lobby,
     /// In a voice room with the microphone wanted: not muted, not
     /// deafened, not waiting for push-to-talk.
@@ -639,9 +636,9 @@ impl StartOutcome {
 /// Why the streams are being looked at ([`VoiceChat::reconcile`]).
 #[derive(Clone, Copy, Debug)]
 enum Cause {
-    /// A phone's room or microphone changed (`set_presence`; the
-    /// desktop keeps its streams). `path_moved`: into or out of what
-    /// needs the call path or playback at all.
+    /// The room changed, or a phone's mute (`set_presence`).
+    /// `path_moved`: into or out of what needs the call path or
+    /// playback at all.
     Presence { path_moved: bool },
     /// A microphone was picked.
     InputPicked,
@@ -807,9 +804,8 @@ impl VoiceChat {
     /// Windows: the 1 ms system timer, for as long as we are in a voice
     /// room. It was held from connecting to leaving — the lobby
     /// included, hours of it for someone who only reads the chat — and
-    /// a 1 ms timer keeps the whole machine from its deeper idle states
-    /// (review P2-35). The short waits that needed it out of a room are
-    /// gone (P1-1, P1-4); a share or a watched stream holds its own
+    /// a 1 ms timer keeps the whole machine from its deeper idle states. The short waits that needed it out of a room are
+    /// gone; a share or a watched stream holds its own
     /// (`client::screen`).
     fn sync_timer(&mut self) {
         if self.started && self.in_room {
@@ -853,7 +849,7 @@ impl VoiceChat {
         }
     }
 
-    // ── One place for what is open (review P2-55) ────────────────────────
+    // ── One place for what is open ────────────────────────
     //
     // Which streams are open, on which device and on which path, was
     // decided in six places — `start`, the presence, the two device
@@ -957,7 +953,7 @@ impl VoiceChat {
                     // reopening playback alone left capture on the old
                     // plan and reference — no canceller after
                     // headphones → speakers, ducking after speakers →
-                    // headset (review P1-18).
+                    // headset.
                     Step::Replan("output device changed")
                 } else {
                     Step::Sides {
@@ -1080,7 +1076,7 @@ impl VoiceChat {
             Side::Reopen => {
                 // Closed first: if the new device fails to open, the
                 // speaking flag and the meter must not keep what the
-                // old one last said (review P2-20).
+                // old one last said.
                 self.close_input();
                 done.input = Some(self.open_input());
             }
@@ -1459,7 +1455,7 @@ impl VoiceChat {
         // streams opened without it: nothing can have gone stale, and
         // the platform is not asked — three device lists on Android,
         // the route on iOS, the endpoint's form factor on Windows,
-        // every 2 s in the lobby (review P3-25).
+        // every 2 s in the lobby.
         if !self.call_path_wanted() && !self.aec_wanted {
             return false;
         }
@@ -1488,15 +1484,15 @@ impl VoiceChat {
         false
     }
 
-    // ── What the phones keep open ────────────────────────────────────────
+    // ── What stays open ──────────────────────────────────────────────────
 
     /// Where we are and whether the microphone is wanted. On the
-    /// desktop only the room counts, and the streams stay open: out of
-    /// one, capture drops its samples like mute — nothing is denoised,
-    /// encoded or sent for the relay to throw away (review P1-6); mute
+    /// desktop only the room counts: out of one the microphone is
+    /// closed (its samples are dropped from the first moment, before the
+    /// stream is), and playback stays for the sounds; mute
     /// itself is [`Self::set_muted`]'s. Only a plan that changes with
     /// the room — speakers under Automatic, the call path in a room and
-    /// plain streams out of one (P1-5) — reopens them. On a phone
+    /// plain streams out of one — reopens them. On a phone
     /// ([`RELEASES_MIC`]) it is what stays open. Before `start()` it
     /// only records them; after, it opens and closes what changed:
     ///
@@ -1510,7 +1506,12 @@ impl VoiceChat {
     ///   is fast and turns the system's recording indicator off, and on
     ///   iOS's plain streams (headphones without echo cancellation) it
     ///   is closed like Android's.
-    pub fn set_presence(&mut self, presence: Presence) {
+    ///
+    /// Returns why the microphone did not open, when a desktop joined a
+    /// room and it did not: said once a join, and [`Self::service`]
+    /// retries. A phone asks for its permission at that moment, and the
+    /// answer is not in yet.
+    pub fn set_presence(&mut self, presence: Presence) -> Option<String> {
         let in_room = presence != Presence::Lobby;
         let mic_wanted = presence == Presence::Live;
         self.stats.in_room.store(in_room, Ordering::Relaxed);
@@ -1523,27 +1524,40 @@ impl VoiceChat {
                 self.is_speaking.set(false);
             }
             // The call path is a room's (`call_path_wanted`): a speakers
-            // user under Automatic re-plans at the join and the leave;
-            // anyone whose plan is plain streams either way keeps them.
+            // user under Automatic re-plans at the join and the leave.
+            // Anyone whose plan is plain streams either way keeps
+            // playback, and the microphone opens and closes with the room.
             if moved && self.started {
-                if self.call_path_plan() == self.aec_wanted {
-                    // Same streams; the report goes from "takes effect
-                    // when you join" to what they are, or back.
+                let path_moved = self.call_path_plan() != self.aec_wanted;
+                if !path_moved && !in_room {
+                    // Nothing to retry while it should stay closed.
+                    self.input_pending = false;
+                }
+                let done = self.reconcile(Cause::Presence { path_moved });
+                if !path_moved {
+                    // The report goes from "takes effect when you join"
+                    // to what the streams are, or back.
                     self.update_aec_report();
-                } else {
-                    self.reconcile(Cause::Presence { path_moved: true });
+                }
+                match done.input {
+                    Some(Ok(())) => info!("Microphone open"),
+                    Some(Err(e)) => {
+                        error!("Microphone did not open ({e}); will retry");
+                        return Some(e.to_string());
+                    }
+                    None => {}
                 }
             }
-            return;
+            return None;
         }
         if in_room == self.in_room && mic_wanted == self.mic_wanted {
-            return;
+            return None;
         }
         let plan_before = (self.call_path_wanted(), self.playback_wanted());
         self.in_room = in_room;
         self.mic_wanted = mic_wanted;
         if !self.started {
-            return;
+            return None;
         }
         let path_moved = (self.call_path_wanted(), self.playback_wanted()) != plan_before;
         if !path_moved {
@@ -1565,6 +1579,7 @@ impl VoiceChat {
                 None => {}
             }
         }
+        None
     }
 
     /// Close the capture side, and with it what it was saying: the
@@ -1584,7 +1599,7 @@ impl VoiceChat {
     /// lowers every other app while a Communications stream runs: a
     /// speakers user under Automatic had everything else turned down
     /// from connect to disconnect, the lobby included, where there is
-    /// nothing to cancel (review 2026-10, P1-5).
+    /// nothing to cancel.
     fn call_path_wanted(&self) -> bool {
         self.in_room
     }
@@ -1605,14 +1620,17 @@ impl VoiceChat {
         !self.traits.releases_mic || self.in_room || self.traits.shared_unit
     }
 
-    /// The capture side is open: on a phone only in a room, and — but
-    /// on iOS's voice unit, which mutes the microphone itself and keeps
-    /// the side attached for a fast unmute — only while wanted.
+    /// The capture side is open: in a voice room only, on every
+    /// platform. The desktop held it from connect to disconnect: a
+    /// hundred device wakes a second to drop what they brought, and the
+    /// system's microphone light on the whole time. Muted in a room, the desktop keeps it and so does iOS's
+    /// voice unit, which mutes the microphone itself: unmuting is
+    /// instant. Other phones close it.
     fn capture_wanted(&self) -> bool {
-        if !self.traits.releases_mic {
-            return true;
-        }
-        self.in_room && (self.mic_wanted || (self.traits.shared_unit && self.voice_streams))
+        self.in_room
+            && (!self.traits.releases_mic
+                || self.mic_wanted
+                || (self.traits.shared_unit && self.voice_streams))
     }
 
     /// iOS: mute or unmute the microphone on the voice-processing unit
@@ -1666,7 +1684,7 @@ impl VoiceChat {
                 lowers_others: false,
             })
         } else if !self.call_path_wanted() {
-            // Out of a room nothing is planned (P1-5): "takes effect
+            // Out of a room nothing is planned: "takes effect
             // when you join voice", not "headphones" on speakers.
             None
         } else if !self.aec_wanted {
@@ -1731,7 +1749,7 @@ impl VoiceChat {
     }
 
     /// The encoder's packets, for the thread that sends them: the
-    /// network thread waits on this beside its socket (review P1-5).
+    /// network thread waits on this beside its socket.
     #[must_use]
     pub fn outgoing_receiver(&self) -> Receiver<AudioPacket> {
         self.encoder_to_network_rx.clone()
@@ -1854,7 +1872,7 @@ impl VoiceChat {
 
     /// Rings when the speaking light may have changed ([`Self::is_speaking`]
     /// says how): the owner waits on it beside its other channels
-    /// instead of polling the light (review P1-5).
+    /// instead of polling the light.
     #[must_use]
     pub fn speaking_edges(&self) -> Receiver<()> {
         self.speaking_edges.clone()
@@ -1872,7 +1890,7 @@ impl VoiceChat {
 
     /// Rings when a stream failed or a default device moved: call
     /// [`Self::service`] then. With [`Self::next_service`] it is all the
-    /// owner needs to wait on (review 2026-10, P2-41).
+    /// owner needs to wait on.
     #[must_use]
     pub fn trouble(&self) -> Receiver<()> {
         self.stats.trouble()
@@ -1892,7 +1910,7 @@ impl VoiceChat {
         // and a flag that is no need (a default that moved under a
         // picked device, a side that failed and is closed) made it a
         // deadline already due, for ever — the owner's loop spun on
-        // `service()` returning false (review 2026-10-27, P1-1).
+        // `service()` returning false.
         let seen = self.findings();
         let retry =
             (seen.any() || self.aec_replan).then(|| self.last_restart_attempt + self.retry_after);
@@ -1959,7 +1977,7 @@ impl VoiceChat {
         // iPhone's interruption ends with both sides flagged while the
         // lobby has no microphone). Left raised, it reset the retry wait
         // to its shortest on every tick and, before `findings`, announced
-        // a deadline nothing would meet (P1-1).
+        // a deadline nothing would meet.
         if !seen.input_needs {
             stats.input_stream_failed.store(false, Ordering::Relaxed);
             stats.default_input_changed.store(false, Ordering::Relaxed);
@@ -2046,7 +2064,7 @@ impl VoiceChat {
     /// Whether the slow poll can find anything: a voice-call plan that
     /// can go stale, or a default device followed. Neither (an
     /// iPhone's lobby; Linux, whose default never changes name) and the
-    /// voice thread is not woken for it every 2 s (P2-46).
+    /// voice thread is not woken for it every 2 s.
     fn poll_watches(&self) -> bool {
         if self.input.is_none() && self.output.is_none() {
             return false;
@@ -2225,7 +2243,7 @@ impl VoiceChat {
             if let Some(name) = device_name(&device) {
                 let is_default = default_name.as_deref() == Some(&name);
                 // As for the outputs below: no config round trip unless
-                // the line is written (review P2-36).
+                // the line is written.
                 if log::log_enabled!(log::Level::Debug)
                     && let Ok(cfg) = device.default_input_config()
                 {
@@ -2278,8 +2296,7 @@ impl VoiceChat {
                 let is_default = default_name.as_deref() == Some(&name);
                 // Opening every device's config only to print it is a
                 // round trip to each driver, on the UI thread, every
-                // 10 s: only when the line will be written (review
-                // P2-36).
+                // 10 s: only when the line will be written.
                 if log::log_enabled!(log::Level::Debug)
                     && let Ok(cfg) = device.default_output_config()
                 {
@@ -2398,25 +2415,27 @@ mod headless_tests {
         }
     }
 
-    /// Review P1-6: the desktop out of a room keeps both streams (no
-    /// reopen on the way back, PRODUCTION-PLAN.md §6 item 5) and drops
-    /// what capture hears; back in, it is heard again.
+    /// The desktop out of a room keeps playback and wants no microphone;
+    /// back in, it is heard again.
     #[test]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn the_desktop_out_of_a_room_drops_the_microphone_not_the_streams() {
+    fn the_desktop_out_of_a_room_drops_the_microphone_not_playback() {
         let mut vc = VoiceChat::new(VoiceChatConfig::default());
         vc.is_speaking.set(true);
         vc.set_presence(Presence::Lobby);
         assert!(vc.input_config.silenced());
         assert!(!vc.is_speaking(), "nobody speaks from the lobby");
         assert!(
-            vc.capture_wanted() && vc.playback_wanted(),
-            "the streams stay"
+            !vc.capture_wanted() && vc.playback_wanted(),
+            "only playback stays"
         );
         vc.set_presence(Presence::Live);
+        assert!(vc.capture_wanted());
         assert!(!vc.input_config.silenced());
         vc.set_muted(true);
         assert!(vc.input_config.silenced(), "mute is still mute");
+        vc.set_presence(Presence::Muted);
+        assert!(vc.capture_wanted(), "muted in a room, it stays open");
     }
 
     /// The headless path counts packets in the output worker, which only
@@ -2445,7 +2464,7 @@ mod network_side {
 
     /// The engine lives on its own thread (`VoiceChat` is `!Send`, cpal
     /// streams) and the network thread feeds and drains it through the
-    /// two handles alone (review P1-5): a packet in counts at once, the
+    /// two handles alone: a packet in counts at once, the
     /// encoder's channel is a live receiver, and it disconnects when
     /// the engine goes — the network thread's cue to let go of it.
     #[test]

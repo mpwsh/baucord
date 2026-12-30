@@ -1,604 +1,360 @@
-// sidebar.slint — roster + voice controls + stats.
-//
-// Feature parity with the FLTK sidebar, restyled:
-//  - rows: speaking dot, name (accent for self, grey when locally
-//    muted), role badge (guest ring / organizer wrench / admin shield),
-//    volume badge, remote mute/deafen icon, LIVE chip;
-//  - the row's menu (right-click, left-click, or the "…" affordance)
-//    is the window's own overlay (main.slint), filled by the host from
-//    app-core's `menu`: audio items for everyone, and the moderation
-//    items only when `Session.permissions` and the rank rule allow
-//    them — the server would refuse anything else, so it is never
-//    advertised (spec §8). Not a ContextMenuArea: that one is native
-//    on macOS/Windows, and a row's TouchArea swallowed its right-click;
-//  - a hover tooltip with the level and role, plus the last telemetry
-//    for admins (spec §8 "connection info");
-//  - row tint for locally-muted / volume-adjusted users;
-//  - stream-stats block while sharing (amber when degraded);
-//  - status / latency / resource lines;
-//  - control bar: mic, headphones, screen — icons, per the redesign —
-//    plus settings and disconnect.
-//
-// The list virtualizes via ListView; updates are in-place row writes
-// from the shell, so scroll position survives (same contract as before).
+// sidebar.slint — the server's name, its channels and who is in them,
+// and the call.
 
 import { ListView } from "std-widgets.slint";
-import { Icon, IconSet, IconDisplay } from "@lucide";
+import { IconSet } from "@lucide";
 import { Theme } from "theme.slint";
 import { Tr } from "tr.slint";
 import { State, Logic, UserRow } from "globals.slint";
-import { Btn, AvatarTile, RoleGlyph, Tip, LongPress } from "widgets.slint";
-import { RecChip } from "views.slint";
-import { MicBtn, DeafenBtn, ShareBtn, CameraBtn, RecordBtn, RecordGate, HangUpBtn } from "controls.slint";
+import { ToolIcon } from "kit/buttons.slint";
+import { ListRow } from "kit/list.slint";
+import { Avatar, Glyph, Mark } from "kit/marks.slint";
+import { Pressable, RovingList } from "kit/pressable.slint";
+import { CaptionButtons, Chrome, StripDrag, WindowLogic } from "kit/header.slint";
+import { RoleMark } from "card.slint";
+import { CallCard, LinkLine, PhoneCallCard, RecMark } from "call.slint";
 
-component UserRowView inherits Rectangle {
+/// The count and marks at a row's right end start clear of the list's
+/// scrollbar.
+component RosterRow inherits Pressable {
     in property <UserRow> user;
     in property <int> index;
-    /// A dragged user hovers this channel row and may be dropped.
+    /// A dragged person hovers this channel and may be dropped on it.
     in property <bool> drop-target;
+    property <length> end-room: Theme.touch ? Theme.gap-md : Theme.gap-lg;
 
-    height: user.is-channel ? 32px : 40px;
-    border-radius: Theme.radius-md;
-    background: user.is-channel
-        ? (drop-target ? Theme.accent.with-alpha(0.35)
-            : user.is-our-channel ? Theme.row-volume-tint
-            : touch.has-hover ? Theme.hover : transparent)
-        : touch.has-hover ? Theme.hover
-        : user.local-muted ? Theme.row-muted-tint
-        : user.volume-pct != 100 ? Theme.row-volume-tint
-        : transparent;
-    animate background { duration: 150ms; }
+    tab-stop: false;
+    height: Theme.row-h;
+    ring-corner: Theme.radius-md;
+    name: root.user.is-channel ? root.user.name + ", " + root.user.member-label : root.user.name;
+    description: root.user.is-channel ? root.user.timer-label
+        : root.user.not-recorded ? root.user.role-label + ", " + Tr.recording-not-in-it : root.user.role-label;
+    cursor: (root.user.is-channel && root.user.is-our-channel) || root.user.is-us
+        ? MouseCursor.default : MouseCursor.pointer;
 
-    // The row's menu (app-core `menu::user_menu` / `channel_menu`):
-    // the host builds the entries from what the session may do and
-    // opens the window overlay at the click. Right-click on any row;
-    // user rows also open it on a left click, since the whole row is
-    // the target (a hover-gated button was impossible to hit).
-    function open-menu() {
-        Logic.user-context(root.index,
-            touch.absolute-position.x + touch.mouse-x,
-            touch.absolute-position.y + touch.mouse-y);
-    }
-
-    // On touch a held finger is the right-click: a channel's menu (no
-    // other way to reach it there). A person's card is already up by
-    // then — the hover's dwell — and stays the answer: the release
-    // opens nothing.
-    lp := LongPress {
-        pressing: touch.has-hover;
-        long-pressed => {
-            if (user.is-channel) {
-                root.open-menu();
-            }
+    public function act() {
+        if (root.user.is-channel) {
+            if (!root.user.is-our-channel) { Logic.channel-clicked(root.user.channel-id); }
+        } else if (!root.user.is-us) {
+            root.open-menu(root.width * 0.4, root.height * 0.7);
         }
     }
-    touch := TouchArea {
-        mouse-cursor: (user.is-channel && !user.is-our-channel) || (!user.is-channel && !user.is-us)
-            ? MouseCursor.pointer : MouseCursor.default;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                root.open-menu();
-            }
-        }
-        clicked => {
-            // The release of a long press is not a tap.
-            if (lp.fired) {
-                return;
-            }
-            if (user.is-channel) {
-                if (!user.is-our-channel) { Logic.channel-clicked(user.channel-id); }
-            } else if (!user.is-us) {
-                root.open-menu();
-            }
-        }
-        changed has-hover => {
-            if (!user.is-channel) {
-                if (self.has-hover) {
-                    State.card-x = root.absolute-position.x;
-                    State.card-y = root.absolute-position.y;
-                    State.card-anchor-h = root.height;
-                    State.card-index = root.index;
-                } else if (State.card-index == root.index) {
-                    State.card-index = -1;
-                }
-            }
+    public function open-menu(at-x: length, at-y: length) {
+        Logic.user-context(root.index, root.absolute-position.x + at-x, root.absolute-position.y + at-y);
+    }
+    clicked => {
+        if (root.user.is-channel) { root.act(); }
+        else if (!root.user.is-us) { root.open-menu(root.pointer-x, root.pointer-y); }
+    }
+    menu(mx, my) => { root.open-menu(mx, my); }
+    changed hovered => {
+        if (root.user.is-channel) { return; }
+        if (root.hovered) {
+            State.card-x = root.absolute-position.x + root.width + Theme.gap-xs;
+            State.card-y = root.absolute-position.y - root.height;
+            State.card-anchor-h = root.height;
+            State.card-index = root.index;
+        } else if (State.card-index == root.index) {
+            State.card-index = -1;
         }
     }
 
-    // ── Channel header row ──────────────────────────────────────
-    // The ListView's scrollbar is drawn over the right edge; the
-    // badges and counts sit clear of it.
-    if user.is-channel : HorizontalLayout {
-        padding-left: Theme.gap-xs;
-        padding-right: 20px;
-        spacing: Theme.gap-xs;
+    Rectangle {
+        border-radius: Theme.radius-md;
+        background: root.down ? Theme.pressed
+            : root.drop-target || (root.user.is-channel && root.user.is-our-channel) ? Theme.highlight-soft
+            : root.hovered ? Theme.hover : transparent;
+        border-width: root.drop-target ? 2px : 0px;
+        border-color: Theme.highlight-text;
+        animate background { duration: Theme.quick; easing: ease-out; }
+    }
 
+    if root.user.is-channel : HorizontalLayout {
+        padding-left: Theme.gap-md;
+        padding-right: root.end-room;
+        spacing: Theme.gap-sm;
+        Glyph {
+            icon: IconSet.Volume2;
+            stroke: root.user.is-our-channel ? Theme.highlight-text : Theme.text-dim;
+        }
         Text {
-            text: user.name;
-            color: user.is-our-channel ? Theme.accent-text : Theme.text-secondary;
-            font-size: Theme.font-body;
-            font-weight: 700;
+            text: root.user.name;
+            color: root.user.is-our-channel ? Theme.highlight-text : Theme.text;
+            font-size: Theme.body;
+            font-weight: root.user.is-our-channel ? Theme.semibold : Theme.regular;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
-        // 1.5: REC (the stop, for whoever may); a recording starts from
-        // the channel's menu or `/record`. The timer sits with the count
-        // below.
-        if user.recording : Rectangle {
-            width: rec.width;
-            rec := RecChip {
-                y: (parent.height - self.height) / 2;
-                can-stop: user.can-stop-recording;
-                tip: user.rec-tip;
-                channel-id: user.channel-id;
+        if root.user.recording : VerticalLayout {
+            alignment: center;
+            RecMark {
+                can-stop: root.user.can-stop-recording;
+                about: root.user.rec-tip;
+                channel-id: root.user.channel-id;
             }
         }
-        if user.temporary : Rectangle {
-            width: 12px;
-            IconDisplay {
-                icon: IconSet.Hourglass;
-                size: 12px;
-                stroke: Theme.text-muted;
-            }
+        if root.user.temporary : Glyph {
+            icon: IconSet.Hourglass; size: Theme.icon-sm; stroke: Theme.text-faint;
+            name: Tr.channel-flag-temporary;
         }
-        if user.members-only : Rectangle {
-            width: 12px;
-            IconDisplay {
-                icon: IconSet.Users;
-                size: 12px;
-                stroke: Theme.text-muted;
-            }
+        if root.user.members-only : Glyph {
+            icon: IconSet.Users; size: Theme.icon-sm; stroke: Theme.text-faint;
+            name: Tr.channel-members-only;
         }
-        if user.locked : Rectangle {
-            width: 12px;
-            IconDisplay {
-                icon: IconSet.Lock;
-                size: 12px;
-                stroke: Theme.text-muted;
-            }
-        }
-        if user.timer-label != "" : Text {
-            text: user.timer-label;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
-            vertical-alignment: center;
+        if root.user.locked : Glyph {
+            icon: IconSet.Lock; size: Theme.icon-sm; stroke: Theme.text-faint;
+            name: Tr.channel-flag-password;
         }
         Text {
-            text: user.member-label;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
+            text: root.user.timer-label != "" ? root.user.timer-label + " · " + root.user.member-label
+                : root.user.member-label;
+            color: root.user.is-our-channel ? Theme.text-dim : Theme.text-faint;
+            font-size: Theme.small;
             vertical-alignment: center;
         }
     }
 
-    // ── User row ────────────────────────────────────────────────
-    if !user.is-channel : HorizontalLayout {
-        padding-left: Theme.gap-sm;   // indent members under their channel
-        padding-right: 20px;
-        spacing: Theme.gap-xs;
-
-        // The avatar tile; its ring is the speaking indicator. A
-        // fixed-height child sits at the top of a HorizontalLayout,
-        // so it is centered by hand in a wrapper that takes the row.
-        Rectangle {
-            width: tile.width;
-            tile := AvatarTile {
-                y: (parent.height - self.height) / 2;
-                source: user.avatar;
-                has-image: user.has-avatar;
-                initial: user.initial;
-                tint: user.tile-tint;
-                ring: user.speaking && !user.local-muted;
-                struck: user.local-muted;
-            }
+    if !root.user.is-channel : HorizontalLayout {
+        padding-left: Theme.gap-md + Theme.icon-md - 4px;
+        padding-right: root.end-room;
+        spacing: Theme.gap-md;
+        Avatar {
+            side: Theme.touch ? 36px : 28px;
+            source: root.user.avatar;
+            has-image: root.user.has-avatar;
+            initial: root.user.initial;
+            tint: root.user.tile-tint;
+            speaking: root.user.speaking && !root.user.local-muted;
+            struck: root.user.local-muted;
         }
-
-        // The name in the profile's color and style (spec §7.1);
-        // ours keeps the accent when no color is set so it stays
-        // findable, a local mute greys it.
-        name := Text {
-            text: user.name;
-            color: user.local-muted ? Theme.text-muted
-                : user.has-name-color ? user.name-color
-                : user.is-us ? Theme.accent-text
-                : Theme.text-primary;
-            font-size: Theme.font-body;
-            font-weight: user.name-style == 1 || (user.is-us && user.name-style == 0) ? 600 : 400;
-            font-italic: user.name-style == 2;
+        Text {
+            text: root.user.name;
+            color: root.user.local-muted ? Theme.text-faint
+                : root.user.has-name-color ? root.user.name-color
+                : root.user.is-us ? Theme.strong : Theme.text;
+            font-size: Theme.body;
+            font-weight: root.user.name-style == 1 ? Theme.bold
+                : root.user.is-us ? Theme.semibold : Theme.regular;
+            font-italic: root.user.name-style == 2;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
-
-        // Role badge (spec §4, §8): the server's roster says who
-        // is what; the name string itself is never altered. A custom
-        // role's own glyph and color come first.
-        if user.role-icon != "" : RoleGlyph {
-            name: user.role-icon;
-            size: 14px;
-            stroke: user.has-role-color ? user.role-color : Theme.text-secondary;
-        }
-        if user.role-icon == "" && (user.role == 1 || user.role == 3 || user.role == 4) : Rectangle {
-            width: 14px;
-            IconDisplay {
-                icon: user.role == 4 ? IconSet.Shield
-                    : user.role == 3 ? IconSet.Wrench
-                    : IconSet.CircleDashed;
-                size: 14px;
-                stroke: user.role == 4 ? Theme.admin
-                    : user.role == 3 ? Theme.text-secondary
-                    : Theme.text-muted;
+        // Marks in one order: their volume here, role, muted, Live.
+        HorizontalLayout {
+            spacing: Theme.gap-sm;
+            if !root.user.is-us && root.user.volume-pct != 100 : Text {
+                text: "\{root.user.volume-pct}%";
+                color: Theme.text-faint;
+                font-size: Theme.small;
+                vertical-alignment: center;
             }
-        }
-
-        // Volume badge for non-default remote volume.
-        if !user.is-us && user.volume-pct != 100 : Rectangle {
-            width: badge.preferred-width + 10px;
-            height: 18px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 9px;
-            background: Theme.bg-tertiary;
-            badge := Text {
-                text: "\{user.volume-pct}%";
-                color: Theme.text-secondary;
-                font-size: Theme.font-xs;
+            if root.user.not-recorded : Text {
+                text: Tr.recording-not-in-it;
+                color: Theme.text-dim;
+                font-size: Theme.small;
+                vertical-alignment: center;
             }
-        }
-
-        // Remote (or own) self-mute / deafen status icon.
-        if user.self-deafened || user.self-muted : Rectangle {
-            width: 15px;
-            IconDisplay {
-                icon: user.self-deafened ? IconSet.HeadphoneOff : IconSet.MicOff;
-                size: 15px;
-                stroke: Theme.text-muted;
+            RoleMark { who: root.user; }
+            if root.user.self-deafened || root.user.self-muted : Glyph {
+                icon: root.user.self-deafened ? IconSet.HeadphoneOff : IconSet.MicOff;
+                size: 16px;
+                stroke: Theme.danger;
+                name: root.user.self-deafened ? Tr.is-deafened : Tr.is-muted;
             }
-        }
-
-        // LIVE chip / hover "…" menu. The chip is a button: one click
-        // opens the viewer (declared inside the layout, so it sits in
-        // front of the row's own TouchArea and takes the click first).
-        if user.sharing : Rectangle {
-            width: live.preferred-width + 14px;
-            height: 20px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 10px;
-            // Our own chip is a badge, not a button: no hover, no click.
-            background: live-t.has-hover && !user.is-us ? Theme.danger.brighter(0.15) : Theme.danger;
-            animate background { duration: 150ms; }
-            live := Text {
-                text: Tr.live;
-                color: Theme.on-accent;
-                font-size: Theme.font-xs;
-                font-weight: 700;
-            }
-            live-t := TouchArea {
-                enabled: !user.is-us;
-                mouse-cursor: MouseCursor.pointer;
-                clicked => {
-                    if (!lp.fired) {
-                        Logic.watch-user(root.index);
+            if root.user.sharing : VerticalLayout {
+                alignment: center;
+                live := Pressable {
+                    width: mark.width;
+                    height: mark.height;
+                    ring-corner: self.height / 2;
+                    tab-stop: false;
+                    enabled: !root.user.is-us;
+                    name: Tr.watch-stream;
+                    tip: Tr.watch-stream;
+                    clicked => { Logic.watch-user(root.index); }
+                    mark := Mark {
+                        text: Tr.live;
+                        opacity: live.down ? 0.8 : 1;
                     }
                 }
             }
         }
-        // Pure affordance — clicks land on the row's own TouchArea.
-        if !user.sharing && !user.is-us && touch.has-hover : Rectangle {
-            width: 14px;
-            IconDisplay {
-                icon: IconSet.Ellipsis;
-                size: 14px;
-                stroke: Theme.text-muted;
-            }
-        }
     }
-}
-
-/// An action chip beside the server's name: an icon and its word, or
-/// — when the row has no room for the words — the icon alone, with the
-/// word as a tooltip under a mouse.
-component ChipButton inherits Rectangle {
-    in property <string> text;
-    in property <Icon> icon;
-    in property <bool> show-text: true;
-    property <brush> tint: Theme.text-primary;
-    callback clicked;
-    width: root.show-text ? lbl.preferred-width + 2 * Theme.gap-sm + 14px + Theme.gap-xs : 28px;
-    height: 26px;
-    border-radius: Theme.radius-sm;
-    background: chip-t.has-hover ? Theme.hover : Theme.bg-tertiary;
-    animate background { duration: 150ms; }
-    HorizontalLayout {
-        padding-left: root.show-text ? Theme.gap-sm : 7px;
-        padding-right: root.show-text ? Theme.gap-sm : 7px;
-        spacing: Theme.gap-xs;
-        Rectangle {
-            width: 14px;
-            IconDisplay {
-                icon: root.icon;
-                size: 14px;
-                stroke: root.tint;
-            }
-        }
-        lbl := Text {
-            visible: root.show-text;
-            text: root.text;
-            color: root.tint;
-            font-size: Theme.font-sm;
-            font-weight: 500;
-            vertical-alignment: center;
-        }
-    }
-    // The word as a tip, through the window's tip layer, when the chip
-    // shows the icon alone.
-    function post-tip() {
-        if (chip-t.has-hover && !root.show-text) {
-            Tip.show(root.text, self.absolute-position.x, self.absolute-position.y,
-                self.width, self.height, true);
-        } else {
-            Tip.hide(root.text);
-        }
-    }
-    changed show-text => { root.post-tip(); }
-    chip-t := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            Tip.hide(root.text);
-            root.clicked();
-        }
-        changed has-hover => { root.post-tip(); }
-    }
-}
-
-/// "Connected" behind a dot in the latency's color: the dot is drawn,
-/// not a "●" (Android's system font has none, and Slint shows a gap or
-/// a square there).
-component StatusLine inherits HorizontalLayout {
-    spacing: Theme.gap-sm;
-    Rectangle {
-        width: 8px;
-        Rectangle {
-            width: 8px;
-            height: 8px;
-            border-radius: 4px;
-            background: State.status-color;
-        }
-    }
-    Text {
-        text: State.status-text;
-        color: State.status-color;
-        font-size: Theme.font-sm;
-        font-weight: 600;
-        vertical-alignment: center;
-    }
-}
-
-/// A transfer rate behind its drawn arrow.
-component Rate inherits HorizontalLayout {
-    in property <Icon> arrow;
-    in property <string> value;
-    horizontal-stretch: 0;
-    Rectangle {
-        width: 10px;
-        IconDisplay {
-            icon: root.arrow;
-            size: 10px;
-            stroke: Theme.text-muted;
-        }
-    }
-    Text {
-        text: root.value;
-        color: Theme.text-muted;
-        font-size: Theme.font-xs;
-        vertical-alignment: center;
-    }
-}
-
-/// "Audio: 42ms | Net: 38ms | ↑0.1 ↓0.3 Mb", the arrows drawn (no "↑",
-/// "↓" in Android's system font). The latencies elide before the rates.
-component LatencyLine inherits HorizontalLayout {
-    spacing: Theme.gap-xs;
-    Text {
-        text: State.latency-line + " |";
-        color: Theme.text-muted;
-        font-size: Theme.font-xs;
-        vertical-alignment: center;
-        overflow: elide;
-        // Its own width at most (the rates follow it, not the far
-        // edge); less when the line is short, and then it elides.
-        horizontal-stretch: 1;
-        min-width: 0px;
-        max-width: self.preferred-width;
-    }
-    Rate { arrow: IconSet.ArrowUp; value: State.latency-up; }
-    Rate { arrow: IconSet.ArrowDown; value: State.latency-down + " " + Tr.latency-unit; }
-    Rectangle { horizontal-stretch: 1; }
 }
 
 export component Sidebar inherits Rectangle {
-    /// Too short for the full stack — a phone on its side (~370 px
-    /// tall), a small desktop window. Everything stays on screen by
-    /// giving up room, not controls: tighter gaps, the status on one
-    /// line, Disconnect as a button in the control bar (ANDROID-SPEC.md D42, IOS-SPEC.md
-    /// D35). The full stack needs about 600 px.
-    property <bool> compact: root.height < 600px;
-    // The control bar's buttons before Record, and whether Record fits
-    // beside them (the sidebar can be dragged to 220 px).
-    property <int> bar-buttons: 2 + (State.touch-host ? 0 : 1) + (State.camera-available ? 1 : 0)
-        + (root.compact ? 1 : 0);
-    property <bool> record-fits: root.width - 2 * (root.compact ? Theme.gap-sm : Theme.gap-md)
-        - 2 * (root.compact ? 2px : 6px) >= (root.bar-buttons + 1) * 40px + root.bar-buttons * Theme.gap-xs;
-    background: Theme.bg-secondary;
-
-    // The header's chips keep their words while the server's name
-    // keeps ~96 px beside them; on a narrower sidebar (or a longer
-    // language) they become icons. Measured off-layout, per language.
-    invite-words := Text { visible: false; text: Tr.invite-button; font-size: Theme.font-sm; font-weight: 500; }
-    channel-words := Text { visible: false; text: Tr.channel-new; font-size: Theme.font-sm; font-weight: 500; }
-    property <length> chip-frame: 2 * Theme.gap-sm + 14px + Theme.gap-xs + Theme.gap-sm;
-    property <length> chips-with-words:
-        (State.perm-create-invites ? invite-words.preferred-width + root.chip-frame : 0px)
-        + (State.perm-create-channels ? channel-words.preferred-width + root.chip-frame : 0px);
-    property <bool> chip-words:
-        root.width - 2 * (root.compact ? Theme.gap-sm : Theme.gap-md) - root.chips-with-words >= 96px;
+    /// This column ends at the window's right edge: a narrow window.
+    in property <bool> ends-window: false;
+    in property <bool> starts-window: false;
+    background: Theme.ground;
+    /// Where the list ends and the call begins, from this column's top.
+    out property <length> list-end: roster.y + roster.height;
+    public function focus-list() { roster.focus(); }
+    public function focus-call() { root.call-tick += 1; }
+    property <int> call-tick;
 
     VerticalLayout {
-        padding: root.compact ? Theme.gap-sm : Theme.gap-md;
-        spacing: root.compact ? Theme.gap-sm : Theme.gap-md;
+        header := Rectangle {
+            height: Theme.header-h;
+            background: Theme.touch ? Theme.ground : Theme.bar;
+            if !Theme.touch : Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.rule;
+            }
+            StripDrag { }
+            HorizontalLayout {
+                padding-left: Theme.margin;
+                padding-right: root.ends-window && WindowLogic.chrome == Chrome.own ? 0px : Theme.gap-sm;
+                spacing: Theme.gap-xs;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: State.server-name != "" ? State.server-name : Tr.voice-header;
+                        color: Theme.strong;
+                        font-size: Theme.touch ? Theme.title : Theme.large;
+                        font-weight: Theme.semibold;
+                        overflow: elide;
+                    }
+                    if Theme.touch : Text {
+                        text: State.link-line + " · " + State.users-count-label;
+                        color: Theme.text-dim;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: Theme.gap-xs;
+                        if State.perm-create-invites : ToolIcon {
+                            icon: IconSet.UserPlus;
+                            name: Tr.invite-people;
+                            tip-below: true;
+                            clicked => { Logic.invite-create(); }
+                        }
+                        if State.perm-create-channels && !Theme.touch : ToolIcon {
+                            icon: IconSet.Plus;
+                            name: Tr.channel-new;
+                            tip-below: true;
+                            clicked => { Logic.channel-create(); }
+                        }
+                        // A phone has no rail: its pages open from here.
+                        if Theme.touch && State.perm-panel : ToolIcon {
+                            icon: IconSet.Shield;
+                            name: Tr.admin-title;
+                            clicked => { Logic.admin-open(); }
+                        }
+                        if Theme.touch : ToolIcon {
+                            icon: IconSet.Settings;
+                            name: Tr.settings;
+                            clicked => { Logic.open-settings(); }
+                        }
+                    }
+                }
+                if root.ends-window && WindowLogic.chrome == Chrome.own : CaptionButtons { }
+            }
+        }
 
-        // ── The server, and what this session may add to it ───────
-        // One row: its name (the title — the greeting in chat no longer
-        // repeats it), then Invite users and New channel, each only for
-        // whoever the server lets (spec §3.1, §5). Admin and Settings
-        // are on the rail (1.5).
-        HorizontalLayout {
-            spacing: Theme.gap-sm;
-            Text {
-                text: State.server-name != "" ? State.server-name : Tr.voice-header;
-                color: Theme.text-secondary;
-                font-size: Theme.font-body;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
+        // Connected, unseen and silent until a channel is picked: said
+        // here, since the lobby itself has no row.
+        if State.in-lobby : HorizontalLayout {
+            padding: Theme.gap-md;
+            padding-bottom: 0px;
+            Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.surface;
+                HorizontalLayout {
+                    padding: Theme.gap-md;
+                    spacing: Theme.gap-sm;
+                    Glyph { icon: IconSet.Info; size: Theme.icon-sm; }
+                    Text {
+                        text: Tr.lobby-banner;
+                        color: Theme.text-dim;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
             }
-            // Invite: a code with the defaults; it lands in chat and
-            // on the clipboard.
-            if State.perm-create-invites : ChipButton {
-                icon: IconSet.UserPlus;
-                text: Tr.invite-button;
-                show-text: root.chip-words;
-                clicked => { Logic.invite-create(); }
+        }
+
+        roster := RovingList {
+            vertical-stretch: 1;
+            count: State.users.length;
+            name: State.users[self.current].name;
+            activated(i) => { Logic.roster-activated(i, root.absolute-position.x + root.width * 0.4, self.row-y(i)); }
+            menu(i) => { Logic.user-context(i, root.absolute-position.x + root.width * 0.4, self.row-y(i)); }
+            reveal(i) => {
+                if (i * Theme.row-h + list.content-y < 0px) {
+                    list.content-y = -i * Theme.row-h;
+                } else if ((i + 1) * Theme.row-h + list.content-y > list.visible-height) {
+                    list.content-y = list.visible-height - (i + 1) * Theme.row-h;
+                }
             }
-            if State.perm-create-channels : ChipButton {
-                icon: IconSet.Plus;
+            pure function row-y(i: int) -> length {
+                return roster.absolute-position.y + list.content-y + (i + 0.8) * Theme.row-h;
+            }
+            list := ListView {
+                // The list is the `RovingList` around it.
+                accessible-role: none;
+                x: Theme.gap-sm;
+                y: Theme.gap-xs;
+                width: parent.width - 2 * Theme.gap-sm;
+                height: parent.height - Theme.gap-xs;
+                mouse-drag-pan-enabled: Theme.touch;
+                // The DragArea has to be the row's parent: it watches a
+                // press through its children and takes over only past
+                // the drag's threshold. A DropArea hears no ordinary
+                // press, so it can sit in front.
+                for user[i] in State.users : DragArea {
+                    height: row.height;
+                    enabled: State.perm-move && !user.is-channel;
+                    allow-move: true;
+                    data: Logic.user-drag-data(user.client-id-lo, user.client-id-hi);
+                    row := RosterRow {
+                        user: user;
+                        index: i;
+                        drop-target: drop.has-drag;
+                        ringed: roster.has-focus && roster.current == i;
+                    }
+                    drop := DropArea {
+                        enabled: State.perm-move && user.is-channel;
+                        can-drop(e) => {
+                            Logic.can-drop-user(e.data, i) ? DragAction.move : DragAction.none
+                        }
+                        dropped(e) => {
+                            Logic.drop-user(e.data, i);
+                            e.proposed-action
+                        }
+                    }
+                }
+            }
+        }
+        // A phone's header has no room for this one.
+        if Theme.touch && State.perm-create-channels : HorizontalLayout {
+            padding-left: Theme.gap-sm;
+            padding-right: Theme.gap-sm;
+            ListRow {
                 text: Tr.channel-new;
-                show-text: root.chip-words;
+                has-icon: true;
+                icon: IconSet.Plus;
                 clicked => { Logic.channel-create(); }
             }
         }
-
-
-        // The lobby (spec §12, 1.1.5): connected, invisible, silent,
-        // until a channel is picked. The row itself is hidden; this
-        // line is what the user sees instead.
-        if State.in-lobby : Rectangle {
-            height: banner.preferred-height + 2 * Theme.gap-sm;
-            border-radius: Theme.radius-md;
-            background: Theme.bg-tertiary;
-            banner := Text {
-                x: Theme.gap-md;
-                y: Theme.gap-sm;
-                width: parent.width - 2 * Theme.gap-md;
-                text: Tr.lobby-banner;
-                color: Theme.text-muted;
-                font-size: Theme.font-sm;
-                wrap: word-wrap;
-            }
+        if Theme.touch && State.in-call : HorizontalLayout {
+            padding: Theme.gap-md;
+            PhoneCallCard { }
         }
-
-        list := ListView {
-            vertical-stretch: 1;
-            // Fluent's ScrollView does not pan on a drag; a finger needs
-            // it to (ANDROID-SPEC.md D27).
-            mouse-drag-pan-enabled: State.touch-host;
-            // Each row sits inside a DragArea (users are sources) with
-            // a DropArea in front (channels are targets). The DragArea
-            // must be the row's *parent*: it watches the press through
-            // its children and only takes over past the drag
-            // threshold, so clicks still reach the row's TouchArea. A
-            // DropArea ignores ordinary mouse events, so it can sit in
-            // front without stealing clicks.
-            for user[i] in State.users : DragArea {
-                height: row.height;
-                enabled: State.perm-move && !user.is-channel;
-                allow-move: true;
-                data: Logic.user-drag-data(user.client-id-lo, user.client-id-hi);
-                row := UserRowView {
-                    user: user;
-                    index: i;
-                    drop-target: drop.has-drag;
-                }
-                drop := DropArea {
-                    enabled: State.perm-move && user.is-channel;
-                    can-drop(e) => {
-                        Logic.can-drop-user(e.data, i) ? DragAction.move : DragAction.none
-                    }
-                    dropped(e) => {
-                        Logic.drop-user(e.data, i);
-                        e.proposed-action
-                    }
-                }
-            }
-        }
-
-        // Stream stats — visible while sharing, amber when the sender
-        // is shedding fps for lossy viewers.
-        if State.stream-stats != "" : Rectangle {
-            height: stats.preferred-height + 2 * Theme.gap-sm;
-            border-radius: Theme.radius-md;
-            background: Theme.bg-primary;
-            stats := Text {
-                x: Theme.gap-sm;
-                width: parent.width - 2 * Theme.gap-sm;
-                text: State.stream-stats;
-                color: State.stream-degraded ? Theme.warning : Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        // Status block. Compact: the status and the latency on one
-        // line (the resource line is for the desktop's curious).
-        if root.compact : HorizontalLayout {
-            spacing: Theme.gap-sm;
-            StatusLine { horizontal-stretch: 0; }
-            LatencyLine { horizontal-stretch: 1; }
-        }
-        if !root.compact : VerticalLayout {
-            spacing: 2px;
-            StatusLine { }
-            LatencyLine { }
-            Text {
-                text: State.resource-line;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                overflow: elide;
-            }
-        }
-
-        // ── Control bar: mic / headphones / screen / camera / record ─
-        // Record only where it fits beside the others (`record-fits`);
-        // Channel view's bar always has it.
-        Rectangle {
-            height: root.compact ? 44px : 52px;
-            border-radius: Theme.radius-md;
-            background: Theme.bg-primary;
-            HorizontalLayout {
-                padding: root.compact ? 2px : 6px;
-                spacing: Theme.gap-xs;
-                alignment: space-around;
-                MicBtn { }
-                DeafenBtn { }
-                // A phone cannot share its screen (ANDROID-SPEC.md §9.4):
-                // no button that could only fail.
-                if !State.touch-host : ShareBtn { }
-                if State.camera-available : CameraBtn { }
-                if RecordGate.shown && root.record-fits : RecordBtn { }
-                // Compact: Disconnect joins the bar.
-                if root.compact : HangUpBtn { }
-            }
-        }
-
-        // In a call: Leave call, red, back to the lobby. In the lobby:
-        // Disconnect, blue, back to the connect page.
-        if !root.compact : Btn {
-            text: State.in-call ? Tr.leave-call : Tr.disconnect;
-            accent: !State.in-call;
-            danger: State.in-call;
-            clicked => { Logic.hang-up(); }
+        if !Theme.touch : VerticalLayout {
+            padding: Theme.gap-sm;
+            padding-bottom: Theme.gap-xs;
+            spacing: Theme.gap-xs;
+            CallCard { focus-tick: root.call-tick; }
+            LinkLine { }
         }
     }
-
 }

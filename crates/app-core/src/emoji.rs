@@ -35,7 +35,7 @@ pub(crate) fn strip_variation_selectors(input: &str) -> String {
 /// [`replace_shortcodes`], then [`strip_variation_selectors`]: a message
 /// as it is shown. The send path stripped the selectors too, so they
 /// were gone from history for good, though only the display needs it
-/// gone (review 2026-10, P3-49).
+/// gone.
 #[must_use]
 pub fn for_display(input: &str) -> String {
     strip_variation_selectors(&replace_shortcodes(input))
@@ -127,7 +127,7 @@ mod tests {
         );
         assert_eq!(strip_variation_selectors("plain"), "plain");
         // The display path normalizes; the send path keeps what was
-        // typed (P3-49).
+        // typed.
         assert_eq!(
             for_display("\u{26a0}\u{fe0f} watch out"),
             "\u{26a0} watch out"

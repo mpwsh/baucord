@@ -1,0 +1,140 @@
+// gallery.slint — a picture over the whole window, with the ones
+// before and after it.
+
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic } from "globals.slint";
+import { Held, PageRect } from "kit/overlays.slint";
+import { ToolIcon } from "kit/buttons.slint";
+
+component Step inherits ToolIcon {
+    size: 44px;
+    icon-size: Theme.icon-lg;
+    faced: true;
+}
+
+export component Gallery inherits Held {
+    in property <PageRect> page;
+    /// A phone, or a window as narrow as one: the picture has it all.
+    in property <bool> compact: false;
+    callback closed();
+
+    function close() {
+        Logic.viewer-close();
+        root.closed();
+    }
+
+    /// The picture before or after. At the end of them the button that
+    /// asked is gone.
+    function step(by: int) {
+        Logic.viewer-step(by);
+        if (by < 0 ? !State.viewer-has-prev : !State.viewer-has-next) { leave.take-focus(); }
+    }
+
+    background: root.compact ? #000000 : #000000CC;
+    accessible-label: State.viewer-heading;
+    opened => { leave.take-focus(); }
+    first => { if (Theme.touch) { save.take-focus(); } else { root.first-tick += 1; } }
+    cancelled => { root.close(); }
+    key(ev) => {
+        if (ev.text == Key.LeftArrow) {
+            if (State.viewer-has-prev) { root.step(-1); }
+            return accept;
+        }
+        if (ev.text == Key.RightArrow) {
+            if (State.viewer-has-next) { root.step(1); }
+            return accept;
+        }
+        reject
+    }
+    property <int> first-tick: 0;
+    TouchArea { clicked => { root.close(); } }
+    Rectangle {
+        x: root.page.x;
+        y: root.page.y;
+        width: root.page.width;
+        height: root.page.height;
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            padding: root.compact ? 0px : Theme.gap-lg;
+            spacing: root.compact ? 0px : Theme.gap-md;
+            HorizontalLayout {
+                height: Theme.header-h;
+                padding-left: root.compact ? Theme.margin : 0px;
+                padding-right: root.compact ? Theme.gap-xs : 0px;
+                Text {
+                    text: State.viewer-heading;
+                    color: Theme.strong;
+                    font-size: Theme.body;
+                    font-weight: Theme.semibold;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: Theme.gap-xs;
+                        // A phone has no clipboard for pictures.
+                        if !Theme.touch : ToolIcon {
+                            property <int> tick: root.first-tick;
+                            changed tick => { self.take-focus(); }
+                            icon: IconSet.Copy;
+                            name: Tr.menu-copy-image;
+                            tip-below: true;
+                            clicked => { Logic.viewer-copy(); }
+                        }
+                        save := ToolIcon {
+                            icon: IconSet.Download;
+                            name: Tr.menu-save-image;
+                            tip-below: true;
+                            clicked => { Logic.viewer-save(); }
+                        }
+                        leave := ToolIcon {
+                            icon: IconSet.X;
+                            name: Tr.close;
+                            tip-below: true;
+                            clicked => { root.close(); }
+                        }
+                    }
+                }
+            }
+            picture := Rectangle {
+                vertical-stretch: 1;
+                // Room for the steps beside it, except where it has the
+                // whole width and they sit on its edges.
+                property <length> side: root.compact ? 0px : 44px + Theme.gap-md;
+                property <length> room-w: self.width - 2 * self.side;
+                property <float> src-w: Math.max(1, State.viewer-image.width);
+                property <float> src-h: Math.max(1, State.viewer-image.height);
+                property <float> fit: Math.min(self.room-w / 1px / self.src-w, self.height / 1px / self.src-h);
+                Image {
+                    x: picture.side;
+                    width: picture.room-w;
+                    height: parent.height;
+                    source: State.viewer-image;
+                    image-fit: contain;
+                }
+                // Over the pixels only: a press beside them closes.
+                TouchArea {
+                    width: picture.src-w * picture.fit * 1px;
+                    height: picture.src-h * picture.fit * 1px;
+                }
+                if State.viewer-has-prev : Step {
+                    x: root.compact ? Theme.gap-sm : 0px;
+                    icon: IconSet.ChevronLeft;
+                    name: Tr.image-previous;
+                    clicked => { root.step(-1); }
+                }
+                if State.viewer-has-next : Step {
+                    x: parent.width - self.width - (root.compact ? Theme.gap-sm : 0px);
+                    icon: IconSet.ChevronRight;
+                    name: Tr.image-next;
+                    clicked => { root.step(1); }
+                }
+            }
+        }
+    }
+}

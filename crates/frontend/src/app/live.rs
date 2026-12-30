@@ -21,6 +21,7 @@
 //! A child of `app`: everything private to `AppState` is in reach
 //! through `super::*`, so these are the same methods, only filed.
 
+use app_core::chat::{ChatItem, FileMeta};
 use client::protocol::recording::{
     clock_label, RecordingDenyReason, RecordingItem, RecordingStopReason, TranscriptFile,
 };
@@ -31,10 +32,112 @@ use super::*;
 /// The "Server" conversation's key: no account has it.
 pub(crate) const SERVER_CONV_KEY: client::UserId = [0xFE; 32];
 
+/// Set in a transcript card's id: no recording's id is this high.
+const TRANSCRIPT_CARD: u64 = 1 << 62;
+
 /// A transcript card's id in the "Server" conversation: apart from the
 /// recordings' own ids (their `rec_id`).
 fn transcript_card_id(rec_id: u64, index: usize) -> u64 {
-    (1 << 62) | (rec_id << 2) | (index as u64 & 3)
+    TRANSCRIPT_CARD | (rec_id << 2) | (index as u64 & 3)
+}
+
+/// The rows a page of older recordings could take: for each, its line,
+/// a day divider and its card, the transcript's line and three cards.
+const PAGE_ROOM: u16 = 175;
+
+/// How long the "Load earlier" row waits for a page before it can be
+/// asked for again: a server whose store did not answer says nothing.
+const PAGE_WAIT: Duration = Duration::from_secs(10);
+
+/// The oldest recording in the "Server" conversation, which an older
+/// page goes on from.
+fn oldest_recording(rows: &[ChatItem]) -> Option<u64> {
+    rows.iter()
+        .filter_map(ChatItem::message_id)
+        .filter(|id| id & TRANSCRIPT_CARD == 0)
+        .min()
+}
+
+/// What a recording is, on the line over its card.
+fn recording_line(item: &RecordingItem) -> String {
+    t!(
+        "recording-card",
+        "channel" => item.channel.as_str(),
+        "duration" => clock_label(item.duration_ms),
+        "name" => item.started_by.as_str()
+    )
+}
+
+/// A row of the "Server" conversation, `id`, about a recording started
+/// at `started_at`.
+fn server_meta(id: u64, started_at: u64) -> Meta {
+    Meta {
+        id,
+        ts: format_wall_time(started_at),
+        ts_ms: started_at,
+        day: local_day(started_at),
+        user: t!("server"),
+        author: None,
+        own: false,
+        pending: false,
+    }
+}
+
+fn recording_file(item: &RecordingItem) -> FileMeta {
+    FileMeta {
+        blob: item.blob_id,
+        name: item.file_name.clone(),
+        mime: "audio/wav".to_string(),
+        size: u32::try_from(item.size).unwrap_or(u32::MAX),
+    }
+}
+
+fn transcript_file(file: &TranscriptFile) -> FileMeta {
+    FileMeta {
+        blob: file.blob_id,
+        name: file.file_name.clone(),
+        mime: file.mime.clone(),
+        size: u32::try_from(file.size).unwrap_or(u32::MAX),
+    }
+}
+
+/// A page of older recordings, each with its transcript, as rows to put
+/// in front: what `push_recording_card` and `push_transcript_cards`
+/// append for a newer one, oldest first.
+fn page_rows(page: &[(&RecordingItem, Vec<TranscriptFile>)]) -> Vec<ChatItem> {
+    let mut rows = Vec::new();
+    let mut day = None;
+    for (item, transcript) in page {
+        let meta = server_meta(item.rec_id, item.started_at);
+        // Before the line, which belongs to the card under it.
+        if day != Some(meta.day) {
+            day = Some(meta.day);
+            rows.push(ChatItem::DayMarker {
+                label: day_label(meta.day),
+                day: meta.day,
+            });
+        }
+        rows.push(ChatItem::System {
+            body: recording_line(item),
+        });
+        rows.push(ChatItem::File {
+            meta,
+            file: recording_file(item),
+        });
+        if transcript.is_empty() {
+            continue;
+        }
+        rows.push(ChatItem::System {
+            body: t!("recording-transcript-card", "channel" => item.channel.as_str()),
+        });
+        for (i, file) in transcript.iter().enumerate() {
+            rows.push(ChatItem::File {
+                meta: server_meta(transcript_card_id(item.rec_id, i), item.started_at),
+                file: transcript_file(file),
+            });
+        }
+    }
+    rows
 }
 
 /// A recording running in a channel, as this session knows it.
@@ -42,6 +145,8 @@ fn transcript_card_id(rec_id: u64, index: usize) -> u64 {
 pub(crate) struct Running {
     pub since: Instant,
     pub by: String,
+    /// Its people are under this in [`Live::recorded`].
+    pub rec_id: u64,
 }
 
 /// The per-session state of this module.
@@ -51,10 +156,20 @@ pub(crate) struct Live {
     pub clocks: HashMap<u16, Instant>,
     /// Recordings running, by channel.
     pub recording: HashMap<u16, Running>,
+    /// The server fixes who is recorded when it starts
+    /// (`features::FIXED_RECORDINGS`).
+    pub fixed_recordings: bool,
+    /// Whom each recording is of, by its id: a new channel list clears
+    /// `recording`, and the server names what runs again without this.
+    /// Unknown when it ran before we connected, and on a server that
+    /// adds whoever joins.
+    pub recorded: HashMap<u64, HashSet<client::UserId>>,
     /// Our recordings, by their file.
     pub items: HashMap<[u8; 32], RecordingItem>,
-    /// Older recordings exist on the server.
-    pub more: bool,
+    /// An older page is asked for (`load_older_recordings`), counted so
+    /// that its timeout ends no later one.
+    page_asked: Option<u32>,
+    pages_asked: u32,
     /// Streamed downloads in progress: the file and where its card is.
     pub downloads: HashMap<[u8; 32], (String, u64)>,
     /// Transcript files shown, by their blob: their recording, name and
@@ -179,17 +294,30 @@ impl AppState {
 
     pub(super) fn take_recording_started(
         &mut self,
+        rec_id: u64,
         channel_id: u16,
         elapsed_ms: u64,
         by_name: &str,
     ) {
         let fresh = elapsed_ms < 5_000;
+        // The server says 0 only to the people there at the start.
+        if elapsed_ms == 0 && self.session.live.fixed_recordings {
+            let people = self
+                .session
+                .users
+                .iter()
+                .filter(|(_, u)| u.channel_id == channel_id)
+                .filter_map(|(id, _)| self.account_of(*id))
+                .collect();
+            self.session.live.recorded.insert(rec_id, people);
+        }
         let name = self.channel_name(channel_id);
         self.session.live.recording.insert(
             channel_id,
             Running {
                 since: since(elapsed_ms),
                 by: by_name.to_string(),
+                rec_id,
             },
         );
         if fresh {
@@ -218,7 +346,6 @@ impl AppState {
         self.session.live.recording.remove(&channel_id);
         let name = self.channel_name(channel_id);
         let duration = clock_label(duration_ms);
-        let why = t!(stop_reason_key(reason));
         let line = if let (RecordingStopReason::Stopped, Some(by)) = (reason, by_name) {
             t!(
                 "activity-recording-stopped-by",
@@ -231,7 +358,7 @@ impl AppState {
                 "activity-recording-ended",
                 "channel" => name.as_str(),
                 "duration" => duration.as_str(),
-                "reason" => why.as_str()
+                "why" => stop_reason(reason)
             )
         };
         self.push_activity(&line);
@@ -243,7 +370,27 @@ impl AppState {
         self.sync_voice_room();
     }
 
-    pub(super) fn take_recording_denied(&mut self, reason: RecordingDenyReason) {
+    /// `client_id` came into a room after its recording started, and the
+    /// people being recorded should not take their words for kept.
+    pub(super) fn not_recorded(&self, client_id: u64, channel_id: u16) -> bool {
+        self.session
+            .live
+            .recording
+            .get(&channel_id)
+            .and_then(|rec| self.session.live.recorded.get(&rec.rec_id))
+            .zip(self.account_of(client_id))
+            .is_some_and(|(people, user)| !people.contains(&user))
+    }
+
+    pub(super) fn take_recording_denied(&mut self, channel_id: u16, reason: RecordingDenyReason) {
+        // We pressed Record in a room whose recording we are not in: we
+        // may still stop it, as from anywhere.
+        if reason == RecordingDenyReason::AlreadyRecording
+            && !self.session.live.recording.contains_key(&channel_id)
+        {
+            self.ask_stop_recording(channel_id);
+            return;
+        }
         self.show_toast(ToastKind::Warning, &t!(deny_reason_key(reason)));
     }
 
@@ -269,12 +416,24 @@ impl AppState {
     /// is not (it was typed).
     pub(super) fn ask_stop_recording(&mut self, channel_id: u16) {
         let name = self.channel_name(channel_id);
-        self.session.chat.pending_confirm = Some(Confirm::StopRecording { channel_id });
-        let s = self.main.global::<State>();
-        s.set_confirm_title(t!("recording-stop-title", "channel" => name.as_str()).into());
-        s.set_confirm_body(t!("recording-stop-body").into());
-        s.set_confirm_label(t!("recording-stop").into());
-        s.set_confirm_open(true);
+        let live = &self.session.live;
+        let body = match live.recording.get(&channel_id) {
+            None => t!("recording-stop-body-outside"),
+            Some(running) => match live.recorded.get(&running.rec_id) {
+                Some(people) => t!("recording-stop-body", "count" => people.len()),
+                None => t!("recording-stop-body-unknown"),
+            },
+        };
+        self.ask(
+            Confirm::StopRecording { channel_id },
+            &Question {
+                title: t!("recording-stop-title", "channel" => name.as_str()),
+                body,
+                label: t!("recording-stop"),
+                keep: Some(t!("recording-keep")),
+                grave: false,
+            },
+        );
     }
 
     pub(super) fn stop_recording(&mut self, channel_id: u16) {
@@ -289,7 +448,7 @@ impl AppState {
     /// `/record`, `/record stop`: in our channel.
     pub(super) fn handle_record_command(&mut self, args: &str) {
         let Some(channel_id) = self.our_channel().filter(|_| !self.in_lobby()) else {
-            self.push_command_output(&t!("recording-not-in-channel"));
+            self.push_command_output(&t!("recording-join-first"));
             return;
         };
         if args.trim().eq_ignore_ascii_case("stop") {
@@ -309,7 +468,7 @@ impl AppState {
             .dm_meta
             .entry(SERVER_CONV_KEY)
             .or_insert_with(|| DmMeta {
-                name: t!("server-conv"),
+                name: t!("server"),
                 unread: 0,
                 last_ts: 0,
                 last_msg_id: 0,
@@ -325,22 +484,8 @@ impl AppState {
     }
 
     fn push_recording_card(&mut self, item: &RecordingItem) {
-        let meta = Meta {
-            id: item.rec_id,
-            ts: format_wall_time(item.started_at),
-            ts_ms: item.started_at,
-            day: local_day(item.started_at),
-            user: t!("server-conv"),
-            author: None,
-            own: false,
-            pending: false,
-        };
-        let file = app_core::chat::FileMeta {
-            blob: item.blob_id,
-            name: item.file_name.clone(),
-            mime: "audio/wav".to_string(),
-            size: u32::try_from(item.size).unwrap_or(u32::MAX),
-        };
+        let meta = server_meta(item.rec_id, item.started_at);
+        let file = recording_file(item);
         self.session.live.items.insert(item.blob_id, item.clone());
         if let Some(conv) = self.session.chat.dm_meta.get_mut(&SERVER_CONV_KEY)
             && item.started_at >= conv.last_ts
@@ -350,13 +495,9 @@ impl AppState {
             conv.preview_mine = false;
         }
         self.with_conversation(Some(SERVER_CONV_KEY), |app| {
-            let line = t!(
-                "recording-card",
-                "channel" => item.channel.as_str(),
-                "duration" => clock_label(item.duration_ms),
-                "name" => item.started_by.as_str()
-            );
-            app.push_system_here(&line);
+            // Before the line, which belongs to the card under it.
+            app.mark_day(meta.day);
+            app.push_system_here(&recording_line(item));
             app.push_file_here(&meta, file);
         });
         if let Some(files) = self.session.live.waiting_transcripts.remove(&item.rec_id) {
@@ -384,30 +525,14 @@ impl AppState {
         let started_at = item.started_at;
         let channel = item.channel.clone();
         self.with_conversation(Some(SERVER_CONV_KEY), |app| {
+            app.mark_day(local_day(started_at));
             app.push_system_here(&t!(
                 "recording-transcript-card",
                 "channel" => channel.as_str()
             ));
             for (i, f) in fresh.iter().enumerate() {
-                let meta = Meta {
-                    id: transcript_card_id(rec_id, i),
-                    ts: format_wall_time(started_at),
-                    ts_ms: started_at,
-                    day: local_day(started_at),
-                    user: t!("server-conv"),
-                    author: None,
-                    own: false,
-                    pending: false,
-                };
-                app.push_file_here(
-                    &meta,
-                    app_core::chat::FileMeta {
-                        blob: f.blob_id,
-                        name: f.file_name.clone(),
-                        mime: f.mime.clone(),
-                        size: u32::try_from(f.size).unwrap_or(u32::MAX),
-                    },
-                );
+                let meta = server_meta(transcript_card_id(rec_id, i), started_at);
+                app.push_file_here(&meta, transcript_file(f));
             }
         });
     }
@@ -452,19 +577,126 @@ impl AppState {
         self.rebuild_dms_model();
     }
 
-    /// Our recordings, newest first, after `Session` (or an older page).
+    /// Our recordings, newest first: after `Session`, or an older page
+    /// (`load_older_recordings`).
     pub(super) fn take_recordings(&mut self, items: &[RecordingItem], more: bool) {
+        self.older_page_done();
         if items.is_empty() && !self.session.chat.dm_order.contains(&SERVER_CONV_KEY) {
             return;
         }
         self.ensure_server_conv();
-        self.session.live.more = more;
-        for item in items.iter().rev() {
-            if !self.session.live.items.contains_key(&item.blob_id) {
-                self.push_recording_card(item);
+        // Older than everything shown: in front. Told by the ids, not by
+        // having asked, so a page that comes late still goes there.
+        let oldest = self.with_conversation(Some(SERVER_CONV_KEY), |app| {
+            app.session.chat.history_more = more;
+            oldest_recording(app.history.rows())
+        });
+        if self.session.chat.active_dm == Some(SERVER_CONV_KEY) {
+            self.main.global::<State>().set_history_more(more);
+        }
+        if oldest.is_some_and(|oldest| items.iter().all(|i| i.rec_id < oldest)) {
+            self.prepend_recordings(items);
+        } else {
+            for item in items.iter().rev() {
+                if !self.session.live.items.contains_key(&item.blob_id) {
+                    self.push_recording_card(item);
+                }
             }
         }
         self.note_unseen(items);
+    }
+
+    /// An older page, in front of what the conversation shows but for
+    /// its first line, which says what the conversation is.
+    fn prepend_recordings(&mut self, items: &[RecordingItem]) {
+        let live = &mut self.session.live;
+        let mut page = Vec::with_capacity(items.len());
+        for item in items.iter().rev() {
+            live.items.insert(item.blob_id, item.clone());
+            let transcript = live
+                .waiting_transcripts
+                .remove(&item.rec_id)
+                .unwrap_or_default();
+            for f in &transcript {
+                live.transcript_files
+                    .insert(f.blob_id, (item.rec_id, f.file_name.clone(), f.size));
+            }
+            page.push((item, transcript));
+        }
+        let mut rows = page_rows(&page);
+        if rows.is_empty() {
+            return;
+        }
+        let lead = ChatItem::System {
+            body: t!("server-conv-lead"),
+        };
+        let last_day = rows.iter().rev().find_map(ChatItem::day);
+        self.with_conversation(Some(SERVER_CONV_KEY), |app| {
+            let has_lead = matches!(
+                (app.history.rows().first(), &lead),
+                (Some(ChatItem::System { body: first }), ChatItem::System { body }) if first == body
+            );
+            if has_lead {
+                rows.insert(0, lead);
+            }
+            let inserted = app.history.prepend_rows(rows);
+            app.sync_prepend(inserted);
+            if has_lead && let Some(delta) = app.history.remove_row(inserted) {
+                app.sync_range(&delta);
+            }
+            // The divider that used to come first is one too many when
+            // the page ends on the same day.
+            let redundant = matches!(
+                app.history.rows().get(inserted),
+                Some(ChatItem::DayMarker { day, .. }) if Some(*day) == last_day
+            );
+            if redundant && let Some(delta) = app.history.remove_row(inserted) {
+                app.sync_range(&delta);
+            }
+        });
+    }
+
+    /// "Load earlier" in the Server conversation: the recordings before
+    /// the oldest one shown.
+    pub(super) fn load_older_recordings(&mut self) {
+        if self.session.live.page_asked.is_some() {
+            return;
+        }
+        if !self.history.room_for_page(PAGE_ROOM) {
+            self.push_system_here(&t!("chat-earlier-limit"));
+            return;
+        }
+        let before = oldest_recording(self.history.rows());
+        self.session.live.pages_asked += 1;
+        let page = self.session.live.pages_asked;
+        self.session.live.page_asked = Some(page);
+        self.main.global::<State>().set_history_loading(true);
+        self.network
+            .tx
+            .send(NetworkControl::Send(ClientMessage::FetchRecordings {
+                before,
+            }))
+            .ok();
+        slint::Timer::single_shot(PAGE_WAIT, move || {
+            with_current(|app| {
+                if app.session.live.page_asked == Some(page) {
+                    app.older_page_done();
+                }
+            });
+        });
+    }
+
+    fn older_page_done(&mut self) {
+        if self.session.live.page_asked.take().is_some()
+            && self.session.chat.active_dm == Some(SERVER_CONV_KEY)
+        {
+            self.main.global::<State>().set_history_loading(false);
+        }
+    }
+
+    /// The Server conversation's older page is on its way.
+    pub(super) fn older_page_asked(&self) -> bool {
+        self.session.live.page_asked.is_some()
     }
 
     /// A recording we were in is ready.
@@ -485,8 +717,23 @@ impl AppState {
             .ok();
     }
 
-    /// "Remove from my list" on a recording's card, or on one of its
-    /// transcript's: the recording and its transcript go together.
+    /// "Remove recording…" on a card: asked first, since a recording
+    /// off the list has no way back onto it.
+    pub(super) fn ask_remove_recording(&mut self, blob: [u8; 32]) {
+        self.ask(
+            Confirm::RemoveRecording { blob },
+            &Question {
+                title: t!("recording-remove-title"),
+                body: t!("recording-remove-body"),
+                label: t!("remove"),
+                keep: None,
+                grave: true,
+            },
+        );
+    }
+
+    /// Off our list, from the recording's card or from its transcript's:
+    /// the two go together.
     pub(super) fn remove_recording(&mut self, blob: [u8; 32]) {
         let blob = match self.session.live.transcript_files.get(&blob) {
             Some(&(rec_id, _, _)) => {
@@ -633,12 +880,8 @@ impl AppState {
                 });
             });
         if let Err(e) = spawned {
-            let error = e.to_string();
-            self.show_error(&t!(
-                "file-save-error",
-                "name" => shown_name.as_str(),
-                "error" => error.as_str()
-            ));
+            log::warn!("saving {shown_name}: no thread: {e}");
+            self.show_error(&t!("file-save-error", "name" => shown_name.as_str()));
         }
     }
 
@@ -658,27 +901,125 @@ impl AppState {
     }
 }
 
-fn stop_reason_key(reason: RecordingStopReason) -> &'static str {
+/// Which of its sentences `activity-recording-ended` is.
+fn stop_reason(reason: RecordingStopReason) -> &'static str {
     match reason {
-        RecordingStopReason::Stopped => "recording-reason-stopped",
-        RecordingStopReason::Empty => "recording-reason-empty",
-        RecordingStopReason::TimeLimit => "recording-reason-time-limit",
-        RecordingStopReason::StorageFull => "recording-reason-storage",
-        RecordingStopReason::ChannelGone => "recording-reason-channel-gone",
-        RecordingStopReason::ServerRestart => "recording-reason-restart",
-        RecordingStopReason::Interrupted => "recording-reason-interrupted",
+        RecordingStopReason::Stopped => "stopped",
+        RecordingStopReason::Empty => "empty",
+        RecordingStopReason::TimeLimit => "time-limit",
+        RecordingStopReason::StorageFull => "storage",
+        RecordingStopReason::ChannelGone => "channel-gone",
+        RecordingStopReason::ServerRestart => "restart",
+        RecordingStopReason::Interrupted => "interrupted",
     }
 }
 
 fn deny_reason_key(reason: RecordingDenyReason) -> &'static str {
     match reason {
         RecordingDenyReason::NoPermission => "recording-denied-permission",
-        RecordingDenyReason::NotInChannel => "recording-denied-channel",
+        RecordingDenyReason::NotInChannel => "recording-join-first",
         RecordingDenyReason::AlreadyRecording => "recording-denied-already",
         RecordingDenyReason::NotRecording => "recording-denied-not-recording",
         RecordingDenyReason::Unavailable => "recording-denied-unavailable",
         RecordingDenyReason::Busy => "recording-denied-busy",
         RecordingDenyReason::StorageFull => "recording-denied-storage",
         RecordingDenyReason::OldClients => "recording-denied-old-clients",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recording(rec_id: u64) -> RecordingItem {
+        RecordingItem {
+            rec_id,
+            channel: "Lounge".into(),
+            started_at: 1_790_000_000_000,
+            duration_ms: 60_000,
+            started_by: "Ana".into(),
+            reason: RecordingStopReason::Stopped,
+            blob_id: [rec_id as u8; 32],
+            file_name: format!("{rec_id}.wav"),
+            size: 1024,
+            sample_rate: 48_000,
+            seen: true,
+        }
+    }
+
+    fn transcript(blob: u8) -> TranscriptFile {
+        TranscriptFile {
+            blob_id: [blob; 32],
+            file_name: "t.txt".into(),
+            mime: "text/plain".into(),
+            size: 10,
+        }
+    }
+
+    #[test]
+    fn an_older_page_starts_below_the_oldest_recording_shown() {
+        let (old, new) = (recording(7), recording(9));
+        let rows = page_rows(&[(&old, vec![transcript(1)]), (&new, Vec::new())]);
+        // A transcript's id is not a recording's, whatever its value.
+        assert_eq!(oldest_recording(&rows), Some(7));
+        assert_eq!(oldest_recording(&[]), None);
+    }
+
+    #[test]
+    fn a_page_reads_oldest_first_with_each_transcript_under_its_recording() {
+        let (old, new) = (recording(7), recording(9));
+        let rows = page_rows(&[
+            (&old, vec![transcript(1), transcript(2)]),
+            (&new, Vec::new()),
+        ]);
+        let ids: Vec<u64> = rows.iter().filter_map(ChatItem::message_id).collect();
+        assert_eq!(
+            ids,
+            [7, transcript_card_id(7, 0), transcript_card_id(7, 1), 9]
+        );
+        // One divider: both are of the same day.
+        let days = rows
+            .iter()
+            .filter(|r| matches!(r, ChatItem::DayMarker { .. }))
+            .count();
+        assert_eq!(days, 1);
+    }
+
+    #[test]
+    fn a_day_starts_over_the_line_of_its_first_recording() {
+        let old = recording(7);
+        let new = RecordingItem {
+            started_at: old.started_at + 86_400_000,
+            ..recording(9)
+        };
+        let rows = page_rows(&[(&old, Vec::new()), (&new, Vec::new())]);
+        let kinds: String = rows
+            .iter()
+            .map(|r| match r {
+                ChatItem::DayMarker { .. } => 'd',
+                ChatItem::System { .. } => 'l',
+                ChatItem::File { .. } => 'f',
+                _ => '?',
+            })
+            .collect();
+        // The line says what the card under it is: nothing between them.
+        assert_eq!(kinds, "dlfdlf");
+    }
+
+    #[test]
+    fn a_page_of_recordings_fits_the_room_asked_for_it() {
+        // The server's page is 50 recordings (`LIST_PAGE`), each with up
+        // to three transcript files.
+        let items: Vec<RecordingItem> = (1..=50)
+            .map(|id| RecordingItem {
+                started_at: 1_790_000_000_000 + id * 86_400_000,
+                ..recording(id)
+            })
+            .collect();
+        let page: Vec<_> = items
+            .iter()
+            .map(|i| (i, vec![transcript(1), transcript(2), transcript(3)]))
+            .collect();
+        assert!(page_rows(&page).len() <= 2 * usize::from(PAGE_ROOM));
     }
 }

@@ -25,16 +25,12 @@ pub enum Label {
     Volume,
     MuteForMe,
     UnmuteForMe,
-    ResetAudio,
     WatchStream,
     Message,
-    Role,
-    RoleName(Role),
-    MoveTo,
-    /// Verbatim text — a channel's name in the "Move to" submenu.
-    Text(String),
+    ShowProfile,
+    /// Opens the staff dialog: [`moderation_menu`] and the two pickers.
+    Moderate,
     ChannelKick,
-    Mute,
     MuteVoice,
     MuteChat,
     UnmuteVoice,
@@ -52,6 +48,15 @@ pub enum Label {
     SaveImage,
     CopyImage,
     SaveFile,
+    OpenFile,
+    CancelTransfer,
+    /// Open the message's one link, or the one to this address among
+    /// several.
+    OpenLink,
+    OpenLinkTo(String),
+    /// A long message: all of it, or its first lines.
+    ShowMore,
+    ShowLess,
     Cut,
     Paste,
     /// 1.2 (`SAFETY`): stop seeing and hearing someone.
@@ -73,7 +78,7 @@ pub enum Label {
 /// remembered when it opened the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Informational or submenu header: nothing to do.
+    /// Informational: nothing to do.
     None,
     /// Start or stop the channel's recording (1.5).
     RecordingStart(u16),
@@ -86,13 +91,10 @@ pub enum Action {
     /// pick.
     Volume,
     MuteForMe,
-    ResetAudio,
     Watch,
     Message,
-    /// Make this the user's one role (the built-ins nest; a custom
-    /// role is a whole set), by the server's role id.
-    SetRole(u32),
-    MoveTo(u16),
+    ShowProfile,
+    Moderate,
     ChannelKick,
     MuteVoice,
     MuteChat,
@@ -113,6 +115,15 @@ pub enum Action {
     CopyImage,
     /// Fetch a file card's blob into the Downloads folder.
     SaveFile,
+    /// Open a file card's saved file.
+    OpenFile,
+    /// Stop a file card's upload or download, or a picture's.
+    CancelTransfer,
+    /// Open the message's link with this index in
+    /// [`crate::markdown::links`].
+    OpenLink(usize),
+    /// Show all of a long message (`true`) or its first lines.
+    Unfold(bool),
     Cut,
     Copy,
     Paste,
@@ -137,8 +148,6 @@ pub struct Entry {
     pub separator: bool,
     /// Destructive: drawn in the danger color.
     pub danger: bool,
-    /// A second column that opens beside this entry.
-    pub submenu: Vec<Entry>,
 }
 
 impl Entry {
@@ -149,20 +158,12 @@ impl Entry {
             enabled: true,
             separator: false,
             danger: false,
-            submenu: Vec::new(),
         }
     }
 
     fn disabled(label: Label) -> Self {
         Self {
             enabled: false,
-            ..Self::new(label, Action::None)
-        }
-    }
-
-    fn submenu(label: Label, submenu: Vec<Entry>) -> Self {
-        Self {
-            submenu,
             ..Self::new(label, Action::None)
         }
     }
@@ -200,7 +201,7 @@ pub struct Session {
     pub create_channels: bool,
     /// The server takes blocks and reports (`features::SAFETY`).
     pub safety: bool,
-    /// Our highest rank across our roles; the role submenu offers
+    /// Our highest rank across our roles; the role picker offers
     /// roles up to it.
     pub our_rank: u16,
 }
@@ -219,15 +220,15 @@ pub struct UserFacts {
     pub local_muted: bool,
     /// Rank strictly below ours: mutes apply.
     pub outranked: bool,
-    /// Holds the admin role: kick and ban never apply (spec §12).
+    /// Holds the admin role: kick and ban never apply (DECISIONS.md S10).
     pub is_admin: bool,
-    /// Rank at or below ours: the role submenu applies.
+    /// Rank at or below ours: their role may be changed.
     pub role_editable: bool,
     /// We own their channel (or manage all): send to the default one.
     pub channel_kickable: bool,
     pub channel_id: u16,
-    /// We blocked them: nothing of theirs reaches us, so the audio
-    /// and message entries go and Unblock takes Block's place.
+    /// We blocked them: nothing of theirs reaches us, so there is
+    /// nothing to hear, watch or write to.
     pub blocked: bool,
 }
 
@@ -240,15 +241,14 @@ pub struct ChannelFacts {
     pub from_config: bool,
 }
 
-/// A channel the "Move to" submenu can name.
+/// A channel someone can be moved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelChoice {
     pub id: u16,
     pub name: String,
 }
 
-/// A role the "Role" submenu can offer: the server's table, in rank
-/// order, with whether the user already holds it.
+/// A role of the server's table, in rank order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleChoice {
     pub id: u32,
@@ -261,116 +261,102 @@ pub struct RoleChoice {
     pub held: bool,
 }
 
-/// The menu for a user row. Empty for our own row.
+/// The menu for a user row: their volume, then at most five actions.
+/// Empty for our own row. What staff may do is behind Moderate, and
+/// blocking and reporting are on the profile ([`profile_actions`]).
 #[must_use]
-pub fn user_menu(
-    session: &Session,
-    user: &UserFacts,
-    channels: &[ChannelChoice],
-    roles: &[RoleChoice],
-) -> Vec<Entry> {
+pub fn user_menu(session: &Session, user: &UserFacts) -> Vec<Entry> {
     if user.is_us {
         return Vec::new();
     }
     let mut entries = Vec::new();
-    // A blocked person's voice, stream and messages never reach us:
-    // nothing to adjust, watch or write to.
     if !user.blocked {
-        entries.extend([
-            Entry::new(Label::Volume, Action::Volume),
-            Entry::new(
-                if user.local_muted {
-                    Label::UnmuteForMe
-                } else {
-                    Label::MuteForMe
-                },
-                Action::MuteForMe,
-            ),
-            Entry::new(Label::ResetAudio, Action::ResetAudio),
-        ]);
+        entries.push(Entry::new(Label::Volume, Action::Volume));
+        // Direct messages: members to members (spec §6).
+        if session.dm && user.role != Role::Guest {
+            entries.push(Entry::new(Label::Message, Action::Message));
+        }
         if user.sharing {
             entries.push(Entry::new(Label::WatchStream, Action::Watch));
         }
-        // Direct messages: members to members (spec §6).
-        if session.dm && user.role != Role::Guest {
-            entries.push(Entry::new(Label::Message, Action::Message).with_separator());
-        }
-    }
-    // Blocking and reporting: anyone, about anyone but themselves.
-    if session.safety {
-        entries.push(
-            if user.blocked {
-                Entry::new(Label::Unblock, Action::Unblock)
+        entries.push(Entry::new(
+            if user.local_muted {
+                Label::UnmuteForMe
             } else {
-                Entry::new(Label::Block, Action::Block)
-            }
-            .with_separator(),
-        );
-        entries.push(Entry::new(Label::Report, Action::Report));
+                Label::MuteForMe
+            },
+            Action::MuteForMe,
+        ));
     }
+    entries.push(Entry::new(Label::ShowProfile, Action::ShowProfile));
+    if may_change_role(session, user)
+        || session.move_users
+        || !moderation_menu(session, user).is_empty()
+    {
+        entries.push(Entry::new(Label::Moderate, Action::Moderate));
+    }
+    entries
+}
 
-    // Moderation, permission- and rank-gated (spec §4.1, §8).
-    let mut moderation = Vec::new();
-    if session.roles && user.role_editable && !roles.is_empty() {
-        moderation.push(Entry::submenu(
-            Label::Role,
-            roles
-                .iter()
-                .map(|r| Entry {
-                    // Roles up to our rank; the one they hold is greyed.
-                    enabled: r.rank <= session.our_rank && !r.held,
-                    ..Entry::new(
-                        r.builtin
-                            .map_or_else(|| Label::Text(r.name.clone()), Label::RoleName),
-                        Action::SetRole(r.id),
-                    )
-                })
-                .collect(),
-        ));
+/// Whether the staff dialog offers their role.
+#[must_use]
+pub fn may_change_role(session: &Session, user: &UserFacts) -> bool {
+    session.roles && user.role_editable && !user.is_us
+}
+
+/// What anyone may do about anyone but themselves, on their profile.
+#[must_use]
+pub fn profile_actions(session: &Session, user: &UserFacts) -> Vec<Entry> {
+    if user.is_us || !session.safety {
+        return Vec::new();
     }
-    if session.move_users {
-        moderation.push(Entry::submenu(
-            Label::MoveTo,
-            channels
-                .iter()
-                .map(|c| Entry {
-                    enabled: c.id != user.channel_id,
-                    ..Entry::new(Label::Text(c.name.clone()), Action::MoveTo(c.id))
-                })
-                .collect(),
-        ));
+    vec![
+        if user.blocked {
+            Entry::new(Label::Unblock, Action::Unblock)
+        } else {
+            Entry::new(Label::Block, Action::Block)
+        },
+        Entry::new(Label::Report, Action::Report),
+    ]
+}
+
+/// The staff dialog's actions, permission- and rank-gated (spec §4.1,
+/// §8). Moving them and changing their role are pickers above these.
+#[must_use]
+pub fn moderation_menu(session: &Session, user: &UserFacts) -> Vec<Entry> {
+    if user.is_us {
+        return Vec::new();
     }
+    let mut entries = Vec::new();
     if user.channel_kickable {
-        moderation.push(Entry::new(Label::ChannelKick, Action::ChannelKick));
+        entries.push(Entry::new(Label::ChannelKick, Action::ChannelKick));
     }
     if user.outranked && session.mute {
-        moderation.push(Entry::submenu(
-            Label::Mute,
-            vec![
-                Entry::new(Label::MuteVoice, Action::MuteVoice),
-                Entry::new(Label::MuteChat, Action::MuteChat),
-                Entry::new(Label::UnmuteVoice, Action::UnmuteVoice).with_separator(),
-                Entry::new(Label::UnmuteChat, Action::UnmuteChat),
-            ],
-        ));
+        entries.extend([
+            Entry::new(Label::MuteVoice, Action::MuteVoice),
+            Entry::new(Label::MuteChat, Action::MuteChat),
+            Entry::new(Label::UnmuteVoice, Action::UnmuteVoice),
+            Entry::new(Label::UnmuteChat, Action::UnmuteChat),
+        ]);
     }
     // Disconnect reaches anyone; kick and ban spare administrators
-    // (spec §12) — the server refuses the same.
+    // (DECISIONS.md S10) — the server refuses the same.
+    let mut severe = Vec::new();
     if session.disconnect {
-        moderation.push(Entry::new(Label::Disconnect, Action::Disconnect));
+        severe.push(Entry::new(Label::Disconnect, Action::Disconnect).danger());
     }
     if !user.is_admin {
         if session.kick {
-            moderation.push(Entry::new(Label::Kick, Action::Kick).danger());
+            severe.push(Entry::new(Label::Kick, Action::Kick).danger());
         }
         if session.ban {
-            moderation.push(Entry::new(Label::Ban, Action::Ban).danger());
+            severe.push(Entry::new(Label::Ban, Action::Ban).danger());
         }
     }
-    if let Some(first) = moderation.first_mut() {
+    if let Some(first) = severe.first_mut() {
         first.separator = true;
     }
-    entries.extend(moderation);
+    entries.extend(severe);
     entries
 }
 
@@ -468,7 +454,7 @@ pub fn message_menu(m: &MessageFacts) -> Vec<Entry> {
     if m.deleted {
         return Vec::new();
     }
-    // A picture is a message with a blob (spec §12, 1.1.5): its own
+    // A picture is a message with a blob (DECISIONS.md S17): its own
     // entries first, then the same delete rule as text below.
     let mut entries = match m.kind {
         MessageKind::Image => {
@@ -510,6 +496,57 @@ pub fn message_menu(m: &MessageFacts) -> Vec<Entry> {
     if m.reportable {
         entries.push(Entry::new(Label::ReportMessage, Action::ReportMessage).with_separator());
         entries.push(Entry::new(Label::BlockAuthor, Action::BlockAuthor));
+    }
+    entries
+}
+
+/// Where a file card's or a picture's bytes are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardState {
+    /// Nothing on this device, or not a card at all.
+    Idle,
+    /// On their way, either way.
+    Moving,
+    /// In the Downloads folder.
+    Saved,
+}
+
+/// Whether a message is longer than the pane shows at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    Short,
+    /// Only its first lines show.
+    Folded,
+    Open,
+}
+
+/// What a focused message offers first, since the keyboard cannot reach
+/// inside its text: stopping its transfer, opening its links (three at
+/// most, a menu is short) or its saved file, and the rest of a long
+/// message.
+#[must_use]
+pub fn message_opens(links: &[String], card: CardState, fold: Fold) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    if card == CardState::Moving {
+        entries.push(Entry::new(Label::CancelTransfer, Action::CancelTransfer));
+    }
+    if let [_] = links {
+        entries.push(Entry::new(Label::OpenLink, Action::OpenLink(0)));
+    } else {
+        entries.extend(links.iter().take(3).enumerate().map(|(i, link)| {
+            Entry::new(
+                Label::OpenLinkTo(crate::markdown::short_link(link)),
+                Action::OpenLink(i),
+            )
+        }));
+    }
+    if card == CardState::Saved {
+        entries.push(Entry::new(Label::OpenFile, Action::OpenFile));
+    }
+    match fold {
+        Fold::Short => {}
+        Fold::Folded => entries.push(Entry::new(Label::ShowMore, Action::Unfold(true))),
+        Fold::Open => entries.push(Entry::new(Label::ShowLess, Action::Unfold(false))),
     }
     entries
 }
@@ -556,6 +593,36 @@ pub fn composer_menu(selection: bool) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_offers_its_links_its_file_and_its_rest() {
+        let one = ["https://youtu.be/x".to_string()];
+        assert_eq!(
+            labels(&message_opens(&one, CardState::Idle, Fold::Short)),
+            [Label::OpenLink]
+        );
+        let many: Vec<String> = (1..=5).map(|i| format!("https://site{i}.org/a")).collect();
+        let entries = message_opens(&many, CardState::Idle, Fold::Folded);
+        assert_eq!(
+            labels(&entries),
+            [
+                Label::OpenLinkTo("site1.org/a".into()),
+                Label::OpenLinkTo("site2.org/a".into()),
+                Label::OpenLinkTo("site3.org/a".into()),
+                Label::ShowMore,
+            ]
+        );
+        assert_eq!(entries[2].action, Action::OpenLink(2));
+        assert_eq!(
+            labels(&message_opens(&[], CardState::Saved, Fold::Open)),
+            [Label::OpenFile, Label::ShowLess]
+        );
+        assert_eq!(
+            labels(&message_opens(&[], CardState::Moving, Fold::Short)),
+            [Label::CancelTransfer]
+        );
+        assert_eq!(message_opens(&[], CardState::Idle, Fold::Short), []);
+    }
 
     fn labels(entries: &[Entry]) -> Vec<Label> {
         entries.iter().map(|e| e.label.clone()).collect()
@@ -627,35 +694,28 @@ mod tests {
     }
 
     #[test]
-    fn block_and_report_need_a_server_that_takes_them() {
-        assert!(
-            !labels(&user_menu(&Session::default(), &member(), &[], &[]))
-                .iter()
-                .any(|l| matches!(l, Label::Block | Label::Report))
-        );
+    fn block_and_report_are_on_the_profile_and_need_a_server_that_takes_them() {
+        assert!(profile_actions(&Session::default(), &member()).is_empty());
         let safe = Session {
             safety: true,
-            dm: true,
             ..Session::default()
         };
-        let entries = user_menu(&safe, &member(), &[], &[]);
         assert_eq!(
-            labels(&entries),
-            [
-                Label::Volume,
-                Label::MuteForMe,
-                Label::ResetAudio,
-                Label::Message,
-                Label::Block,
-                Label::Report
-            ]
+            labels(&profile_actions(&safe, &member())),
+            [Label::Block, Label::Report]
         );
-        assert!(entries[4].separator && !entries[5].separator);
+        let blocked = UserFacts {
+            blocked: true,
+            ..member()
+        };
+        let actions = profile_actions(&safe, &blocked);
+        assert_eq!(labels(&actions), [Label::Unblock, Label::Report]);
+        assert_eq!(actions[0].action, Action::Unblock);
     }
 
     #[test]
-    fn a_blocked_person_offers_unblock_and_nothing_to_hear_or_write() {
-        let safe = Session {
+    fn a_blocked_person_offers_nothing_to_hear_watch_or_write() {
+        let staff = Session {
             safety: true,
             dm: true,
             disconnect: true,
@@ -666,32 +726,11 @@ mod tests {
             sharing: true,
             ..member()
         };
-        let entries = user_menu(&safe, &blocked, &[], &[]);
         // Moderation still applies: a block is personal, not a power.
         assert_eq!(
-            labels(&entries),
-            [Label::Unblock, Label::Report, Label::Disconnect]
+            labels(&user_menu(&staff, &blocked)),
+            [Label::ShowProfile, Label::Moderate]
         );
-        assert_eq!(entries[0].action, Action::Unblock);
-    }
-
-    /// The four built-ins as a table, `held` for `member`.
-    fn builtin_roles() -> Vec<RoleChoice> {
-        [
-            (1, "guest", 0, Role::Guest),
-            (2, "member", 10, Role::Member),
-            (3, "organizer", 20, Role::Organizer),
-            (4, "admin", 30, Role::Admin),
-        ]
-        .into_iter()
-        .map(|(id, name, rank, builtin)| RoleChoice {
-            id,
-            name: name.into(),
-            rank,
-            builtin: Some(builtin),
-            held: builtin == Role::Member,
-        })
-        .collect()
     }
 
     #[test]
@@ -700,15 +739,56 @@ mod tests {
             is_us: true,
             ..member()
         };
-        assert!(user_menu(&Session::default(), &me, &[], &[]).is_empty());
+        assert!(user_menu(&everything(), &me).is_empty());
+        assert!(profile_actions(&everything(), &me).is_empty());
+        assert!(moderation_menu(&everything(), &me).is_empty());
     }
 
     #[test]
-    fn plain_member_sees_only_audio_items() {
-        let entries = user_menu(&Session::default(), &member(), &[], &[]);
+    fn a_plain_member_has_volume_mute_and_profile() {
+        assert_eq!(
+            labels(&user_menu(&Session::default(), &member())),
+            [Label::Volume, Label::MuteForMe, Label::ShowProfile]
+        );
+    }
+
+    /// Every permission, over everyone.
+    fn everything() -> Session {
+        Session {
+            mute: true,
+            disconnect: true,
+            kick: true,
+            ban: true,
+            move_users: true,
+            roles: true,
+            dm: true,
+            manage_own_channels: true,
+            create_channels: true,
+            safety: true,
+            our_rank: 30,
+        }
+    }
+
+    #[test]
+    fn the_menu_never_has_more_than_the_volume_and_five_actions() {
+        let busiest = UserFacts {
+            sharing: true,
+            outranked: true,
+            role_editable: true,
+            channel_kickable: true,
+            ..member()
+        };
+        let entries = user_menu(&everything(), &busiest);
         assert_eq!(
             labels(&entries),
-            [Label::Volume, Label::MuteForMe, Label::ResetAudio]
+            [
+                Label::Volume,
+                Label::Message,
+                Label::WatchStream,
+                Label::MuteForMe,
+                Label::ShowProfile,
+                Label::Moderate
+            ]
         );
     }
 
@@ -718,18 +798,10 @@ mod tests {
             local_muted: true,
             ..member()
         };
-        let entries = user_menu(&Session::default(), &muted, &[], &[]);
-        assert_eq!(entries[1].label, Label::UnmuteForMe);
-    }
-
-    #[test]
-    fn watch_appears_only_while_sharing() {
-        let sharing = UserFacts {
-            sharing: true,
-            ..member()
-        };
-        let entries = user_menu(&Session::default(), &sharing, &[], &[]);
-        assert!(labels(&entries).contains(&Label::WatchStream));
+        assert_eq!(
+            user_menu(&Session::default(), &muted)[1].label,
+            Label::UnmuteForMe
+        );
     }
 
     #[test]
@@ -742,145 +814,70 @@ mod tests {
             role: Role::Guest,
             ..member()
         };
-        let plain = user_menu(&Session::default(), &member(), &[], &[]);
-        assert!(!labels(&plain).contains(&Label::Message));
-        assert!(!labels(&user_menu(&dm, &guest, &[], &[])).contains(&Label::Message));
-        let entries = user_menu(&dm, &member(), &[], &[]);
-        let message = entries
-            .iter()
-            .find(|e| e.label == Label::Message)
-            .expect("message entry");
-        assert!(message.separator);
+        assert!(!labels(&user_menu(&Session::default(), &member())).contains(&Label::Message));
+        assert!(!labels(&user_menu(&dm, &guest)).contains(&Label::Message));
+        assert!(labels(&user_menu(&dm, &member())).contains(&Label::Message));
     }
 
     #[test]
     fn moderation_needs_permission_and_the_right_target() {
-        let mod_ = Session {
+        let staff = Session {
             mute: true,
             disconnect: true,
             kick: true,
             ban: true,
             ..Session::default()
         };
-        // Rank without permission: nothing.
         let outranked = UserFacts {
             outranked: true,
             ..member()
         };
-        assert_eq!(
-            user_menu(&Session::default(), &outranked, &[], &[]).len(),
-            3
-        );
+        // Rank without permission: nothing, and no way in.
+        assert!(moderation_menu(&Session::default(), &outranked).is_empty());
+        assert!(!labels(&user_menu(&Session::default(), &outranked)).contains(&Label::Moderate));
         // Permission on an equal: mutes need rank; disconnect, kick and
         // ban do not.
-        let entries = user_menu(&mod_, &member(), &[], &[]);
+        let equal = moderation_menu(&staff, &member());
+        assert_eq!(labels(&equal), [Label::Disconnect, Label::Kick, Label::Ban]);
+        assert!(equal[0].separator && !equal[1].separator);
+        assert!(equal.iter().all(|e| e.danger));
         assert_eq!(
-            labels(&entries[3..]),
-            [Label::Disconnect, Label::Kick, Label::Ban]
+            labels(&moderation_menu(&staff, &outranked)[..4]),
+            [
+                Label::MuteVoice,
+                Label::MuteChat,
+                Label::UnmuteVoice,
+                Label::UnmuteChat
+            ]
         );
-        assert!(entries[3].separator && !entries[4].separator);
-        // Outranked: the mute submenu joins them.
-        let entries = user_menu(&mod_, &outranked, &[], &[]);
-        assert_eq!(
-            labels(&entries[3..]),
-            [Label::Mute, Label::Disconnect, Label::Kick, Label::Ban]
-        );
-        assert!(entries[5].danger && entries[6].danger);
-        // An administrator: disconnect only.
         let admin = UserFacts {
             is_admin: true,
             ..member()
         };
         assert_eq!(
-            labels(&user_menu(&mod_, &admin, &[], &[])[3..]),
+            labels(&moderation_menu(&staff, &admin)),
             [Label::Disconnect]
         );
     }
 
     #[test]
-    fn role_submenu_offers_roles_up_to_ours() {
-        let organizer = Session {
-            roles: true,
-            our_rank: 20,
-            ..Session::default()
-        };
-        let editable = UserFacts {
-            role_editable: true,
-            ..member()
-        };
-        let entries = user_menu(&organizer, &editable, &[], &builtin_roles());
-        let role = entries
-            .iter()
-            .find(|e| e.label == Label::Role)
-            .expect("role submenu");
-        let enabled: Vec<bool> = role.submenu.iter().map(|e| e.enabled).collect();
-        // Guest yes, Member no (held), Organizer yes, Admin no (above us).
-        assert_eq!(enabled, [true, false, true, false]);
-        assert_eq!(role.submenu[2].action, Action::SetRole(3));
-        assert_eq!(role.submenu[2].label, Label::RoleName(Role::Organizer));
-    }
-
-    #[test]
-    fn custom_roles_appear_by_name_at_their_rank() {
-        let admin = Session {
-            roles: true,
-            our_rank: 30,
-            ..Session::default()
-        };
-        let editable = UserFacts {
-            role_editable: true,
-            ..member()
-        };
-        let mut roles = builtin_roles();
-        roles.insert(
-            2,
-            RoleChoice {
-                id: 7,
-                name: "streamer".into(),
-                rank: 15,
-                builtin: None,
-                held: false,
-            },
-        );
-        let entries = user_menu(&admin, &editable, &[], &roles);
-        let role = entries
-            .iter()
-            .find(|e| e.label == Label::Role)
-            .expect("role submenu");
-        assert_eq!(role.submenu[2].label, Label::Text("streamer".into()));
-        assert_eq!(role.submenu[2].action, Action::SetRole(7));
-        assert!(role.submenu[2].enabled);
-        // No table at all (an older server): no submenu.
-        assert!(!user_menu(&admin, &editable, &[], &[])
-            .iter()
-            .any(|e| e.label == Label::Role));
-    }
-
-    #[test]
-    fn move_to_lists_channels_except_theirs() {
+    fn moderate_opens_for_someone_who_may_only_move_or_change_roles() {
         let mover = Session {
             move_users: true,
             ..Session::default()
         };
-        let channels = vec![
-            ChannelChoice {
-                id: 0,
-                name: "General".into(),
-            },
-            ChannelChoice {
-                id: 1,
-                name: "Games".into(),
-            },
-        ];
-        let entries = user_menu(&mover, &member(), &channels, &[]);
-        let move_to = entries
-            .iter()
-            .find(|e| e.label == Label::MoveTo)
-            .expect("move submenu");
-        assert_eq!(move_to.submenu[0].label, Label::Text("General".into()));
-        assert!(move_to.submenu[0].enabled);
-        assert!(!move_to.submenu[1].enabled);
-        assert_eq!(move_to.submenu[1].action, Action::MoveTo(1));
+        assert!(labels(&user_menu(&mover, &member())).contains(&Label::Moderate));
+        let roles = Session {
+            roles: true,
+            ..Session::default()
+        };
+        assert!(!labels(&user_menu(&roles, &member())).contains(&Label::Moderate));
+        let editable = UserFacts {
+            role_editable: true,
+            ..member()
+        };
+        assert!(may_change_role(&roles, &editable));
+        assert!(labels(&user_menu(&roles, &editable)).contains(&Label::Moderate));
     }
 
     #[test]

@@ -402,7 +402,9 @@ fn push_interleaved(ring_producer: &mut Producer<f32>, bytes: &[u8]) -> (usize, 
     let pushed = ring_producer.write_chunk_uninit(n).map_or(0, |chunk| {
         chunk.fill_from_iter(
             bytes
-                .chunks_exact(BYTES_PER_SAMPLE)
+                .as_chunks::<BYTES_PER_SAMPLE>()
+                .0
+                .iter()
                 .map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])),
         )
     });

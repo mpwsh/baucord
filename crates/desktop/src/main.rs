@@ -32,8 +32,7 @@ fn main() {
 
         // baucord.log in the config folder (beside settings.json),
         // rolled over to baucord.log.1 past 5 MB like the phones'. It
-        // was appended to for ever in the working folder (review
-        // 2026-10, P2-47). `open` names it for Settings → Debug, which
+        // was appended to for ever in the working folder. `open` names it for Settings → Debug, which
         // shows, sends and clears it.
         let dir = client::config::settings_file_path()
             .parent()
@@ -89,7 +88,7 @@ fn main() {
 /// `main`), except the `wasapi` crate, capped at info. It traces from
 /// inside the audio pump threads, once per 10 ms period, and with the
 /// log level set to trace or debug each of those was a write to the log
-/// file on a real-time thread (review P2-37). `RUST_LOG` still decides
+/// file on a real-time thread. `RUST_LOG` still decides
 /// when it is set.
 fn logger() -> env_logger::Builder {
     let mut builder =

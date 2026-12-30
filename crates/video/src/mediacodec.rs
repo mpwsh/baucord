@@ -102,6 +102,9 @@ pub struct MediaCodecDecoder {
     /// first picture (or after the codec reports a format change).
     layout: Option<Yuv420Layout>,
     color: ColorSpec,
+    /// The size this stream is drawn at, at most
+    /// ([`VideoDecoder::set_output_bound`]).
+    bound: Option<(u32, u32)>,
     /// Finished pictures not handed out yet, and the stream's cadence.
     held: HeldPictures,
     frames_in: u64,
@@ -111,10 +114,14 @@ pub struct MediaCodecDecoder {
     /// [`POLL_WINDOW`]. It compared the counts above, which a rebuild
     /// that lost frames (or one frame the codec dropped) left apart for
     /// good — every frame after was searched for its whole window, 25
-    /// polls each (review 2026-10, P3-34).
+    /// polls each.
     awaited: VecDeque<Instant>,
     /// Rebuild the codec at the next keyframe.
     needs_reset: bool,
+    /// The last picture was over the size limit. The next keyframe still
+    /// rebuilds the codec, but none is asked for: it would be as large,
+    /// and be refused and asked for again for as long as the share runs.
+    oversized: bool,
     waiting_logged: bool,
     /// Time copying planes out inside the current `decode` call (an
     /// early collect can copy too), and the split of the last call
@@ -142,11 +149,13 @@ impl MediaCodecDecoder {
             codec: None,
             layout: None,
             color: ColorSpec::default(),
+            bound: None,
             held: HeldPictures::new(),
             frames_in: 0,
             frames_out: 0,
             awaited: VecDeque::new(),
             needs_reset: false,
+            oversized: false,
             waiting_logged: false,
             output_spent: Duration::ZERO,
             last_timing: None,
@@ -185,6 +194,7 @@ impl MediaCodecDecoder {
             height,
         });
         self.needs_reset = false;
+        self.oversized = false;
         self.waiting_logged = false;
         Ok(())
     }
@@ -260,7 +270,7 @@ impl Drop for MediaCodecDecoder {
 
 impl VideoDecoder for MediaCodecDecoder {
     fn needs_keyframe(&self) -> bool {
-        self.needs_reset
+        self.needs_reset && !self.oversized
     }
 
     fn decode(&mut self, encoded: &EncodedFrame) -> Result<Option<DecodedFrame>, CodecError> {
@@ -332,6 +342,12 @@ impl VideoDecoder for MediaCodecDecoder {
         self.last_timing
     }
 
+    fn set_output_bound(&mut self, width: u32, height: u32) {
+        self.bound = Some((width, height));
+        // Described again, with the bound, from the next picture.
+        self.layout = None;
+    }
+
     fn flush(&mut self) {
         // Deliberately nothing — see the module docs.
     }
@@ -376,10 +392,12 @@ impl MediaCodecDecoder {
             codec,
             layout,
             color,
+            bound,
             held,
             frames_out,
             awaited,
             needs_reset,
+            oversized,
             output_spent,
             ..
         } = self;
@@ -396,7 +414,7 @@ impl MediaCodecDecoder {
                         let _ = codec.release_output_buffer(buf, false);
                     } else {
                         let copying = Instant::now();
-                        let result = take_planes(&buf, layout, color, hint);
+                        let result = take_planes(&buf, layout, color, hint, *bound);
                         *output_spent += copying.elapsed();
                         let _ = codec.release_output_buffer(buf, false);
                         match result {
@@ -417,6 +435,7 @@ impl MediaCodecDecoder {
                                 // the codec and re-describe.
                                 *layout = None;
                                 *needs_reset = true;
+                                *oversized = matches!(e, CodecError::TooLarge { .. });
                                 return Err(e);
                             }
                         }
@@ -451,6 +470,7 @@ fn take_planes(
     layout: &mut Option<Yuv420Layout>,
     color: &mut ColorSpec,
     hint: (u32, u32),
+    bound: Option<(u32, u32)>,
 ) -> Result<DecodedFrame, CodecError> {
     let info = buf.info();
     let offset = usize::try_from(info.offset()).unwrap_or(0);
@@ -465,7 +485,8 @@ fn take_planes(
 
     if layout.is_none() {
         let format = buf.format();
-        let (l, c) = layout_of(&format, hint)?;
+        let (whole, c) = layout_of(&format, hint)?;
+        let l = bound.map_or(whole, |(w, h)| whole.halved_for(w, h));
         info!("MediaCodec output layout: {}", yuv::describe(&l, c));
         *layout = Some(l);
         *color = c;
@@ -533,6 +554,9 @@ fn layout_of(
             }
         }
     };
+    // The whole picture, not only its visible part: the planes are copied
+    // up to the last row shown, wherever the crop puts it.
+    crate::check_decoded_size(layout.width, layout.height)?;
     let layout = layout.with_crop(crop.0, crop.1, crop.2, crop.3);
 
     // `MediaFormat.COLOR_RANGE_*` / `COLOR_STANDARD_*`. Unsignalled

@@ -198,7 +198,7 @@ fn linear_to_db(linear: f32) -> f32 {
 
 /// The compressor's settings, fixed when it is made. They were atomics
 /// in [`InputConfig`](crate::input_config::InputConfig) that nothing
-/// ever wrote, read every frame (review 2026-10, P2-50).
+/// ever wrote, read every frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
     /// Threshold in dBFS (-60..0). Default: -18.0.

@@ -1,0 +1,444 @@
+// composer.slint — what a message is written in: Attach, Emoji, the
+// field, Send; over them, whose message is being edited; under them, how
+// much room is left once it matters.
+
+import { ListView } from "std-widgets.slint";
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, DraftLength } from "globals.slint";
+import { Pressable, RovingList } from "kit/pressable.slint";
+import { Btn, BtnKind, ToolIcon } from "kit/buttons.slint";
+import { Banner } from "kit/overlays.slint";
+
+component ComposerField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    /// A right-click anywhere on the field (the input ignores the
+    /// button; the Flickable only intercepts the left one).
+    callback context(x: length, y: length);
+    // UTF-8 byte offsets, the unit set-selection-offsets consumes —
+    // forwarded to the host for cursor-relative edits.
+    out property <int> cursor-offset <=> input.cursor-position-byte-offset;
+    out property <int> anchor-offset <=> input.anchor-position-byte-offset;
+    callback edited;
+    out property <bool> input-focused: input.has-focus;
+    /// Nothing in it, nor a word a phone's keyboard is still composing.
+    out property <bool> empty: input.text == "" && input.preedit-text == "";
+    public function focus-input() { input.focus(); }
+    public function set-cursor(pos: int) { input.set-selection-offsets(pos, pos); }
+    public function select-all() { input.select-all(); }
+    /// Android: the word the keyboard is still composing is shown in
+    /// the field but is not in `text` until the keyboard commits it —
+    /// on a space or punctuation, not on Enter or the send button, so a
+    /// message sent mid-word went out without it and the word stayed
+    /// behind (users: "it won't send until I type a space"). Slint
+    /// commits the composition when the field loses focus; losing it
+    /// and taking it straight back does that and keeps the keyboard.
+    /// Elsewhere a composition is the IME's to finish (desktop IMEs
+    /// commit before Enter reaches us).
+    public function commit-composition() {
+        if (Platform.os == OperatingSystemType.android && input.preedit-text != "") {
+            input.clear-focus();
+            input.focus();
+        }
+    }
+
+    // Grows with the draft: one line at rest, eight at most, then it
+    // scrolls inside with the caret kept in view. The text wraps, so
+    // nothing can widen the row (Enter and Shift+Enter are the
+    // enclosing FocusScope's).
+    property <length> line: ruler.preferred-height;
+    property <length> pad: Math.max(Theme.gap-xs, (Theme.control-h + 2px - root.line) / 2);
+    height: Math.clamp(input.preferred-height, root.line, 8 * root.line) + 2 * root.pad;
+    min-width: 120px;
+    border-radius: Theme.radius-md;
+    background: Theme.surface;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.highlight-text : Theme.edge;
+
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        ruler := Text { text: "Xg"; font-size: Theme.message; }
+    }
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context(self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    // The hint for an empty draft. (Not over a first word the keyboard
+    // is still composing.)
+    if root.empty : Text {
+        x: Theme.gap-md;
+        width: parent.width - 2 * Theme.gap-md;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-faint;
+        font-size: Theme.message;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    fl := Flickable {
+        x: Theme.gap-md;
+        y: root.pad;
+        width: parent.width - 2 * Theme.gap-md;
+        height: parent.height - 2 * root.pad;
+        content-height: max(self.height, input.preferred-height);
+        input := TextInput {
+            width: fl.width;
+            // Fill the field when the draft fits so a single line
+            // centers vertically; taller drafts take their natural
+            // height and scroll.
+            height: max(fl.height, self.preferred-height);
+            vertical-alignment: center;
+            single-line: false;
+            wrap: word-wrap;
+            font-size: Theme.message;
+            color: Theme.text;
+            // Slint draws a composing word with the selection colours,
+            // so on Android every word looked selected while typed;
+            // plain text instead until the keyboard commits it.
+            selection-background-color: self.preedit-text != "" ? transparent : Theme.highlight;
+            selection-foreground-color: self.preedit-text != "" ? Theme.text : Theme.on-highlight;
+            accessible-label: root.placeholder;
+            edited => { root.edited(); }
+            cursor-position-changed(pos) => {
+                if (pos.y + fl.content-y < 0px) {
+                    fl.content-y = -pos.y;
+                } else if (pos.y + fl.content-y + root.line > fl.height) {
+                    fl.content-y = fl.height - pos.y - root.line;
+                }
+            }
+        }
+    }
+}
+
+component EmojiCell inherits Pressable {
+    in property <string> glyph;
+    border-radius: Theme.radius-sm;
+    ring-corner: Theme.radius-sm;
+    tab-stop: false;
+    background: root.down ? Theme.pressed : root.hovered || root.ringed ? Theme.hover : transparent;
+    Text {
+        text: root.glyph;
+        font-size: Theme.large * 1.5;
+        // Ask the platform's color-emoji face directly: generic
+        // fallback mishandles VS16 sequences on the Skia raster path
+        // (the palette's tofu boxes).
+        font-family: Platform.os == OperatingSystemType.macos
+            || Platform.os == OperatingSystemType.ios
+            ? "Apple Color Emoji"
+            : Platform.os == OperatingSystemType.windows
+                ? "Segoe UI Emoji"
+                : "Noto Color Emoji";
+    }
+}
+
+component EmojiPalette inherits PopupWindow {
+    in property <length> most-width: 400px;
+    /// Closed with nothing picked: the keyboard goes back to the field.
+    callback dismissed();
+    // A release inside closed a popup that closes on any click, after a
+    // pan too: on touch the palette shut as a finger scrolled it. A pick closes it below.
+    close-policy: close-on-click-outside;
+    width: Math.min(400px, root.most-width);
+    height: 340px;
+    // Shortcode of the cell under the pointer, or under the ring, for
+    // the footer.
+    property <string> hovered-code;
+    Rectangle {
+        background: Theme.surface;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.rule;
+        clip: true;
+        keys := RovingList {
+            property <length> cell: Theme.touch ? Theme.target : 40px;
+            property <length> gap: Theme.gap-xs;
+            /// As many cells as the width holds: a fixed 8 lost its last
+            /// column on a phone's width.
+            property <int> cols: Math.max(1, Math.floor((emoji-list.width - self.gap) / (self.cell + self.gap)));
+            property <string> code: State.emoji[self.current].code;
+            count: State.emoji.length;
+            columns: self.cols;
+            name: ":\{self.code}:";
+            // On touch the soft keyboard stays with the field.
+            init => { if (!Theme.touch) { self.focus(); } }
+            reveal(i) => {
+                emoji-list.ensure-row-visible(Math.floor(i / self.cols), ScrollBehavior.instant);
+            }
+            activated(i) => {
+                Logic.emoji-picked(State.emoji[i].glyph);
+                root.close();
+            }
+            key(ev) => {
+                if (ev.text == Key.Escape || ev.text == Key.Back
+                    || ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    root.close();
+                    root.dismissed();
+                    return accept;
+                }
+                // Typing goes on in the message.
+                if (!ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
+                    && Logic.type-through(ev.text)) {
+                    root.close();
+                }
+                accept
+            }
+            // A ListView, so only the rows in view exist: as one layout
+            // the palette built all 344 cells — about a thousand items —
+            // every time it opened.
+            emoji-list := ListView {
+                accessible-role: none;
+                mouse-drag-pan-enabled: State.touch-host;
+                x: Theme.gap-sm;
+                y: Theme.gap-sm;
+                width: parent.width - 2 * Theme.gap-sm;
+                height: parent.height - 2 * Theme.gap-sm - footer.height;
+                for r in Math.ceil(State.emoji.length / keys.cols) : Rectangle {
+                    // The row and the gap round it: a ListView has no
+                    // spacing of its own, and a ring needs the room.
+                    height: keys.cell + 2 * keys.gap;
+                    HorizontalLayout {
+                        x: keys.gap;
+                        y: keys.gap;
+                        height: keys.cell;
+                        alignment: start;
+                        spacing: keys.gap;
+                        for c in keys.cols : Rectangle {
+                            width: keys.cell;
+                            property <int> idx: r * keys.cols + c;
+                            if idx < State.emoji.length : EmojiCell {
+                                glyph: State.emoji[idx].glyph;
+                                name: ":\{State.emoji[idx].code}:";
+                                ringed: keys.has-focus && keys.current == idx;
+                                changed hovered => {
+                                    if (self.hovered) {
+                                        root.hovered-code = self.name;
+                                    } else if (root.hovered-code == self.name) {
+                                        root.hovered-code = "";
+                                    }
+                                }
+                                clicked => {
+                                    Logic.emoji-picked(self.glyph);
+                                    root.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        footer := Rectangle {
+            y: parent.height - self.height;
+            height: Theme.small + 14px;
+            background: Theme.bar;
+            Text {
+                x: Theme.gap-md;
+                height: 100%;
+                vertical-alignment: center;
+                text: root.hovered-code != "" ? root.hovered-code
+                    : keys.active ? ":\{keys.code}:" : "";
+                color: Theme.text-dim;
+                font-size: Theme.small;
+            }
+        }
+    }
+}
+
+export component Composer inherits Rectangle {
+    /// What the draft measures against the limits. Asked of the host for
+    /// each draft; a caller may bind it.
+    in property <DraftLength> limit: Logic.draft-length(State.draft);
+    out property <bool> focused: input.input-focused;
+    public function focus-input() { input.focus-input(); }
+    public function set-cursor(pos: int) { input.set-cursor(pos); }
+    function send() {
+        input.commit-composition();
+        Logic.send-message();
+    }
+    /// Send with its word beside the plane: there is room for it, in the
+    /// longest of the three languages, and for a line to write on.
+    in property <bool> worded: true;
+    property <length> row-h: Theme.control-h + 2px;
+    height: col.preferred-height;
+
+    col := VerticalLayout {
+        spacing: Theme.gap-sm;
+        // Editing one of our messages: say so, and give Escape a
+        // visible way out.
+        if State.editing : Banner {
+            icon: IconSet.Pencil;
+            text: Tr.chat-editing;
+            action: Tr.chat-edit-cancel;
+            clicked => { Logic.edit-cancel(); }
+        }
+        row := HorizontalLayout {
+            spacing: Theme.touch ? Theme.gap-xs : Theme.gap-sm;
+            // Its buttons stay on the first line's height as the field
+            // grows upwards.
+            VerticalLayout {
+                alignment: end;
+                horizontal-stretch: 0;
+                HorizontalLayout {
+                    ToolIcon {
+                        size: root.row-h;
+                        icon: IconSet.Paperclip;
+                        name: Tr.chat-attach-tooltip;
+                        clicked => { Logic.attach-image(); }
+                    }
+                    ToolIcon {
+                        size: root.row-h;
+                        icon: IconSet.Smile;
+                        name: Tr.chat-emoji;
+                        tip: Tr.chat-emoji-tooltip;
+                        clicked => { emoji-pop.show(); }
+                    }
+                }
+            }
+            // capture-key-pressed runs BEFORE the focused TextInput:
+            // Enter sends (Shift+Enter falls through and inserts the
+            // newline), and Ctrl/Cmd+V reaches the host's paste chain
+            // (copied file → native PNG → toolkit image → text) instead
+            // of the plain text-only default. Everything else falls
+            // through.
+            FocusScope {
+                horizontal-stretch: 1;
+                // The field is the Tab stop, not what listens round it.
+                focus-on-tab-navigation: false;
+                focus-on-click: false;
+                // A FocusScope is not a layout, so it doesn't report
+                // the field's grown height to the row — without this
+                // the row stays one line high and the field spills
+                // past the window's bottom.
+                height: input.height;
+                capture-key-pressed(ev) => {
+                    if (ev.text == Key.Return && !ev.modifiers.shift) {
+                        root.send();
+                        return accept;
+                    }
+                    if (ev.text == Key.Escape && State.editing) {
+                        Logic.edit-cancel();
+                        return accept;
+                    }
+                    // Up with nothing written: our last message again.
+                    if (ev.text == Key.UpArrow && input.empty && !State.editing
+                        && !ev.modifiers.shift && !ev.modifiers.control
+                        && !ev.modifiers.alt && !ev.modifiers.meta) {
+                        Logic.edit-last();
+                        return accept;
+                    }
+                    // Deterministic Shift+Enter: splice the newline
+                    // ourselves (platforms disagree on whether a
+                    // shifted Return reaches the TextInput's insert
+                    // path).
+                    if (ev.text == Key.Return && ev.modifiers.shift) {
+                        Logic.composer-newline(input.cursor-offset, input.anchor-offset);
+                        return accept;
+                    }
+                    // Select all, explicitly: ⌘A on macOS (Slint reports
+                    // ⌘ as `control` there) and Ctrl+A elsewhere. Handled
+                    // here rather than left to the input so it cannot
+                    // depend on which shortcut table the input consults.
+                    if (ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.alt
+                        && (ev.text == "a" || ev.text == "A")) {
+                        input.select-all();
+                        return accept;
+                    }
+                    // macOS line navigation (Ctrl+A / Ctrl+E, like
+                    // every NSTextView). Slint swaps Apple modifiers —
+                    // Cmd arrives as `control`, the physical Ctrl key
+                    // as `meta` — so the physical-Ctrl test is `meta`.
+                    // The key's text under Ctrl may be the control
+                    // character rather than the letter, hence both.
+                    if (Platform.os == OperatingSystemType.macos
+                        && ev.modifiers.meta && !ev.modifiers.control
+                        && (ev.text == "a" || ev.text == "A" || ev.text == "\u{1}")) {
+                        Logic.composer-line-edge(input.cursor-offset, false);
+                        return accept;
+                    }
+                    if (Platform.os == OperatingSystemType.macos
+                        && ev.modifiers.meta && !ev.modifiers.control
+                        && (ev.text == "e" || ev.text == "E" || ev.text == "\u{5}")) {
+                        Logic.composer-line-edge(input.cursor-offset, true);
+                        return accept;
+                    }
+                    // ⌘← / ⌘→ to the line edges, ⌘↑ / ⌘↓ to the start
+                    // and end of the draft, as in every macOS text view.
+                    if (Platform.os == OperatingSystemType.macos
+                        && ev.modifiers.control && !ev.modifiers.meta) {
+                        if (ev.text == Key.LeftArrow) {
+                            Logic.composer-line-edge(input.cursor-offset, false);
+                            return accept;
+                        }
+                        if (ev.text == Key.RightArrow) {
+                            Logic.composer-line-edge(input.cursor-offset, true);
+                            return accept;
+                        }
+                        if (ev.text == Key.UpArrow) {
+                            input.set-cursor(0);
+                            return accept;
+                        }
+                        if (ev.text == Key.DownArrow) {
+                            Logic.composer-doc-end();
+                            return accept;
+                        }
+                    }
+                    if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "v" || ev.text == "V")) {
+                        Logic.paste-rich();
+                        return accept;
+                    }
+                    reject
+                }
+                input := ComposerField {
+                    placeholder: State.active-dm >= 0 && State.conv-hint != ""
+                        ? State.conv-hint : Tr.chat-placeholder;
+                    text <=> State.draft;
+                    edited => { Logic.draft-edited(); }
+                    context(x, y) => {
+                        Logic.composer-context(x, y, input.cursor-offset, input.anchor-offset);
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: end;
+                horizontal-stretch: 0;
+                Btn {
+                    height: root.row-h;
+                    kind: BtnKind.primary;
+                    has-icon: true;
+                    icon: IconSet.Send;
+                    text: root.worded ? Tr.send : "";
+                    name: Tr.send;
+                    tip: root.worded ? "" : Tr.send;
+                    // Too long to send as it is: the counter says by
+                    // how much, and the text stays.
+                    enabled: !root.limit.over;
+                    clicked => { root.send(); }
+                }
+            }
+        }
+        // Only once the end is near: how much of the limit is used.
+        if root.limit.label != "" : Text {
+            text: root.limit.label;
+            color: root.limit.over ? Theme.danger : Theme.text-dim;
+            font-size: Theme.small;
+            font-weight: root.limit.over ? Theme.semibold : Theme.regular;
+            horizontal-alignment: right;
+        }
+    }
+
+    emoji-pop := EmojiPalette {
+        x: 0px;
+        y: root.height - root.row-h - self.height - Theme.gap-sm;
+        most-width: root.width;
+        dismissed => { input.focus-input(); }
+    }
+}

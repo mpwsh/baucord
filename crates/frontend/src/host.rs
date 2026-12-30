@@ -36,6 +36,9 @@ pub const HAS_IMAGE_CLIPBOARD: bool = cfg!(feature = "desktop");
 /// The callback a picked file is handed to (any thread).
 pub type OnPick = Box<dyn FnOnce(PathBuf) + Send>;
 
+/// What a permission's answer is handed to (any thread).
+pub type OnAnswer = Box<dyn FnOnce(bool) + Send>;
+
 /// A file written into the user's Downloads.
 pub struct Saved {
     /// What the app opens and checks later — a path, or on Android a
@@ -90,6 +93,13 @@ pub trait Hooks: Send + Sync {
     /// Keep the screen on (`true`: a stream is being watched) or let the
     /// system dim and lock it again (`false`). Called on the UI thread.
     fn keep_screen_on(&self, _on: bool) {}
+    /// The system asks apps for less motion: pages and sheets then
+    /// appear without sliding (`Theme.motion`). Slint reads this by
+    /// itself on Windows and Android and stops every animation, so those
+    /// two say nothing here.
+    fn reduced_motion(&self) -> bool {
+        false
+    }
     /// Post (or replace, by [`Notice::key`]) a notification. A tap on one
     /// with [`Notice::open_dm`] comes back through [`open_conversation`].
     /// Called on the UI thread.
@@ -112,6 +122,12 @@ pub trait Hooks: Send + Sync {
     /// `false`: the host cannot, and the engine is asked as before.
     fn play_chime(&self, _tone: Tone, _wav: &[u8]) -> bool {
         false
+    }
+    /// Ask for the camera, where the system has it asked for at the first
+    /// use, and say whether it is allowed (any thread). Called on the UI
+    /// thread, on a phone alone: elsewhere opening it asks.
+    fn ask_camera(&self, then: OnAnswer) {
+        then(true);
     }
     /// Ask the user for one existing file, through a dialog that takes
     /// a filter (the desktop's). A host asked by MIME type instead gets
@@ -149,6 +165,19 @@ pub trait Hooks: Send + Sync {
 }
 
 const NO_CLIPBOARD: &str = "no clipboard on this host";
+
+/// Ask for the camera ([`Hooks::ask_camera`]).
+pub fn ask_camera(then: OnAnswer) {
+    match hooks() {
+        Some(hooks) => hooks.ask_camera(then),
+        None => then(true),
+    }
+}
+
+/// Whether the system asks for less motion ([`Hooks::reduced_motion`]).
+pub fn reduced_motion() -> bool {
+    hooks().is_some_and(|hooks| hooks.reduced_motion())
+}
 
 /// Put plain text on the host's clipboard (`crate::clipboard`'s phone
 /// twin comes here).
@@ -191,7 +220,7 @@ pub fn keep_alive(server: Option<&str>, in_room: bool) {
 
 /// A stream is on the screen (`true`) or no longer (`false`): the host
 /// keeps the display awake meanwhile, as a video player does (IOS-SPEC.md
-/// §14 D45). Only while it is watched — chat and the voice lists let the
+/// D45). Only while it is watched — chat and the voice lists let the
 /// phone sleep as usual.
 pub fn keep_screen_on(on: bool) {
     // The desktop's viewer is a window the user arranges; the display's
@@ -333,6 +362,25 @@ impl DesktopHooks {
 
 #[cfg(feature = "desktop")]
 impl Hooks for DesktopHooks {
+    #[cfg(target_os = "macos")]
+    fn reduced_motion(&self) -> bool {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+
+    // GNOME's switch, which KDE sets too for the apps that read it. Asked
+    // once: a change shows at the next start. No `gsettings`, no answer:
+    // the app moves as usual.
+    #[cfg(target_os = "linux")]
+    fn reduced_motion(&self) -> bool {
+        static REDUCED: OnceLock<bool> = OnceLock::new();
+        *REDUCED.get_or_init(|| {
+            std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output()
+                .is_ok_and(|out| out.stdout.trim_ascii() == b"false")
+        })
+    }
+
     fn pick_file(&self, _mime: &str, _max_bytes: u64, on_pick: OnPick) {
         self.pick_filtered(None, on_pick);
     }
@@ -393,19 +441,23 @@ pub fn pick_file(filter: Option<Filter>, on_pick: impl FnOnce(PathBuf) + Send + 
 pub fn pick_failed(name: String, error: String) {
     let _ = slint::invoke_from_event_loop(move || {
         crate::app::with_current(move |app| {
-            let shown = if name.is_empty() {
-                "file".to_string()
-            } else {
-                name
-            };
+            let named = !name.is_empty();
             let line = if error == "busy" {
                 t!("file-pick-busy")
             } else if error == "too-large" {
-                t!("file-too-large",
-                    "name" => shown.as_str(),
-                    "max" => client::protocol::MAX_BLOB_BYTES / (1024 * 1024))
+                let max = client::protocol::MAX_BLOB_BYTES / (1024 * 1024);
+                if named {
+                    t!("file-too-large", "name" => name.as_str(), "max" => max)
+                } else {
+                    t!("file-too-large-unnamed", "max" => max)
+                }
             } else {
-                t!("file-read-error", "name" => shown.as_str(), "error" => error.as_str())
+                log::warn!("reading a picked file, {name:?}: {error}");
+                if named {
+                    t!("file-read-error", "name" => name.as_str())
+                } else {
+                    t!("file-read-error-unnamed")
+                }
             };
             app.show_error(&line);
         });

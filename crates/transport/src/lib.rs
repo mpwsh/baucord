@@ -13,7 +13,7 @@
 //! - [`sim`] (feature `sim`) — the in-process network harness.
 
 // A published crate: every public item says what it is for
-// (Google's Rust style guide; SESSION-GUIDE.md §4).
+// (Google's Rust style guide; docs/rules/build.md).
 #![warn(missing_docs)]
 
 pub mod config;

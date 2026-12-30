@@ -88,8 +88,7 @@ const RELOAD_BACKOFF: Duration = Duration::from_secs(1);
 /// How many such pauses before the tick says so in the log, and waits
 /// [`RELOAD_PATIENCE`] between tries from then on. A stale snapshot is
 /// never taken: it was, after these, and a ban made from the panel 3–4 s
-/// earlier fell out of memory until the next reload (review 2026-10,
-/// P1-12). The other process's change waits for a snapshot that holds
+/// earlier fell out of memory until the next reload. The other process's change waits for a snapshot that holds
 /// the tick's own writes too.
 const MAX_RELOAD_BACKOFFS: u32 = 3;
 /// The pause between tries once [`MAX_RELOAD_BACKOFFS`] ran out.
@@ -456,7 +455,7 @@ pub enum Command {
     /// Several writes that are one event — a first visit is the user,
     /// their key, their role, the invite's use and the audit line —
     /// in one transaction: all of it lands or none of it, and in one
-    /// commit where each used to take its own (review P3-9). Built by
+    /// commit where each used to take its own. Built by
     /// [`Persist::begin_group`] … [`Persist::end_group`].
     Together(Vec<Command>),
 }
@@ -503,7 +502,7 @@ impl Command {
             | Command::InsertBlock { .. }
             | Command::DeleteBlock { .. }
             // Both write `blobs` (the finished WAV, the transcript's
-            // files), which the policy reads (P2-3).
+            // files), which the policy reads.
             | Command::FinishRecording(_)
             | Command::AddRecordingFiles { .. } => true,
             Command::InsertMessage(_)
@@ -566,8 +565,7 @@ pub enum Query {
     Reports { resolved: bool, limit: u16 },
     /// How many live rows point at a file — messages not deleted and
     /// avatars: what its reference count should be. After a DM store
-    /// that timed out, whose row may or may not have been written
-    /// (review 2026-10, P2-24).
+    /// that timed out, whose row may or may not have been written.
     BlobRefs { blob_id: protocol::BlobId },
     /// A user's finished recordings, newest first (1.5).
     Recordings {
@@ -654,7 +652,7 @@ pub enum Notice {
     /// the queue when it read the tables: [`Persist::poll`] holds back
     /// a snapshot older than the tick's own writes and asks for a
     /// fresh one, so a ban applied between the read and the swap is
-    /// not dropped from memory (review P1-22).
+    /// not dropped from memory.
     Policy {
         policy: Box<Policy>,
         writes_seen: u64,
@@ -689,8 +687,7 @@ struct PendingAsk {
     deadline: Instant,
     /// Shared with the queued request: set when this read times out,
     /// so the thread skips it. A `StoreDm` reported as failed was
-    /// stored later anyway, and "Try again" stored it twice (review
-    /// P2-9).
+    /// stored later anyway, and "Try again" stored it twice.
     gave_up: Arc<AtomicBool>,
 }
 
@@ -710,6 +707,8 @@ pub struct StallGuard {
 struct Counters {
     written: AtomicU64,
     write_errors: AtomicU64,
+    /// Writes the queue took.
+    accepted: AtomicU64,
     answered: AtomicU64,
     external_changes: AtomicU64,
     pruned: AtomicU64,
@@ -722,6 +721,9 @@ struct Counters {
 pub struct PersistStats {
     pub persistent: bool,
     pub queued: usize,
+    /// Every write the queue took has been carried out, the one the
+    /// thread is on included: `queued` reaches 0 before that one lands.
+    pub settled: bool,
     pub capacity: usize,
     /// Writes refused because the queue was full (spec §1:
     /// `persistence_dropped_writes`).
@@ -802,8 +804,7 @@ pub struct Persist {
     writes: Sender<Envelope>,
     reads: Sender<Request>,
     /// Every answer, with the ask it is for: one channel for all reads,
-    /// where each read used to make a channel of its own (review
-    /// P2-52). The sender here is for the answers given on the spot (no
+    /// where each read used to make a channel of its own. The sender here is for the answers given on the spot (no
     /// database, a full queue).
     answers: Receiver<(AskId, Answer)>,
     answer_now: Sender<(AskId, Answer)>,
@@ -886,7 +887,7 @@ impl Persist {
         let now = Instant::now();
         // No database, no thread: every method answers on the spot
         // (`send` drops, `ask` says unavailable). It used to run anyway,
-        // waking every second to do nothing (review P2-47).
+        // waking every second to do nothing.
         let handle = match db {
             None => None,
             Some(db) => {
@@ -981,8 +982,11 @@ impl Persist {
             {
                 warn!("persistence queue full: a policy write was dropped ({cmd:?})");
             }
-        } else if policy {
-            self.policy_sent += 1;
+        } else {
+            self.counters.accepted.fetch_add(1, Ordering::Relaxed);
+            if policy {
+                self.policy_sent += 1;
+            }
         }
     }
 
@@ -1027,7 +1031,10 @@ impl Persist {
             .writes
             .try_send(Envelope::Write(Command::Telemetry(rows)))
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.counters.accepted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Err(
                 TrySendError::Full(Envelope::Write(Command::Telemetry(rows)))
                 | TrySendError::Disconnected(Envelope::Write(Command::Telemetry(rows))),
@@ -1045,7 +1052,7 @@ impl Persist {
 
     /// [`Self::ask`], answered only once every write sent before it is
     /// on disk: reads are taken ahead of queued writes, which a count of
-    /// what points at a file must not be (review 2026-10, P2-24).
+    /// what points at a file must not be.
     pub fn ask_behind_writes(&mut self, query: Query, deadline: Instant) -> AskId {
         self.ask_on(query, deadline, true)
     }
@@ -1210,9 +1217,11 @@ impl Persist {
     #[must_use]
     pub fn stats(&self) -> PersistStats {
         let c = &self.counters;
+        let done = c.written.load(Ordering::Relaxed) + c.write_errors.load(Ordering::Relaxed);
         PersistStats {
             persistent: self.persistent,
             queued: self.writes.len(),
+            settled: done >= c.accepted.load(Ordering::Relaxed),
             capacity: self.capacity,
             dropped_writes: self.dropped_writes + c.drained_dropped.load(Ordering::Relaxed),
             written: c.written.load(Ordering::Relaxed),
@@ -1227,7 +1236,7 @@ impl Persist {
     /// Ask the thread to drain what is queued (bounded) and exit; wait
     /// for it, bounded. Safe to call twice. One deadline covers both
     /// waits: with one each, a jammed queue held shutdown for twice
-    /// [`SHUTDOWN_WAIT`], past Docker's 10 s stop timeout (review P2-5).
+    /// [`SHUTDOWN_WAIT`], past Docker's 10 s stop timeout.
     pub fn shutdown(&mut self) {
         let Some(handle) = self.handle.take() else {
             return;
@@ -1320,7 +1329,7 @@ impl Worker {
 
     /// How long the thread may sleep with nothing queued: until its
     /// next periodic job (the `data_version` poll, in practice). It
-    /// used to wake every second whatever was due (review P2-47).
+    /// used to wake every second whatever was due.
     fn until_next_job(&self) -> Duration {
         let due = (self.last_version_poll + DATA_VERSION_INTERVAL)
             .min(self.last_checkpoint + CHECKPOINT_INTERVAL)
@@ -1577,7 +1586,7 @@ impl Worker {
         info!("Database changed by another process (the CLI, or a hand edit)");
         // The tick applied in memory what it queued here; a snapshot
         // without those rows would undo it (a ban dropped, SEC-11), so
-        // they land first (review P1-22).
+        // they land first.
         self.apply_queued();
         self.send_policy();
     }
@@ -1737,7 +1746,7 @@ mod tests {
     fn a_store_that_timed_out_in_the_queue_is_not_run_later() {
         // The disk stalls, a DM's store times out and the sender is told
         // it failed. Once the disk is back the store must not happen:
-        // the retry would put the message there twice (review P2-9).
+        // the retry would put the message there twice.
         let (mut p, _) = Persist::spawn(&settings(true, ":memory:", 8)).expect("spawn");
         let (a, b) = ([1u8; 32], [2u8; 32]);
         let guard = p.stall();
@@ -1884,7 +1893,7 @@ mod tests {
     }
 
     /// A group is one write: all of it lands, in one commit — or, when
-    /// a part fails, none of it does (review P3-9).
+    /// a part fails, none of it does.
     #[test]
     fn a_group_of_writes_lands_whole_or_not_at_all() {
         use protocol::permissions::ROLE_MEMBER;
@@ -2004,7 +2013,7 @@ mod tests {
     fn a_snapshot_older_than_a_queued_write_is_held_back() {
         // The CLI wrote; the thread read the tables; then the tick
         // banned someone, before it saw the snapshot. Swapping that
-        // snapshot in would drop the ban from memory (review P1-22):
+        // snapshot in would drop the ban from memory:
         // it is set aside, and the one asked for in its place holds
         // both changes.
         fn ban(id: u64) -> Command {

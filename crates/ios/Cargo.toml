@@ -26,7 +26,7 @@ default = ["app"]
 # Always build this crate with `-p ios`: a workspace-wide build would
 # unify `frontend/desktop` back in from the desktop crate.
 app = ["dep:frontend", "dep:client", "dep:i18n"]
-# M0's toolchain smoke test (IOS-SPEC.md §12): one Slint page in the
+# M0's toolchain smoke test (IOS-SPEC.md D20): one Slint page in the
 # theme's colours, no engine. Proves Xcode + cargo + the Skia prebuilt
 # + signing before the whole dependency tree is in play
 # (`ios/run.sh --hello`).
@@ -91,11 +91,13 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
   "block2",
   "objc2-core-foundation",
   "objc2-uniform-type-identifiers",
+  "UIAccessibility",
   "UIAlertController",
   "UIApplication",
   "UIDocumentInteractionController",
   "UIDocumentPickerViewController",
   "UIGeometry",
+  "UIOrientation",
   "UIPasteboard",
   "UIPresentationController",
   "UIResponder",

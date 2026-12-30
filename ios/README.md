@@ -3,8 +3,8 @@
 The iPhone app: the same Rust engine and Slint UI as the desktop and
 Android clients, in an Xcode project that has no Swift in it. The app
 is `crates/ios`; this folder is only what Xcode needs to bundle,
-sign and install it. The plan and every decision are in
-[`IOS-SPEC.md`](../IOS-SPEC.md).
+sign and install it. The design is [`IOS-SPEC.md`](../IOS-SPEC.md), the
+decisions are rows in [`docs/DECISIONS.md`](../docs/DECISIONS.md).
 
 ## 1. One-time setup (on the Mac)
 
@@ -112,8 +112,8 @@ iOS 26 or 27 and Xcode 16), update Xcode: 26.x needs macOS Sequoia
 
 ### 3b. From GitHub Actions (`.github/workflows/ios-release.yml`)
 
-The workflow runs when a release is published, like the Android APK,
-or by hand (Actions → ios-release → Run workflow). With the signing
+The release train calls the workflow when a release is published; by hand
+(Actions → ios-release → Run workflow) it is a dry run. With the signing
 secrets below it attaches a signed `baucord-ios-<tag>.ipa` to the
 release; without them it only proves the tag builds and leaves an
 unsigned `.ipa` as a workflow artifact, which no iPhone installs.
@@ -193,8 +193,9 @@ Once, besides §3b's app id (step 1) and Apple Distribution `.p12`
                                                        #   ASC_API_ISSUER_ID: the Issuer ID
    ```
 
-Then Actions → ios-release → Run workflow → tick **testflight**; a
-published release uploads by itself. Checks before the upload: the
+A published release uploads by itself. For a release that exists: Actions
+→ Release train → Run workflow, with its tag, *part* `ios` and the
+**stores** box ticked. Checks before the upload: the
 profiles' kinds, app id and team, and the privacy manifest against what
 the binary calls (a missing declaration fails the run with the API's
 name, see `Resources/PrivacyInfo.xcprivacy`).
@@ -223,11 +224,9 @@ After the upload, in App Store Connect → the app → **TestFlight**:
   known limits, how to send a log); the reviewer's way in belongs in
   the review notes, which testers never see.
 
-The build number is the workflow's run number, which only grows, and
-App Store Connect wants each upload of a version to carry a higher one.
-Upload from CI only: a build sent from a Mac would carry `run.sh`'s
-commit count, likely higher, and the next CI uploads of that version
-would be refused.
+The build number is minutes since 1970, given by the train, and App Store
+Connect wants each upload of a version to carry a higher one. Upload from
+CI only: a build sent from a Mac carries `run.sh`'s commit count.
 
 ## 4. Logs
 
@@ -294,7 +293,7 @@ project.yml                  XcodeGen: target, Info.plist keys, build phases
 Config/Base.xcconfig         shared settings; includes Version.xcconfig and Local.xcconfig
 Config/Local.xcconfig.example
 scripts/build_with_cargo.sh  the cargo build phase (Xcode runs it)
-scripts/render_icon.sh       the icon phase: ../assets/icons/icon.png → AppIcon
+scripts/render_icon.sh       the icon phase: ../assets/icons/icon-master.png → AppIcon
 Resources/Assets.xcassets    the icon (rendered) and the launch colour
 run.sh                       generate, build, install, launch, log
 ```

@@ -1,7 +1,7 @@
 //! What the hosts do with a file the user picked or saved: a name that
 //! is safe to write under, a new file nobody has yet, whether it can
 //! run code, and the one pick that may be in flight. Each host had its
-//! own copy (review P3-44).
+//! own copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// (Windows drops them); a reserved device name (`CON`, `NUL`,
 /// `COM1`, …, with any extension) gets a `_` before it; the name is
 /// cut to [`MAX_NAME_BYTES`], keeping its extension; and a name that is
-/// empty or names a directory becomes `file` (review 2026-10, P2-19).
+/// empty or names a directory becomes `file`.
 #[must_use]
 pub fn safe_name(name: &str) -> String {
     let mapped: String = name
@@ -146,7 +146,7 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBu
 
 /// Whether a file of this name can run code when it is opened: a
 /// program, a script, an installer, a shortcut. Its Open shows it in
-/// its folder instead (review 2026-10, P1-9).
+/// its folder instead.
 #[must_use]
 pub fn is_runnable_name(name: &str) -> bool {
     const RUNNABLE: &[&str] = &[
@@ -186,7 +186,7 @@ pub fn is_runnable_name(name: &str) -> bool {
         "img",
         "vhd",
         "vhdx",
-        // What the shell also launches (P3-31): settings and
+        // What the shell also launches: settings and
         // troubleshooter packages, Java Web Start, more script and
         // installer forms, search connectors, library and shell files.
         "settingcontent-ms",

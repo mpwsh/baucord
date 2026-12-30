@@ -24,46 +24,70 @@ pub mod convert {
 
     use super::{ChatRow, MenuEntry, UserRow};
 
-    /// Menu entries → the overlay's rows: the main column and, in
-    /// order of appearance, one column per submenu (`MenuEntry.submenu`
-    /// indexes it). `label` localizes; the shell owns the catalog.
-    ///
-    /// The third part is what each row does, by `MenuEntry.id`: the
-    /// overlay hands that id back on a pick and never learns what an
-    /// action is (review P2-57 — it used to carry a Slint copy of
-    /// app-core's enum, with a converter each way).
+    /// Menu entries → the overlay's rows. `label` localizes; the shell
+    /// owns the catalog. The second part is what each row does, by
+    /// `MenuEntry.id`: the overlay hands that id back on a pick and
+    /// never learns what an action is.
     #[must_use]
     pub fn menu_entries(
         entries: &[menu::Entry],
         label: &dyn Fn(&menu::Label) -> slint::SharedString,
-    ) -> (Vec<MenuEntry>, Vec<Vec<MenuEntry>>, Vec<menu::Action>) {
-        let mut submenus: Vec<Vec<MenuEntry>> = Vec::new();
-        let mut actions: Vec<menu::Action> = Vec::new();
-        let mut row = |e: &menu::Entry, submenu: i32| {
-            actions.push(e.action);
-            MenuEntry {
+    ) -> (Vec<MenuEntry>, Vec<menu::Action>) {
+        let rows = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| MenuEntry {
                 label: label(&e.label),
-                id: i32::try_from(actions.len() - 1).unwrap_or(-1),
+                icon: menu_icon(&e.label).into(),
+                id: i32::try_from(i).unwrap_or(-1),
                 slider: matches!(e.action, menu::Action::Volume),
                 enabled: e.enabled,
                 separator: e.separator,
                 danger: e.danger,
-                submenu,
-            }
-        };
-        let main = entries
-            .iter()
-            .map(|e| {
-                let submenu = if e.submenu.is_empty() {
-                    -1
-                } else {
-                    submenus.push(e.submenu.iter().map(|sub| row(sub, -1)).collect());
-                    i32::try_from(submenus.len() - 1).unwrap_or(-1)
-                };
-                row(e, submenu)
             })
             .collect();
-        (main, submenus, actions)
+        (rows, entries.iter().map(|e| e.action).collect())
+    }
+
+    /// The icon beside a label, by the name `MenuGlyph` knows it by.
+    fn menu_icon(label: &menu::Label) -> &'static str {
+        use menu::Label as L;
+        match label {
+            L::Volume => "",
+            L::RecordingStart => "record",
+            L::RecordingStop => "stop",
+            L::RecordingRemove | L::ChannelDelete | L::DeleteMessage | L::Purge => "trash",
+            L::ChannelConfigOwned => "info",
+            L::ChannelEdit | L::EditMessage => "edit",
+            L::MuteForMe => "volume-off",
+            L::UnmuteForMe => "volume",
+            L::WatchStream => "watch",
+            L::Message => "message",
+            L::ShowProfile => "person",
+            L::Moderate => "shield",
+            L::ChannelKick => "out",
+            L::MuteVoice => "mic-off",
+            L::UnmuteVoice => "mic",
+            L::MuteChat => "message-off",
+            L::UnmuteChat => "message",
+            L::Disconnect => "disconnect",
+            L::Kick => "kick",
+            L::Ban | L::Block | L::BlockAuthor => "ban",
+            L::Unblock => "person",
+            L::CopyMessage | L::Copy | L::CopyImage => "copy",
+            L::SelectText => "select",
+            L::ShowFormatting => "format",
+            L::OpenImage => "image",
+            L::SaveImage | L::SaveFile => "save",
+            L::OpenFile | L::OpenLink | L::OpenLinkTo(_) => "open",
+            L::CancelTransfer => "cancel",
+            L::ShowMore => "more",
+            L::ShowLess => "less",
+            L::Cut => "cut",
+            L::Paste => "paste",
+            L::Report | L::ReportMessage => "flag",
+            L::ResetProfile => "reset",
+        }
     }
 
     /// Roster row → sidebar model row.
@@ -169,6 +193,7 @@ pub mod convert {
                 transfer_kind: 0,
                 transfer_pct: 0,
                 file_saved: false,
+                expanded: false,
             }
         };
         match item {
@@ -254,7 +279,7 @@ pub mod convert {
             return slint::Image::default();
         }
         // One copy: `new` would zero the buffer first, only to have it
-        // overwritten (review 2026-10, P3-6).
+        // overwritten.
         slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
             rgba, width, height,
         ))
@@ -279,8 +304,7 @@ pub mod convert {
 
     /// Longest edge of the send preview's texture: its box at the
     /// window's scale. The dialog used to hold the full-resolution
-    /// decode — up to 1280², 6.5 MB — to draw it at a third of that
-    /// (review P3-41).
+    /// decode — up to 1280², 6.5 MB — to draw it at a third of that.
     #[must_use]
     pub fn send_preview_max_edge(scale_factor: f32) -> u32 {
         scaled_edge(SEND_PREVIEW_BOX_EDGE, scale_factor)
@@ -299,7 +323,7 @@ pub mod convert {
     /// viewer is open. Wire bytes only — a received picture, or one of
     /// ours already through `load_image_bytes` — so it takes app-core's
     /// received-picture decoder: bomb limits, and PNG, JPEG and GIF
-    /// only (review P1-20).
+    /// only.
     pub fn decode_to_preview(
         bytes: &[u8],
         max_edge: u32,

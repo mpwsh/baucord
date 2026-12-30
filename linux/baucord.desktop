@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=baucord
+GenericName=Voice chat
+GenericName[es]=Chat de voz
+GenericName[pt_BR]=Chat de voz
+Comment=Voice, screen sharing and chat on your own server
+Comment[es]=Voz, pantalla compartida y chat en tu propio servidor
+Comment[pt_BR]=Voz, compartilhamento de tela e chat no seu próprio servidor
+Exec=baucord
+Icon=baucord
+Terminal=false
+Categories=Network;InstantMessaging;AudioVideo;
+Keywords=voice;chat;call;screen;
+StartupWMClass=baucord

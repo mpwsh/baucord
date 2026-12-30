@@ -123,8 +123,7 @@ pub enum Captured {
     Desktop(CapturedFrame),
     /// Only the pointer moved, or went: the consumer draws it again
     /// into the picture it holds. Reading the unchanged desktop out
-    /// once more for it was a full-frame copy per pointer move (review
-    /// 2026-10, P3-35).
+    /// once more for it was a full-frame copy per pointer move.
     PointerMoved {
         at: Instant,
         /// Where it is now; `None` when it is not shown.
@@ -239,7 +238,7 @@ impl DxgiDuplicator {
     /// a picture nobody needs and the newer goes out instead. A 30 fps
     /// share of a 60 Hz desktop found the queue full at every tick and
     /// always took the older one: a frame interval of the screen, 17 to
-    /// 33 ms, late for nothing (review P3-28). At matched rates the
+    /// 33 ms, late for nothing. At matched rates the
     /// oldest still goes first: that is what the second slot is for
     /// ([`FRAME_QUEUE_DEPTH`]). A desktop picture is never dropped for
     /// a pointer move after it: the move would be drawn on the old one.
@@ -636,8 +635,7 @@ impl From<windows::core::Error> for GrabError {
 
 /// Halves a large desktop on the GPU before it is read back. A 4K
 /// desktop shared at 1080p was read back whole — 33 MB a frame, 30–60
-/// times a second — and scaled down by swscale on the CPU (review
-/// 2026-10, P2-46). When the share's pictures are at most half the
+/// times a second — and scaled down by swscale on the CPU. When the share's pictures are at most half the
 /// desktop's size either way, the desktop goes into a two-level texture
 /// whose second level the GPU builds (`GenerateMips`: each pixel the
 /// average of four), and that level is what is read: 8 MB, and the
@@ -904,7 +902,7 @@ unsafe fn read_staging(
 
     // A buffer from the frame pool, appended to row by row: a fresh
     // zero-filled one per frame was 8 MB at 1080p and 33 MB at 4K, every
-    // page faulted in, at the capture rate (review P1-11). The consumer
+    // page faulted in, at the capture rate. The consumer
     // gives back the frame this one replaces.
     let row_bytes = (width as usize) * 4;
     let mut data = crate::pool::take(row_bytes * height as usize);
@@ -984,7 +982,7 @@ fn open_duplication(
         // GPUs — a laptop's panel on the integrated one, a second
         // monitor on the other card — it need not be the default
         // adapter, whose outputs then do not include the monitor: the
-        // share fell back to GDI screenshots (review P2-26).
+        // share fell back to GDI screenshots.
         let found = find_output(h_monitor_raw);
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
         let mut device = None;
@@ -1063,8 +1061,7 @@ fn open_duplication(
         // A rotated output (a portrait monitor) is duplicated in its
         // panel's own orientation: shared sideways, and flipping to the
         // right way every 2 s when the GDI probe stepped in. The
-        // screenshot backend reads it the way it is shown (review
-        // 2026-10, P2-10).
+        // screenshot backend reads it the way it is shown.
         let rotation = duplication.GetDesc().Rotation;
         if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
             return Err(CaptureError::Capture(format!(

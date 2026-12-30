@@ -6,7 +6,9 @@
 //! a frame from the session for the bot, or bytes from the bot, which
 //! a second thread watches for with a blocking `peek` and announces
 //! (the network loop's inbound wake, in miniature). It used to read
-//! with a 25 ms timeout, 40 wakes a second per bot for nothing (P1-8).
+//! with a 25 ms timeout, 40 wakes a second per bot for nothing.
+//! A bot ten seconds ahead of the room is not read until a frame has
+//! played, and hears what the server says meanwhile.
 //! Text frames are actions, binary frames are voice (README.md §2.4),
 //! and a bot that falls more than a few thousand frames behind is
 //! dropped rather than buffered without bound.
@@ -197,21 +199,29 @@ fn serve_one(stream: TcpStream, context: &Context, peer: &str) {
     }
     info!("bot {peer} connected");
     let mut feeder = context.feeder.another();
+    let queue = feeder.queue();
     loop {
-        let open = select! {
-            recv(readable) -> _ => {
-                let open = read_all(&mut ws, context, &mut feeder, peer);
-                // Watched again only once everything there was is read.
-                open && rearm.send(()).is_ok()
+        let open = if feeder.waiting() {
+            // Ten seconds are queued: the rest of the bot's audio waits
+            // for a slot, and so does its socket. The server's frames
+            // must not wait with them: a bot ahead of the room stays
+            // here for its whole track.
+            select! {
+                send(queue, feeder.take_frame()) -> sent => {
+                    if sent.is_ok() {
+                        feeder.flush();
+                    } else {
+                        feeder.stop();
+                    }
+                    feeder.waiting() || read_on(&mut ws, context, &mut feeder, &rearm, peer)
+                }
+                recv(rx) -> text => deliver(&mut ws, &rx, text.ok(), peer),
             }
-            recv(rx) -> text => if let Ok(text) = text {
-                send_queued(&mut ws, &rx, text, peer)
-            } else {
-                // The hub let go of this bot: it fell behind. Say so,
-                // so it can tell a slow reader from a dead gateway.
-                tell_dropped(&mut ws);
-                false
-            },
+        } else {
+            select! {
+                recv(readable) -> _ => read_on(&mut ws, context, &mut feeder, &rearm, peer),
+                recv(rx) -> text => deliver(&mut ws, &rx, text.ok(), peer),
+            }
         };
         if !open {
             break;
@@ -223,6 +233,34 @@ fn serve_one(stream: TcpStream, context: &Context, peer: &str) {
     // Whatever was queued to play stops with the bot that queued it.
     feeder.stop();
     info!("bot {peer} disconnected");
+}
+
+/// Read the bot's frames, and have its socket watched again once
+/// everything there was is read. `false`: the connection is over.
+fn read_on(
+    ws: &mut WebSocket<TcpStream>,
+    context: &Context,
+    feeder: &mut Feeder,
+    rearm: &Sender<()>,
+    peer: &str,
+) -> bool {
+    read_all(ws, context, feeder, peer) && (feeder.waiting() || rearm.send(()).is_ok())
+}
+
+/// A frame from the session, and whatever else is queued, to the bot.
+/// `None`: the hub let go of this bot, which fell behind. Say so, so it
+/// can tell a slow reader from a dead gateway. `false`: it is over.
+fn deliver(
+    ws: &mut WebSocket<TcpStream>,
+    rx: &Receiver<String>,
+    text: Option<String>,
+    peer: &str,
+) -> bool {
+    let Some(text) = text else {
+        tell_dropped(ws);
+        return false;
+    };
+    send_queued(ws, rx, text, peer)
 }
 
 /// A close frame naming why, for a bot the hub dropped. Bounded by a
@@ -261,7 +299,8 @@ fn watch_readable(stream: TcpStream, peer: &str) -> (Receiver<()>, Sender<()>) {
 }
 
 /// Every frame the bot has sent so far, read without waiting for more
-/// (tungstenite keeps a frame that has only half arrived). `false`: the
+/// (tungstenite keeps a frame that has only half arrived), or up to the
+/// audio there is no room for ([`Feeder::waiting`]). `false`: the
 /// connection is over.
 fn read_all(
     ws: &mut WebSocket<TcpStream>,
@@ -279,6 +318,9 @@ fn read_all(
             Ok(Message::Binary(bytes)) => {
                 if !handle_pcm(feeder, &bytes) {
                     send_error(ws, "voice frames are f32 little-endian PCM at 48 kHz, mono: a multiple of 4 bytes", Some("voice"));
+                }
+                if feeder.waiting() {
+                    break true;
                 }
             }
             Ok(Message::Close(_)) => break false,
@@ -409,18 +451,21 @@ fn handle_text(ws: &mut WebSocket<TcpStream>, context: &Context, feeder: &mut Fe
 }
 
 /// Binary frame → samples for the feeder, which cuts them into 20 ms
-/// frames and waits when the queue is full — the back-pressure a bot
-/// sending faster than the room plays sees on its socket. `false` for
-/// bytes that are not whole samples.
+/// frames and keeps what the queue has no room for — the bot is not read
+/// until that is gone, the back-pressure one that sends faster than the
+/// room plays sees on its socket. `false` for bytes that are not whole
+/// samples.
 fn handle_pcm(feeder: &mut Feeder, bytes: &[u8]) -> bool {
     if !bytes.len().is_multiple_of(4) {
         return false;
     }
     let samples: Vec<f32> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
-    feeder.feed(&samples);
+    feeder.offer(&samples);
     true
 }
 
@@ -543,6 +588,76 @@ mod tests {
             "{answer:?}"
         );
         // And its leaving ends the thread.
+        bot.close(None).expect("close");
+        while bot.read().is_ok() {}
+        served.join().expect("the bot's thread ends");
+    }
+
+    #[test]
+    fn a_bot_ahead_of_the_room_still_hears_the_session() {
+        use std::net::TcpListener;
+        let (link, _commands, _waker) = crate::net::link().expect("link");
+        // Nothing takes from the queue: the room is as slow as can be.
+        let (feeder, pacer) = Feeder::pair();
+        let context = Context {
+            hub: Hub::new(),
+            link,
+            feeder,
+            token: None,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let served = {
+            let context = context.clone();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                serve_one(stream, &context, "test");
+            })
+        };
+        let (mut bot, _) = tungstenite::connect(format!("ws://{addr}/")).expect("connect");
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = bot.get_ref() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a timeout");
+        }
+        bot.read().expect("hello");
+        // 100 ms at a time, past the ten seconds the queue holds.
+        let piece = vec![0u8; 5 * crate::voice::FRAME_SAMPLES * 4];
+        let pieces = crate::voice::QUEUE_FRAMES / 5 + 4;
+        for _ in 0..pieces {
+            bot.send(Message::binary(piece.clone())).expect("send");
+        }
+        let full = std::time::Instant::now() + Duration::from_secs(5);
+        while pacer_len(&pacer) < crate::voice::QUEUE_FRAMES {
+            assert!(std::time::Instant::now() < full, "the queue never filled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Whatever the bot is waiting for, the session's news comes.
+        std::thread::sleep(Duration::from_millis(100));
+        context
+            .hub
+            .broadcast(&Outbound::status("CONNECTED", json!({})));
+        let frame = bot.read().expect("a frame while the audio waits");
+        assert!(
+            frame.to_text().unwrap_or("").contains("CONNECTED"),
+            "{frame:?}"
+        );
+        // As the room plays, the rest is read, and what comes after it.
+        bot.send(Message::text("not json")).expect("send");
+        let player = std::thread::spawn(move || {
+            for _ in 0..pieces * 5 {
+                if !pacer.play_one(Duration::from_secs(5)) {
+                    return false;
+                }
+            }
+            true
+        });
+        let answer = bot.read().expect("an answer");
+        assert!(
+            answer.to_text().unwrap_or("").contains("not a frame"),
+            "{answer:?}"
+        );
+        assert!(player.join().expect("player"), "every frame was queued");
         bot.close(None).expect("close");
         while bot.read().is_ok() {}
         served.join().expect("the bot's thread ends");

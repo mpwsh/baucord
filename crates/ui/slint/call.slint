@@ -1,0 +1,351 @@
+// call.slint — the call: its controls, one button each, the card at the
+// foot of the channel list, and the line that says how the link is.
+
+import { IconSet } from "@lucide";
+import { Theme } from "theme.slint";
+import { Tr } from "tr.slint";
+import { State, Logic, Grade } from "globals.slint";
+import { ToolIcon, ToolState } from "kit/buttons.slint";
+import { Glyph, Mark, StatusDot } from "kit/marks.slint";
+import { MenuPanelBase } from "kit/overlays.slint";
+import { FocusRing, Pressable } from "kit/pressable.slint";
+
+component CallButton inherits ToolIcon {
+    faced: true;
+    fill-on: true;
+}
+
+export component MicBtn inherits CallButton {
+    icon: State.muted ? IconSet.MicOff : IconSet.Mic;
+    // Push to talk: lit while the key is held. A click is still the mute.
+    state: State.muted ? ToolState.off-danger
+        : State.ptt-mode && State.ptt-held ? ToolState.on : ToolState.rest;
+    name: State.muted ? Tr.unmute : Tr.mute;
+    description: State.in-lobby ? Tr.lobby-mic-hint : State.ptt-mode && !State.muted ? State.ptt-tooltip : "";
+    tip: self.description != "" ? self.description : self.name;
+    clicked => { Logic.toggle-mute(); }
+}
+
+export component DeafenBtn inherits CallButton {
+    icon: State.deafened ? IconSet.HeadphoneOff : IconSet.Headphones;
+    state: State.deafened ? ToolState.off-danger : ToolState.rest;
+    name: State.deafened ? Tr.undeafen : Tr.deafen;
+    clicked => { Logic.toggle-deafen(); }
+}
+
+/// A phone cannot share its screen: put it behind `!Theme.touch`.
+export component ShareBtn inherits CallButton {
+    icon: State.sharing ? IconSet.MonitorOff : IconSet.MonitorUp;
+    state: State.sharing ? ToolState.on : ToolState.rest;
+    name: State.sharing ? Tr.stop-sharing : Tr.share-screen;
+    clicked => { Logic.toggle-share(); }
+}
+
+/// Put it behind `State.camera-available`.
+export component CameraBtn inherits CallButton {
+    icon: IconSet.Video;
+    state: State.camera-on ? ToolState.on : ToolState.rest;
+    name: State.camera-on ? Tr.camera-off : Tr.camera-on;
+    clicked => { Logic.toggle-camera(); }
+}
+
+/// A phone's other camera, while ours is on.
+export component FlipBtn inherits CallButton {
+    icon: IconSet.SwitchCamera;
+    name: Tr.camera-flip;
+    clicked => { Logic.flip-camera(); }
+}
+
+/// Back to the lobby, still connected; from the lobby, off the server.
+export component LeaveBtn inherits CallButton {
+    icon: State.in-call ? IconSet.PhoneOff : IconSet.LogOut;
+    state: State.in-call ? ToolState.negative : ToolState.rest;
+    name: State.in-call ? Tr.leave-call : Tr.disconnect;
+    clicked => { Logic.hang-up(); }
+}
+
+/// Whether someone may record here, or stop the recording.
+export global RecordGate {
+    out property <bool> shown: State.stage-recording ? State.stage-can-stop : State.stage-can-record;
+}
+
+export component RecordBtn inherits ToolIcon {
+    icon: State.stage-recording ? IconSet.CircleStop : IconSet.CircleDot;
+    state: State.stage-recording ? ToolState.off-danger : ToolState.rest;
+    name: State.stage-recording ? Tr.recording-stop : Tr.recording-start;
+    tip-below: true;
+    clicked => {
+        if (State.stage-recording) {
+            Logic.channel-stop-recording(State.stage-channel);
+        } else {
+            Logic.channel-start-recording(State.stage-channel);
+        }
+    }
+}
+
+/// REC, for whoever is being recorded. For someone who may end it, it is
+/// the stop, which asks first.
+export component RecMark inherits Pressable {
+    in property <bool> can-stop;
+    in property <string> about;
+    in property <int> channel-id;
+    width: mark.width;
+    height: mark.height;
+    ring-corner: self.height / 2;
+    enabled: root.can-stop;
+    tab-stop: false;
+    name: root.can-stop ? Tr.recording-stop : root.about;
+    description: root.about;
+    tip: root.can-stop && root.about != "" ? root.about + "\n" + Tr.recording-stop : root.about;
+    tip-below: true;
+    clicked => { Logic.channel-stop-recording(root.channel-id); }
+    mark := Mark {
+        text: Tr.rec-label;
+        opacity: root.down ? 0.8 : 1;
+    }
+}
+
+/// The call, always at the foot of the channel list. Out of a call it
+/// keeps the microphone and the headphones, to set before joining, and
+/// the way off the server.
+export component CallCard inherits Rectangle {
+    in property <int> focus-tick;
+    changed focus-tick => { mic.take-focus(); }
+    height: body.preferred-height;
+    border-radius: Theme.radius-md + 2px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.rule;
+    body := VerticalLayout {
+        padding: Theme.gap-md;
+        spacing: Theme.gap-md;
+        HorizontalLayout {
+            spacing: Theme.gap-sm;
+            height: Theme.body + 8px;
+            Glyph {
+                icon: State.in-call ? IconSet.Volume2 : IconSet.VolumeOff;
+                stroke: State.in-call ? Theme.live : Theme.text-faint;
+            }
+            Text {
+                text: State.in-call ? State.stage-name : Tr.not-in-a-call;
+                color: State.in-call ? Theme.strong : Theme.text-dim;
+                font-size: Theme.body;
+                font-weight: State.in-call ? Theme.semibold : Theme.regular;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: State.in-call ? 0 : 1;
+                max-width: State.in-call ? self.preferred-width : 10000px;
+            }
+            if State.in-call : Text {
+                text: State.stage-timer;
+                color: Theme.text-faint;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+        // Our own share: who watches, amber while it sheds frames.
+        if State.stream-watching != "" : HorizontalLayout {
+            spacing: Theme.gap-sm;
+            Glyph {
+                icon: State.stream-degraded ? IconSet.TriangleAlert : IconSet.Eye;
+                size: Theme.icon-sm;
+                stroke: State.stream-degraded ? Theme.caution : Theme.text-dim;
+            }
+            Text {
+                text: State.stream-watching;
+                color: State.stream-degraded ? Theme.caution : Theme.text-dim;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        HorizontalLayout {
+            property <int> n: State.in-call ? 3 + (Theme.touch ? 0 : 1) + (State.camera-available ? 1 : 0) : 3;
+            property <length> each: Math.min(72px, (root.width - 2 * Theme.gap-md - (self.n - 1) * self.spacing) / self.n);
+            spacing: Theme.gap-sm;
+            alignment: State.in-call ? space-between : start;
+            mic := MicBtn { width: parent.each; height: Theme.control-h; }
+            DeafenBtn { width: parent.each; height: Theme.control-h; }
+            if State.in-call && !Theme.touch : ShareBtn { width: parent.each; height: Theme.control-h; }
+            if State.in-call && State.camera-available : CameraBtn { width: parent.each; height: Theme.control-h; }
+            LeaveBtn { width: parent.each; height: Theme.control-h; }
+        }
+    }
+}
+
+/// A phone's call, over the tabs: where, how long, and what a call
+/// cannot do without. Its words go to Channel view.
+export component PhoneCallCard inherits Rectangle {
+    height: Theme.call-h + 2 * Theme.gap-sm;
+    border-radius: Theme.radius-lg;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.rule;
+    HorizontalLayout {
+        padding: Theme.gap-sm;
+        padding-left: Theme.gap-xs;
+        spacing: Theme.gap-sm;
+        words := Pressable {
+            horizontal-stretch: 1;
+            border-radius: Theme.radius-md;
+            name: State.stage-name;
+            description: State.stage-timer;
+            background: words.down ? Theme.pressed : transparent;
+            clicked => { Logic.view-picked(1); }
+            HorizontalLayout {
+                padding-left: Theme.gap-sm;
+                spacing: Theme.gap-sm;
+                Glyph { icon: IconSet.Volume2; stroke: Theme.live; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: State.stage-name;
+                        color: Theme.strong;
+                        font-size: Theme.body;
+                        font-weight: Theme.semibold;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: State.stage-timer;
+                        color: Theme.text-dim;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: Theme.gap-sm;
+                MicBtn { }
+                DeafenBtn { }
+                LeaveBtn { }
+            }
+        }
+    }
+}
+
+/// A phone's controls, in Channel view.
+export component StageControls inherits Rectangle {
+    property <bool> flip: State.camera-on && State.camera-can-flip;
+    property <int> n: 3 + (State.camera-available ? 1 : 0) + (root.flip ? 1 : 0);
+    property <length> each: Math.min(96px, (root.width - (root.n - 1) * Theme.gap-sm) / root.n);
+    height: Theme.control-h;
+    HorizontalLayout {
+        // Set, so the row does not size what it is measured by.
+        x: 0;
+        width: root.width;
+        alignment: center;
+        spacing: Theme.gap-sm;
+        MicBtn { height: Theme.control-h; width: root.each; }
+        DeafenBtn { height: Theme.control-h; width: root.each; }
+        if State.camera-available : CameraBtn { height: Theme.control-h; width: root.each; }
+        if root.flip : FlipBtn { height: Theme.control-h; width: root.each; }
+        LeaveBtn { height: Theme.control-h; width: root.each; }
+    }
+}
+
+component Reading inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    spacing: Theme.gap-xl;
+    visible: root.value != "";
+    Text {
+        text: root.name;
+        color: Theme.text-dim;
+        font-size: Theme.small;
+        horizontal-stretch: 1;
+    }
+    Text {
+        text: root.value;
+        color: Theme.strong;
+        font-size: Theme.small;
+        font-weight: Theme.semibold;
+        horizontal-alignment: right;
+    }
+}
+
+/// "Connected · 35 ms". The rest of the numbers show while the pointer
+/// or the keyboard is on it, where Enter puts them away and brings them
+/// back; on a phone a tap does.
+///
+/// They are drawn by `LinkDetails`, over the window: the line is inside
+/// the channel list, which the pane beside it would cover.
+export component LinkLine inherits Pressable {
+    property <bool> open: false;
+    property <bool> put-away: false;
+    property <bool> shown: Theme.touch ? root.open
+        : !root.put-away && (root.hovered || (root.focused && FocusRing.shown));
+    changed focused => { root.put-away = false; }
+    changed hovered => { root.put-away = false; }
+    accessible-expandable: true;
+    accessible-expanded: root.shown;
+    property <color> tone: State.link-grade == Grade.good ? Theme.live
+        : State.link-grade == Grade.fair ? Theme.caution : Theme.danger;
+    name: State.link-line;
+    description: Tr.link-rtt + " " + State.link-rtt + ", " + Tr.link-audio + " " + State.link-audio;
+    cursor: MouseCursor.default;
+    height: Theme.touch ? Theme.target : 28px;
+    border-radius: Theme.radius-sm;
+    ring-corner: root.border-radius;
+    clicked => {
+        root.open = !root.open;
+        root.put-away = root.shown;
+    }
+    // The numbers are only worked out while they can be read.
+    changed shown => {
+        Logic.link-details-shown(root.shown);
+        LinkSpot.x = root.absolute-position.x + (Theme.touch ? Theme.gap-md : root.width + Theme.gap-sm);
+        LinkSpot.bottom = root.absolute-position.y + root.height;
+        LinkSpot.shown = root.shown;
+    }
+    HorizontalLayout {
+        padding-left: Theme.gap-md;
+        spacing: Theme.gap-sm;
+        StatusDot { tone: root.tone; }
+        Text {
+            text: State.link-line;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+/// Where `LinkLine` wants its details, in window coordinates.
+global LinkSpot {
+    in-out property <bool> shown: false;
+    in-out property <length> x;
+    in-out property <length> bottom;
+}
+
+export component LinkDetails inherits Rectangle {
+    if LinkSpot.shown : MenuPanelBase {
+        x: LinkSpot.x - root.absolute-position.x;
+        y: LinkSpot.bottom - root.absolute-position.y - self.height;
+        width: Math.max(220px, card.preferred-width);
+        height: card.preferred-height;
+        border-radius: Theme.radius-md;
+        card := VerticalLayout {
+            padding: Theme.gap-md;
+            spacing: Theme.gap-sm;
+            Reading { name: Tr.link-rtt; value: State.link-rtt; }
+            Reading { name: Tr.link-audio; value: State.link-audio; }
+            Reading { name: Tr.link-rates; value: State.link-rates; }
+            Reading { name: Tr.link-cpu; value: State.link-cpu; }
+            Reading { name: Tr.link-memory; value: State.link-memory; }
+            if State.stream-stats != "" : Text {
+                text: State.stream-stats;
+                color: State.stream-degraded ? Theme.caution : Theme.text-dim;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

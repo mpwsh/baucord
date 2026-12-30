@@ -31,7 +31,7 @@ pub struct DeviceDiff {
     /// picked, or the picked output came or went. A running share's
     /// sound capture is restarted on it. The engine follows the default
     /// by itself, and the shell stands the default in for a picked
-    /// device while it is unplugged (review 2026-10, P2-9): this asked
+    /// device while it is unplugged: this asked
     /// it to clear the pick and reopen, a second time.
     pub output_moved: bool,
     /// Nothing changed at all (early-out for the caller).

@@ -190,6 +190,9 @@ impl RateControl {
 // Encoder
 // ---------------------------------------------------------------------------
 
+/// This system's H.264 encoder, by the name every platform has for it.
+pub type PlatformEncoder = FfmpegEncoder;
+
 /// Hardware-accelerated (or software fallback) H.264 encoder via `FFmpeg`.
 ///
 /// Accepts RGBA input at any resolution. The encoding session (codec
@@ -278,7 +281,7 @@ impl FfmpegEncoder {
     /// [`Self::new`] under a preference (Settings → Stream, 1.4.0:
     /// hardware only, software only, or either), passing over the
     /// encoders in `skip`: the one that kept failing mid-share is not
-    /// taken again (review 2026-10, P2-11).
+    /// taken again.
     ///
     /// # Errors
     /// As [`Self::new`]; with [`EncoderPreference::Hardware`], also
@@ -660,7 +663,7 @@ impl FfmpegEncoder {
     /// A failed encode lets go of its session: the next frame opens a
     /// new one (a driver reset or a sleep leaves the old one dead). It
     /// used to be kept, and every frame after failed — the share sent
-    /// nothing (review 2026-10, P2-11).
+    /// nothing.
     fn after_encode(&mut self, encoded: &Result<Vec<EncodedFrame>, CodecError>) {
         if encoded.is_err() {
             self.session = None;
@@ -694,7 +697,7 @@ impl VideoEncoder for FfmpegEncoder {
     /// frame was spent on a still picture and does not count towards
     /// the next keyframe. A still share used to send a full IDR every
     /// [`KEYFRAME_INTERVAL_MS`] — every second refresh — and on AMF
-    /// reopened its session for one every two intervals (review P2-41).
+    /// reopened its session for one every two intervals.
     /// A viewer who needs a keyframe asks, and
     /// [`Self::force_keyframe`] still gets one out at once.
     fn encode_repeat(&mut self, frame: &Frame) -> Result<Vec<EncodedFrame>, CodecError> {
@@ -927,7 +930,17 @@ impl FfmpegDecoder {
             "H264 decoder not found in FFmpeg".into(),
         ))?;
 
-        let ctx = ffmpeg::codec::context::Context::new_with_codec(dec)
+        let mut ctx = ffmpeg::codec::context::Context::new_with_codec(dec);
+        // `FFmpeg` allocates its pictures at the size the SPS claims, so
+        // the bound has to be its own: past it, the packet is an error
+        // before a picture is allocated.
+        // SAFETY: `ctx` owns a live `AVCodecContext` not yet opened
+        // (`Decoder::video` below opens it); a plain field.
+        unsafe {
+            (*ctx.as_mut_ptr()).max_pixels =
+                i64::from(crate::MAX_DECODED_SIDE) * i64::from(crate::MAX_DECODED_SIDE);
+        }
+        let ctx = ctx
             .decoder()
             .video()
             .map_err(|e| CodecError::DecoderInit(e.to_string()))?;
@@ -985,6 +998,9 @@ impl FfmpegDecoder {
 
         let w = self.decoded_frame.width();
         let h = self.decoded_frame.height();
+        // `max_pixels` bounds the area only: a 32768×256 picture is
+        // within it.
+        crate::check_decoded_size(w, h)?;
         let format = self.decoded_frame.format();
         let color_space = self.decoded_frame.color_space();
         let color_range = self.decoded_frame.color_range();
@@ -1377,7 +1393,7 @@ fn codec_options(name: &str, rc: RateControl) -> Dictionary<'static> {
             // frames are queued (`delay`, stored as `async_depth`: INT_MAX,
             // capped at the surface count − 1, in FFmpeg 7.1's
             // nvenc_h264.c / nvenc.c `output_ready`), so a still screen's
-            // last change waited for the next refresh (review P1-13).
+            // last change waited for the next refresh.
             opts.set("delay", "0");
         }
         "h264_qsv" => {
@@ -1387,7 +1403,7 @@ fn codec_options(name: &str, rc: RateControl) -> Dictionary<'static> {
             opts.set("bufsize", &format!("{vbv_bufsize}"));
             // A packet leaves only once `async_depth` frames are queued
             // (default 4; FFmpeg 7.1's qsvenc.h / `ff_qsv_encode`): 1 hands
-            // each out on the call that submitted its frame (review P1-13).
+            // each out on the call that submitted its frame.
             opts.set("async_depth", "1");
             // No-op on FFmpeg <= 7.1 (the option doesn't exist there;
             // unknown dict keys are silently ignored) but honored by
@@ -1398,7 +1414,7 @@ fn codec_options(name: &str, rc: RateControl) -> Dictionary<'static> {
         "h264_videotoolbox" => {
             // The Mac's hardware encoder. The release build has had it
             // all along and the list never tried it, so a Mac encoded
-            // its share with x264 on the CPU (review P2-42).
+            // its share with x264 on the CPU.
             //
             // Hardware or nothing: a Mac without one fails the probe
             // and gets libx264, tuned above, not VideoToolbox's own
@@ -1584,8 +1600,7 @@ fn scale_packed(
     // The encoder may still hold the last picture's buffers (frame
     // threads, a lookahead, an asynchronous hardware queue): writing into
     // them would change a frame it has not encoded yet. FFmpeg copies
-    // them out first only then; otherwise this is a refcount check
-    // (review 2026-10, P3-39).
+    // them out first only then; otherwise this is a refcount check.
     // SAFETY: `dst` is the session's own, valid frame.
     let writable = unsafe { ffmpeg::ffi::av_frame_make_writable(dst.as_mut_ptr()) };
     if writable < 0 {

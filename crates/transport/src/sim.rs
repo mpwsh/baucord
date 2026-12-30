@@ -215,7 +215,7 @@ impl SimNet {
 
     /// Move straight to the next event, at most `max` ahead: what a
     /// loop does that sleeps until its socket is readable or its
-    /// driver's deadline (review P1-2). Returns how far the clock
+    /// driver's deadline. Returns how far the clock
     /// moved; a deadline whose work never clears shows up as steps of
     /// zero.
     pub fn step_to_next_event(&mut self, max: Duration) -> Duration {

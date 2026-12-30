@@ -15,7 +15,31 @@ pub(super) struct AuthorLook {
     pub profile: client::protocol::Profile,
 }
 
-/// The roster model against `users` (review P1-9): rebuilt at most once
+/// Our look on its way to the server.
+#[derive(Default)]
+pub(super) struct ProfileSync {
+    /// It changed since the server last got it.
+    due: bool,
+    /// When the server last got one from this run.
+    sent: Option<Instant>,
+    timer: slint::Timer,
+}
+
+/// The server takes one change of look in this long, and a second more
+/// for the road.
+const PROFILE_EVERY: Duration = Duration::from_secs(31);
+/// Colors are tried one after another: the pause that says one was
+/// picked.
+const PROFILE_PAUSE: Duration = Duration::from_secs(2);
+
+/// How long a changed look waits, `since` the last one went out.
+fn profile_wait(since: Option<Duration>) -> Duration {
+    since.map_or(PROFILE_PAUSE, |since| {
+        PROFILE_EVERY.saturating_sub(since).max(PROFILE_PAUSE)
+    })
+}
+
+/// The roster model against `users`: rebuilt at most once
 /// per pass of the event loop, however many presence changes the pass
 /// brought (a big room's join burst is about four per person), and
 /// only while the main screen shows it. A speaking or audio-state edge
@@ -49,7 +73,7 @@ impl AppState {
         self.main.global::<State>().set_in_lobby(in_lobby);
         self.main
             .global::<State>()
-            .set_in_call(self.lobby && !in_lobby && self.our_channel().is_some());
+            .set_in_call(!in_lobby && self.our_channel().is_some());
         // Every presence change lands here: a phone's microphone follows
         // the room (ANDROID-SPEC.md D53), and so does the type of what
         // keeps it alive off screen (D63). Both at once, never deferred.
@@ -71,7 +95,7 @@ impl AppState {
 
     /// Rebuild the roster if it is behind and on screen. Called once per
     /// pass after any `update_user_list`, and when the main screen comes
-    /// back (`host_shown` on a phone, the window revealed on a desktop).
+    /// back (`catch_up_drawing`).
     pub(crate) fn flush_roster(&mut self) {
         self.roster_sync.queued = false;
         if std::mem::take(&mut self.roster_sync.tray) {
@@ -118,7 +142,7 @@ impl AppState {
         for (i, row) in converted.into_iter().enumerate() {
             if i < current {
                 // A row that did not change is not written: each write
-                // re-lays-out the row (review 2026-10, P3-3).
+                // re-lays-out the row.
                 if self.users_model.row_data(i).as_ref() != Some(&row) {
                     self.users_model.set_row_data(i, row);
                 }
@@ -139,7 +163,7 @@ impl AppState {
     }
 
     /// A speaking or audio-state edge: rewrite that one row, no re-sort
-    /// and no re-localizing (review P1-9). A rebuild already owed, or
+    /// and no re-localizing. A rebuild already owed, or
     /// the main screen out of sight, leaves it to the next rebuild.
     pub(super) fn refresh_voice_row(&mut self, client_id: u64) {
         if self.roster_sync.dirty {
@@ -205,6 +229,8 @@ impl AppState {
         if user.is_us {
             return;
         }
+        row.not_recorded = u16::try_from(row.channel_id)
+            .is_ok_and(|channel| self.not_recorded(user.client_id, channel));
         // Blocked: their voice never reaches us and their stream is
         // not ours to watch, so neither shows; the name is muted.
         if self.client_blocked(user.client_id) {
@@ -331,6 +357,35 @@ impl AppState {
             })
     }
 
+    /// Our look changed in Settings: the server gets it once the picking
+    /// pauses, and no sooner than it takes one (a change every
+    /// [`PROFILE_EVERY`]).
+    pub(crate) fn profile_changed(&mut self) {
+        self.profile_sync.due = true;
+        self.sync_profile();
+    }
+
+    fn sync_profile(&mut self) {
+        let since = self.profile_sync.sent.map(|at| at.elapsed());
+        self.profile_sync
+            .timer
+            .start(slint::TimerMode::SingleShot, profile_wait(since), || {
+                with_current(|app| {
+                    // Not connected: the next session sends it whole.
+                    if app.profile_sync.due && app.connected {
+                        app.send_own_profile();
+                    }
+                });
+            });
+    }
+
+    /// The server would not take a look so soon after the last one: it
+    /// goes again when it will.
+    pub(super) fn profile_refused_for_now(&mut self) {
+        self.profile_sync.sent.get_or_insert_with(Instant::now);
+        self.profile_changed();
+    }
+
     /// Our look as the server should have it (spec §7.1): sent right
     /// after `Session` and on every change. With a picture the blob
     /// goes first; `UploadDone` calls back here with its hash.
@@ -366,6 +421,8 @@ impl AppState {
                 None
             },
         };
+        self.profile_sync.due = false;
+        self.profile_sync.sent = Some(Instant::now());
         self.network
             .tx
             .send(NetworkControl::Send(ClientMessage::SetProfile(profile)))
@@ -674,5 +731,92 @@ impl AppState {
             AdminCommand::LastTelemetry { target },
             PendingAdmin::Telemetry(client_id),
         );
+    }
+
+    /// Our xp crossed a level.
+    pub(super) fn on_level_up(&mut self, xp: u64, level: u16) {
+        if let Some(user) = self
+            .session
+            .our_client_id
+            .and_then(|id| self.session.users.get_mut(&id))
+        {
+            user.xp = Some(xp);
+            user.level = level;
+        }
+        self.update_user_list();
+        let line = t!("chat-level-up", "level" => level, "xp" => xp);
+        self.push_activity(&line);
+        self.show_toast(ToastKind::Success, &line);
+    }
+
+    /// A profile changed: ours too, as the server's echo.
+    pub(super) fn on_profile_updated(
+        &mut self,
+        user_id: client::UserId,
+        profile: client::protocol::Profile,
+    ) {
+        if let Some(client_id) = self.session_of(&user_id) {
+            self.take_profile(client_id, profile);
+        } else if let Some(name) = self
+            .session
+            .author_looks
+            .get(&user_id)
+            .map(|l| l.name.clone())
+        {
+            // Someone not in the roster whose rows are on screen.
+            self.take_author_look(user_id, name, profile);
+        }
+    }
+
+    /// Someone has another nickname: every place that shows it follows.
+    pub(super) fn on_user_renamed(&mut self, client_id: u64, name: &str) {
+        let old = self.username_of(client_id);
+        if let Some(user) = self.session.users.get_mut(&client_id) {
+            name.clone_into(&mut user.username);
+        }
+        // The Messages list and an open DM header follow a
+        // partner's rename.
+        let renamed_partner = self
+            .session
+            .details
+            .get(&client_id)
+            .map(|(u, _)| *u)
+            .filter(|u| self.session.chat.dm_meta.contains_key(u));
+        if let Some(user_id) = renamed_partner {
+            if let Some(meta) = self.session.chat.dm_meta.get_mut(&user_id) {
+                name.clone_into(&mut meta.name);
+            }
+            self.rebuild_dms_model();
+            if self.session.chat.active_dm == Some(user_id) {
+                self.show_conv_name(name);
+            }
+        }
+        // Every row they authored, in every conversation, takes
+        // the new name (their look follows: profiles are keyed
+        // by session, and the roster row now carries the name).
+        self.rename_author(&old, name);
+        self.push_activity(&t!(
+            "chat-user-renamed",
+            "old" => old.as_str(),
+            "new" => name
+        ));
+        self.update_user_list();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A look goes out after a pause, and never inside the time the
+    /// server would refuse it for.
+    #[test]
+    fn a_look_waits_for_the_pause_and_for_the_server() {
+        let secs = Duration::from_secs;
+        assert_eq!(profile_wait(None), secs(2));
+        assert_eq!(profile_wait(Some(secs(0))), secs(31));
+        assert_eq!(profile_wait(Some(secs(20))), secs(11));
+        assert_eq!(profile_wait(Some(secs(30))), secs(2));
+        assert_eq!(profile_wait(Some(secs(900))), secs(2));
     }
 }

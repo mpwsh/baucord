@@ -4,7 +4,9 @@
 //! phone updates through its store, not a zip) — but which endpoint to
 //! ask and how versions compare is shared knowledge.
 
-/// Remote endpoint that returns just the latest version string.
+/// Remote endpoint that returns just the latest version string. It stays
+/// that: every installed copy since 1.0 reads the whole answer as the
+/// version.
 pub const VERSION_URL: &str = "https://baucord.com/version";
 
 /// Base URL for downloads — append the platform-specific filename.
@@ -49,13 +51,55 @@ pub fn app_bundle_download_url(version: &str) -> String {
     format!("{DOWNLOAD_BASE}/baucord-v{version}-macos.zip")
 }
 
+/// The release's checksums: one `<sha-256>  <file>` line for each of its
+/// files, as `sha256sum` writes them (2.0).
+#[must_use]
+pub fn checksums_url(version: &str) -> String {
+    format!("{DOWNLOAD_BASE}/baucord-v{version}-SHA256SUMS")
+}
+
+/// The SHA-256 that `sums` gives for `file`. `None` when it has no such
+/// line, or more than one that disagree.
+#[must_use]
+pub fn checksum_of(sums: &str, file: &str) -> Option<[u8; 32]> {
+    let mut found = None;
+    for line in sums.lines() {
+        let Some((hex, name)) = line.trim_end().split_once(' ') else {
+            continue;
+        };
+        // Two spaces, or a space and a star: text or binary mode.
+        if name.strip_prefix([' ', '*']) != Some(file) {
+            continue;
+        }
+        let sum = sha256_from_hex(hex)?;
+        if found.is_some_and(|other| other != sum) {
+            return None;
+        }
+        found = Some(sum);
+    }
+    found
+}
+
+fn sha256_from_hex(hex: &str) -> Option<[u8; 32]> {
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if pairs.len() != 32 || !rest.is_empty() {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(pairs) {
+        let digit = |c: u8| char::from(c).to_digit(16);
+        *byte = u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok()?;
+    }
+    Some(out)
+}
+
 /// Is `remote` a newer version than `local`? Semantic-version order:
 /// the dotted numbers first (missing ones read as 0), then a release is
 /// newer than its pre-releases (`1.6.0` over `1.6.0-rc.2`), and
 /// pre-releases compare by their dotted parts. A `+build` suffix is
 /// ignored. A version that does not read as one is never newer (don't
 /// nag the user). A pre-release build was never offered anything, its
-/// `-rc.1` read as garbage (P2-25).
+/// `-rc.1` read as garbage.
 #[must_use]
 pub fn is_newer(remote: &str, local: &str) -> bool {
     match (Version::parse(remote), Version::parse(local)) {
@@ -165,6 +209,32 @@ mod tests {
             !is_newer("1.6.0+abc", "1.6.0"),
             "build metadata is not a version"
         );
+    }
+
+    #[test]
+    fn a_file_is_found_by_its_whole_name() {
+        let (a, b) = ("ab".repeat(32), "CD".repeat(32));
+        let sums = format!("{a}  baucord-v2.0.0-macos.zip\n{b} *baucord-v2.0.0-linux-x64.zip\r\n");
+        assert_eq!(
+            checksum_of(&sums, "baucord-v2.0.0-macos.zip"),
+            Some([0xAB; 32])
+        );
+        assert_eq!(
+            checksum_of(&sums, "baucord-v2.0.0-linux-x64.zip"),
+            Some([0xCD; 32])
+        );
+        assert_eq!(checksum_of(&sums, "macos.zip"), None);
+        assert_eq!(checksum_of("<html>Not found</html>", "macos.zip"), None);
+    }
+
+    #[test]
+    fn a_checksum_that_cannot_be_trusted_is_none() {
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        assert_eq!(checksum_of("abcd  x.zip", "x.zip"), None, "too short");
+        let odd = format!("{}zz  x.zip", "ab".repeat(31));
+        assert_eq!(checksum_of(&odd, "x.zip"), None, "not hex");
+        let two = format!("{a}  x.zip\n{b}  x.zip");
+        assert_eq!(checksum_of(&two, "x.zip"), None, "two that disagree");
     }
 
     #[test]

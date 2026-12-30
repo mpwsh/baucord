@@ -117,7 +117,7 @@ impl AppState {
             }
         }
         // A blocked person's camera is let go with the rest of them:
-        // it stayed on their tile, subscribed (P2-23).
+        // it stayed on their tile, subscribed.
         self.sync_camera_watch();
         self.rebuild_stage();
         self.update_user_list();
@@ -221,10 +221,7 @@ impl AppState {
     /// Block or unblock an account; the server answers with the whole
     /// list (`Blocks`), which does the rest.
     pub(super) fn set_blocked(&mut self, user: client::UserId, block: bool) {
-        if !self.session.safety.on
-            || Some(user) == self.session.our_user_id
-            || user == SERVER_CONV_KEY
-        {
+        if !self.connected || Some(user) == self.session.our_user_id || user == SERVER_CONV_KEY {
             return;
         }
         self.network
@@ -312,7 +309,7 @@ impl AppState {
         title: &str,
         excerpt: &str,
     ) {
-        if !self.session.safety.on {
+        if !self.connected {
             return;
         }
         let reasons: Vec<slint::SharedString> = ReportReason::ALL
@@ -343,6 +340,7 @@ impl AppState {
         };
         let Some(report) = self.session.safety.report.take() else {
             s.set_report_open(false);
+            self.main.invoke_focus_composer();
             return;
         };
         let note = client::protocol::truncate_on_char_boundary(
@@ -394,7 +392,7 @@ impl AppState {
 
     /// The Settings button, armed: ask the server.
     pub(crate) fn delete_account(&mut self) {
-        if !self.connected || !self.session.safety.on {
+        if !self.connected {
             return;
         }
         info!("Asking the server to delete our account");

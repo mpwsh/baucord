@@ -25,7 +25,7 @@
 use super::{compute_rms, AudioProcessor, FrameContext};
 
 /// The loudness the AGC steers speech to: RMS 0.10, about −20 dBFS. A
-/// knob nothing ever turned (review 2026-10, P2-50).
+/// knob nothing ever turned.
 pub const TARGET_RMS: f32 = 0.10;
 
 /// Real-time automatic gain control processor.

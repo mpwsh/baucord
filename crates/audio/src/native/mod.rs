@@ -47,7 +47,7 @@ pub mod wasapi;
 
 /// A native capture that would not start. Carries the ring and latch
 /// back so the caller can hand them to the cpal fallback untouched. One
-/// type for every backend (review 2026-10, P2-49).
+/// type for every backend.
 #[cfg(any(windows, target_os = "android", target_os = "ios"))]
 pub struct CaptureStartError {
     pub reason: String,

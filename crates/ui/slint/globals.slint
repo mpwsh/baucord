@@ -70,9 +70,12 @@ export struct UserRow {
     can-record: bool,
     can-stop-recording: bool,
     rec-tip: string,
+    // Users: came in after the recording of their channel started, so
+    // it does not hold them (2.0). Known only to who it records.
+    not-recorded: bool,
     // What only the menu needs (the rank rule, channel powers, who
     // owns a channel) is not here: the host works it out when the
-    // menu opens (review P1-9).
+    // menu opens.
 }
 
 /// One direct-message conversation in the sidebar's Messages section.
@@ -90,7 +93,6 @@ export struct DmRow {
     preview: string,     // the newest line ("You: …" when ours)
     when: string,        // its time: "21:14", "Yesterday", "Tue", "Nov 3"
     status: string,      // "In General", "Online", or nothing
-    shown: bool,         // matches `State.dm-filter`
 }
 
 /// One person in Channel view (1.5): their picture or their camera.
@@ -109,6 +111,7 @@ export struct StageTile {
     self-muted: bool,
     self-deafened: bool,
     sharing: bool,
+    not-recorded: bool,
     // We watch their stream (1.5.2): the tile shows their picture and
     // "Watching", their camera is in the stream's window.
     watching: bool,
@@ -125,6 +128,12 @@ export struct StageTile {
     xp-pct: int,
 }
 
+/// What the pane beside the channel list holds.
+export enum Pane { chat, call, messages }
+
+/// How good the link is.
+export enum Grade { good, fair, bad }
+
 /// The toast's register: what color and glyph it carries.
 export enum ToastKind { info, success, warning, error }
 
@@ -137,12 +146,12 @@ export enum ModAction { mute-voice, mute-chat, unmute-voice, unmute-chat, discon
 /// remembered — a roster row, a message, the composer.
 export struct MenuEntry {
     label: string,
+    icon: string,        // what `MenuGlyph` draws; empty = none
     id: int,             // the host's handle for the entry, handed back on a pick
     slider: bool,        // the volume row: a slider, never a pick
     enabled: bool,
     separator: bool,     // a rule above this entry
     danger: bool,        // destructive: danger-colored label
-    submenu: int,        // index into State.menu-submenus; -1 = none
 }
 
 /// One chat row. `kind`: 0 = message, 1 = system, 2 = image, 3 = code
@@ -185,11 +194,18 @@ export struct ChatRow {
     has-name-color: bool,
     name-style: int,
     file-kind: string,      // files: "PDF" — the card's type word
-    file-meta: string,      // files: "1.2 MB" — the card's second line
+    file-meta: string,      // files: "1.2 MB" — the card's second line;
+                            // files and pictures: "Uploading 42%" meanwhile
     transfer-kind: int,     // files: 0 none, 1 uploading, 2 downloading
     transfer-pct: int,      // files: 0…100 while a transfer runs
     file-saved: bool,       // files: already in the Downloads folder
+    expanded: bool,         // a long message shown whole (the pane folds it otherwise)
 }
+
+/// How a draft stands against the length a message may have
+/// (`app_core::chat::DraftLength`): the counter's words, "" while there
+/// is plenty of room, and whether it is too long to send.
+export struct DraftLength { label: string, over: bool }
 
 export struct EmojiRow  { glyph: string, code: string }
 export struct KeybindRow { action-label: string, bind: string, recording: bool }
@@ -256,7 +272,7 @@ export global State {
     in property <string> greeting;
     in property <string> users-count-label;
     /// The sidebar's width: dragged at its edge, kept in settings.
-    in-out property <length> sidebar-width: 260px;
+    in-out property <length> sidebar-width: 288px;
     /// The narrow layout (a phone held upright; ANDROID-SPEC.md D26)
     /// shows one page at a time: the sidebar as a list, or the chat.
     /// Set by tapping General or a DM (or opening one from a menu),
@@ -275,11 +291,8 @@ export global State {
     /// wholly covered, nor a phone app in the background. What only
     /// draws waits while it is false (the chat's follow).
     in property <bool> app-shown: true;
-    /// A quit is waiting on the question about unsaved Settings
-    /// changes (`AppState::leave_app`).
-    in property <bool> quit-ask-open: false;
     /// The screen edges the system draws over, as the host itself
-    /// measures them (IOS-SPEC.md §14 D39): iOS pushes `UIKit`'s safe
+    /// measures them (IOS-SPEC.md D39): iOS pushes `UIKit`'s safe
     /// area here whenever it changes. The pages keep clear of the larger
     /// of this and the window's own `safe-area-insets`, so a stale or
     /// missing value on either side cannot put the UI under the status
@@ -298,14 +311,16 @@ export global State {
     in property <bool> show-timestamps: true;
     in property <bool> compact-rows: false;
     in property <bool> sharing;
-    in property <string> status-text;      // "Connected" (the dot is drawn, in status-color)
-    in property <color> status-color: #2BAC76;
-    in property <string> latency-line;     // "Audio: 42ms | Net: 38ms"
-    // The transfer rates after it, in Mb, beside drawn arrows (no
-    // "↑"/"↓": Android's system font has neither).
-    in property <string> latency-up: "--";
-    in property <string> latency-down: "--";
-    in property <string> resource-line;
+    /// "Connected · 35 ms", and what is behind it. The rest is only
+    /// worked out while it can be read (`Logic.link-details-shown`);
+    /// "" hides a line.
+    in property <string> link-line;
+    in property <Grade> link-grade: Grade.good;
+    in property <string> link-rtt;
+    in property <string> link-audio;
+    in property <string> link-rates;
+    in property <string> link-cpu;
+    in property <string> link-memory;
     in property <string> stream-stats;     // "" hides the block
     /// Channel view's line for our own share: "Your stream · 3
     /// watching"; "" while we share nothing.
@@ -315,8 +330,12 @@ export global State {
     // Chat
     in property <[ChatRow]> chat;
     in-out property <string> draft;
-    /// `app_core::chat::MAX_MESSAGE_CHARS`, set by the host at startup.
-    in property <int> max-chars: 1000;
+    /// The row of the chat the keyboard's ring is on; -1 = none yet.
+    /// The host moves it with its message when rows come or go before it.
+    in-out property <int> chat-ring: -1;
+    /// A message's menu asked to show the rest of it, or its first lines
+    /// again: its row id. The row does it and clears this.
+    in-out property <int> fold-row: -1;
     /// Older pages exist on the server (History.more): the "load
     /// earlier" control appears at the top of the list.
     in property <bool> history-more: false;
@@ -391,8 +410,10 @@ export global State {
     in property <length> menu-x;
     in property <length> menu-y;
     in property <[MenuEntry]> menu-entries;
-    /// Second columns, referenced by `MenuEntry.submenu`.
-    in property <[[MenuEntry]]> menu-submenus;
+    /// Whose menu it is, over a person's: their row, and where they are.
+    in property <bool> menu-has-person: false;
+    in property <UserRow> menu-person;
+    in property <string> menu-person-line;
     /// A user row's menu carries their volume slider (0…2, 1 = as
     /// sent); the host seeds it and applies every move.
     in-out property <float> menu-volume: 1.0;
@@ -418,11 +439,16 @@ export global State {
     in property <string> confirm-title;
     in property <string> confirm-body;
     in property <string> confirm-label;     // verb-first, repeats the consequence
+    in property <string> confirm-cancel;    // the way out, where "Cancel" would be unclear
+    /// It cannot be brought back: the focus starts on the way out.
+    in property <bool> confirm-grave: false;
 
     // Emoji picker (from app-core's catalog)
     in property <[EmojiRow]> emoji;
 
     // Screen share dialog
+    /// The share dialog: opened and closed by `Dialogs`.
+    in-out property <bool> share-open: false;
     in property <[string]> monitors;      // preformatted "Name — 1920x1080 (primary)"
     in property <[string]> qualities;
     in property <int> default-monitor: 0;
@@ -437,7 +463,7 @@ export global State {
 
     // Channel password prompt (locked channel clicked / wrong password)
     in property <bool> channel-prompt-open: false;
-    in property <string> channel-prompt-name;
+    in property <string> channel-prompt-title;
     in property <string> channel-prompt-error;   // "" when none
     in-out property <string> channel-password;
 
@@ -446,8 +472,8 @@ export global State {
     // as bools — Slint has no 64-bit int). The server decides; these
     // only choose what to draw.
     in property <bool> perm-move: false;        // MANAGE_CHANNELS
-    /// Connected but in no room yet: the server's lobby (spec §12,
-    /// 1.1.5). The banner shows, the mic hint says why.
+    /// Connected but in no room yet: the server's lobby
+    /// (DECISIONS.md S15). The banner shows, the mic hint says why.
     in property <bool> in-lobby: false;
     /// In a voice room with the lobby to go back to: hanging up leaves
     /// the call, not the server ("Leave call", 1.5). Otherwise it
@@ -456,7 +482,7 @@ export global State {
     in property <bool> perm-create-channels: false;
     in property <bool> perm-create-invites: false;
     in property <bool> perm-manage-invites: false;  // longer expiries
-    in property <bool> perm-panel: false;           // the Admin chip (PANEL)
+    in property <bool> perm-panel: false;           // some section of Admin is ours to open
     /// `Session.persistent`: false earns a standing notice on
     /// moderation dialogs and in chat (spec §1.1).
     in property <bool> server-persistent: true;
@@ -464,9 +490,14 @@ export global State {
     // ── 1.1.1: direct messages (spec §6) ────────────────────────────
     /// The Messages section: DM conversations, newest first.
     in property <[DmRow]> dms;
+    /// The rows of `dms` that match `dm-filter`, in order: what the
+    /// inbox lists.
+    in property <[int]> inbox;
     /// Which DM is open in the chat pane; -1 = General.
     in property <int> active-dm: -1;
     in property <string> conv-name;         // the partner's name when a DM is open
+    /// The empty composer's hint while a DM is open: "Message maru".
+    in property <string> conv-hint;
     /// Sum of unread DMs, for the Messages header.
     in property <int> dm-unread-total: 0;
     /// Messages that landed in General while a DM was open.
@@ -477,28 +508,21 @@ export global State {
     /// pane zeroes it once the reader is back at the bottom.
     in-out property <int> chat-new-count: 0;
     in property <string> chat-new-label;
-    // ── 1.5: the rail and Channel view ──────────────────────────────
-    // A rail down the left at every width. Its first two buttons pick
-    // the main column — the channel list or, in a call, Channel view —
-    // or none (`view-main`: 0 none, 1 the list, 2 Channel view; 2
-    // outside a call shows the list); Chat shows or hides the chat
-    // (`view-chat`); with neither, the chat shows. Too narrow for two
-    // columns (`MainWindow.narrow`), only one shows: the main column if
-    // there is one, else the chat. `view-messages`: the inbox and a
-    // conversation instead — narrow, the conversation slides in over
-    // the inbox as `narrow-chat-open` says.
-    in-out property <bool> view-messages: false;
-    in-out property <int> view-main: 1;
-    in-out property <bool> view-chat: true;
-    /// The chat's width beside Channel view: dragged, kept.
-    in-out property <length> panel-width: 360px;
+    // ── Where the window is ─────────────────────────────────────────
+    // The channel list always shows beside the pane, which holds one of
+    // three places. A narrow window (`MainWindow.narrow`) and a phone
+    // show the list or the pane, as `pane-open` says. In Messages,
+    // `narrow-chat-open` is the conversation over its inbox, where the
+    // pane is too small for both.
+    in-out property <Pane> pane: Pane.chat;
+    in-out property <bool> pane-open: false;
     /// The inbox's search: rows whose name does not match are hidden.
     in-out property <string> dm-filter;
     /// Channel view: the people in our channel.
     in property <[StageTile]> stage-tiles;
     /// Each tile's camera picture, by the same index: a frame rewrites
     /// its own row here, not the tile's, so the tile's other bindings
-    /// do not run again 30 times a second (P2-54).
+    /// do not run again 30 times a second.
     in property <[image]> stage-frames;
     in property <string> stage-name;
     in property <string> stage-timer;
@@ -507,11 +531,19 @@ export global State {
     /// We may start a recording of our channel now (the Record button).
     in property <bool> stage-can-record;
     in property <string> stage-rec-tip;
+    /// "10 here · 6 on camera".
+    in property <string> stage-context;
+    /// "+3 more", for everyone without a tile; "" when all have one.
+    in property <string> stage-more-line;
+    /// The first few of them.
+    in property <[StageTile]> stage-more-faces;
     in property <int> stage-channel: -1;
     /// Our camera is on (1.5); `camera-available` hides the button
     /// where this build has no camera to send.
     in property <bool> camera-on: false;
     in property <bool> camera-available: false;
+    /// A phone with a camera on each side.
+    in property <bool> camera-can-flip: false;
     /// General's two views (1.2): the conversation, or the room's
     /// activity — who came, went, moved, shared — kept apart so it
     /// does not bury the messages. In memory only, this session only.
@@ -530,6 +562,23 @@ export global State {
     in-out property <length> card-x;
     in-out property <length> card-y;
     in-out property <length> card-anchor-h;
+    /// "Show profile": the same card, held open, with what anyone may do
+    /// about them (app-core's `profile_actions`).
+    in property <bool> profile-open: false;
+    in property <UserRow> profile-who;
+    in property <[MenuEntry]> profile-entries;
+
+    // Moderate: what staff may do to one person.
+    in property <bool> staff-open: false;
+    in property <UserRow> staff-who;
+    in property <string> staff-title;
+    in property <[MenuEntry]> staff-entries;
+    /// Channels to move them to; empty = we may not.
+    in property <[string]> staff-channels;
+    in-out property <int> staff-channel: -1;
+    /// Roles we may give; empty = we may not.
+    in property <[string]> staff-roles;
+    in-out property <int> staff-role: -1;
 
     // Moderation dialog (kick / ban / disconnect / mute with a reason)
     in property <bool> moderation-open: false;
@@ -577,11 +626,6 @@ export global Logic {
     callback edit-servers();
     callback open-settings();
     callback quit();
-    /// The unsaved-Settings question before a quit: keep the changes
-    /// and quit, drop them and quit, or stay.
-    callback quit-ask-save();
-    callback quit-ask-discard();
-    callback quit-ask-cancel();
 
     // Sidebar
     callback toggle-mute();
@@ -593,7 +637,7 @@ export global Logic {
     /// The LIVE chip on a user row was clicked: open (or raise) that
     /// sharer's viewer.
     callback watch-user(index: int);
-    /// Drag a user onto a channel (spec §12, 1.1.5; holders of
+    /// Drag a user onto a channel (DECISIONS.md S19; holders of
     /// MANAGE_CHANNELS). The payload is opaque to Slint: the host
     /// builds it from the row's index and reads it back on the
     /// channel row. `can-drop-user` says whether this channel takes
@@ -612,8 +656,9 @@ export global Logic {
     // against the row the host remembered.
     /// A roster row (right-click, or a left-click on a user row).
     callback user-context(index: int, x: length, y: length);
-    /// A chat row; `selecting` = a styled body is in its plain view.
-    callback row-context(row: ChatRow, selecting: bool, x: length, y: length);
+    /// A chat row; `selecting` = a styled body is in its plain view,
+    /// `long` = it is longer than what shows of it folded.
+    callback row-context(row: ChatRow, selecting: bool, long: bool, x: length, y: length);
     /// The composer, with its selection as the click found it (byte
     /// offsets): by the time an entry is picked the field has lost it.
     callback composer-context(x: length, y: length, cursor: int, anchor: int);
@@ -622,6 +667,16 @@ export global Logic {
     /// the release is what is kept.
     callback menu-volume-changed(float);
     callback menu-volume-released(float);
+    /// The mark at the slider's end: their volume and mute as they came.
+    callback menu-volume-reset();
+    callback profile-picked(id: int);
+    callback profile-closed();
+    callback staff-picked(id: int);
+    callback staff-move(index: int);
+    callback staff-role(index: int);
+    callback staff-closed();
+    /// A dialog the window holds itself closed.
+    callback dialog-closed();
     /// Escape, or a click outside the panel.
     callback menu-closed();
     // 1.1.1 — the Messages section
@@ -634,13 +689,12 @@ export global Logic {
     callback channel-stop-recording(channel-id: int);
     /// The Record button: a recording of that channel, at once.
     callback channel-start-recording(channel-id: int);
-    /// A rail button: 0 the channel list, 1 Channel view (either one
-    /// as the main column), 2 Chat (shown or hidden), 3 Messages (in or
-    /// back out; the inbox's back arrow too).
+    /// A place picked, on the rail or a phone's tabs: 0 the channel
+    /// list, 1 Channel view, 2 Chat, 3 Messages.
     callback view-picked(view: int);
-    /// Channel view's back arrow: the channel list instead.
-    callback stage-back();
-    /// The chat's back arrow: hide it (the main column comes back).
+    /// Back to the channel list, from the pane of a narrow window.
+    callback pane-back();
+    /// The same, from the chat's own header.
     callback chat-back();
     /// The inbox's search changed (`State.dm-filter`).
     callback dm-filter-changed();
@@ -648,8 +702,16 @@ export global Logic {
     callback tile-context(index: int, x: length, y: length);
     /// Channel view's tiles on screen changed (cameras to watch).
     callback stage-shown(shown: bool);
-    /// The right panel's edge was dragged and let go.
-    callback panel-resized(length);
+    /// How many tiles fit (`app_core::stage`).
+    callback stage-capacity(count: int);
+    /// A tile clicked: their stream, if they share one, else their menu.
+    callback tile-activated(index: int, x: length, y: length);
+    /// Enter on a row of the channel list: join it, or their menu.
+    callback roster-activated(index: int, x: length, y: length);
+    /// The connection's numbers are being read, or no longer.
+    callback link-details-shown(shown: bool);
+    /// A phone's other camera.
+    callback flip-camera();
     /// Our camera on or off.
     callback toggle-camera();
     /// The sidebar's edge was dragged and let go: keep the width.
@@ -662,7 +724,11 @@ export global Logic {
 
     // Chat
     callback send-message();
-    callback draft-edited();              // host enforces the char cap
+    callback draft-edited();              // host scrubs control characters
+    /// The draft against the limits, measured as it would be sent.
+    pure callback draft-length(text: string) -> DraftLength;
+    /// Up in an empty composer: edit our newest message.
+    callback edit-last();
     /// Shift+Enter: splice a newline at the caret (byte offsets; the
     /// host owns string surgery — .slint has no substring ops).
     callback composer-newline(cursor: int, anchor: int);
@@ -675,7 +741,7 @@ export global Logic {
     /// text selection): the host appends it to the draft and refocuses
     /// the composer, so typing anywhere in the chat writes a message.
     /// `true` when it took the key; a special one (Tab, Escape, an
-    /// arrow) is left to the row (P3-46).
+    /// arrow) is left to the row.
     callback type-through(string) -> bool;
     /// The paperclip: any file — an image previews as before, the
     /// rest uploads and posts as a card (spec §7).
@@ -711,7 +777,7 @@ export global Logic {
     callback watch-volume-changed(float);
     callback watch-mute-toggled(bool);
     callback watch-stop();
-    /// The page's camera box hidden or shown (P2-52).
+    /// The page's camera box hidden or shown.
     callback watch-camera-shown(bool);
     callback gif-hover(int, bool);        // row-id, entering
 

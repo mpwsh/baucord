@@ -1,7 +1,189 @@
-# baucord — what to check on real machines (1.2.1)
+# baucord — what to check on real machines
+
+Each line is *do this → expect that*. Tick it when it holds. A line that
+fails goes into `PRODUCTION-PLAN.md` with what §6 asks for.
+
+**For 2.0.0, §0 is the list.** The sections after it are from 1.2.1 to
+1.7.0 and were never ticked. Where a line there names a screen that 2.0.0
+replaced (Settings' Save, the stage bar, the status block, the channel
+list's toggle), §0 has the new one. Whether to walk through the rest or
+waive them once is your call (review P2-134).
+
+## 0. 2.0.0
+
+What was checked without the machines: every test suite on Linux; the
+Android and iPhone apps type-checked in full for their own targets, with
+nothing linked; the Windows and macOS code type-checked where a sandbox
+can; every screen rendered at desktop, narrow and phone sizes. Nothing
+here was run on Windows, macOS, a phone, or with a screen reader.
+
+### 0.1 Before the tag
+
+- [ ] `cargo +nightly-2026-10-10 fmt --all` → no change worth reading.
+- [ ] *Run workflow* on **Desktop build**, **android-release**,
+  **ios-release** and **docker** from the branch → each builds.
+- [ ] Publish `v2.0.0-alpha.0` as a **pre-release** on GitHub → the
+  Release train runs one set of checks, builds the four, and publishes.
+  The release has every file and `SHA256SUMS`; `sha256sum -c SHA256SUMS`
+  passes in the folder of downloads.
+- [ ] After it → `https://baucord.com/version`, the site and the image's
+  `latest` did not change.
+- [ ] Play and App Store Connect accept the build number (minutes since
+  1970, about 30 million) → the build shows in the internal track and in
+  TestFlight.
+- [ ] PLAY-STORE.md's Data safety answers match the form in Play Console:
+  voice is stored when a recording is made, and the camera is used.
+- [ ] Docker: `docker run` the pushed image with `recording.transcribe:
+  true`, record a minute → the transcript arrives. (The `transcribe`
+  build was not compiled where 2.0.0 was written.)
+
+### 0.2 Updating from 1.5.2
+
+- [ ] A copy of a real server's folder under 2.0.0 → it starts,
+  `baucord.db.schema-8` is beside the database, and people, roles,
+  channels, history, files and recordings are all there.
+- [ ] A 1.5.2 app against the 2.0.0 server → connects, talks, chats,
+  shares.
+- [ ] An app older than 1.5 against it → "update baucord".
+- [ ] 1.5.2 desktop: accept the update → 2.0.0 starts with your settings.
+- [ ] From 2.0.0-alpha.0 to the next pre-release's zip, with one byte of
+  `baucord-v…-SHA256SUMS` changed on a test bucket → the download is
+  refused and nothing was replaced.
+
+### 0.3 Windows 11
+
+- [ ] Drag the title strip to an edge → it snaps. Win+arrows work. A
+  double click maximizes and restores.
+- [ ] Resize from all eight edges at 100 %, 150 % and 200 % scale.
+- [ ] Maximized → no pixel beyond the work area. The window keeps its
+  shadow and round corners when it is not.
+- [ ] Alt+F4, the taskbar's close, the tray's Quit → as in 1.5.2. Close
+  with the tray on → hides.
+- [ ] A window left on a second monitor → comes back there.
+- [ ] The snap layouts flyout does not open over our Maximize. Known cost
+  of drawing it ourselves; say if it bothers you.
+- [ ] A user on speakers joins a channel → the microphone opens then, not
+  at connect (Settings → Privacy shows when). Leave → its indicator goes.
+- [ ] Join, talk at once → the first word is heard. Mute and unmute five
+  times → instant.
+- [ ] Settings → Audio in the lobby → the level moves; close Settings →
+  the microphone indicator goes.
+- [ ] Unplug the picked headset with the window in the tray during a call
+  → sound moves to the default within about 20 s.
+- [ ] Settings → Accessibility → Animation effects off → pages and sheets
+  appear without sliding.
+
+### 0.4 macOS
+
+- [ ] Open the disk image → black window, the app at the left,
+  Applications at the right, names readable in light and in dark mode,
+  the app's icon on the volume.
+- [ ] The traffic lights sit in the middle of the title strip. Full screen
+  hides them and nothing moves under the pointer.
+- [ ] A double click on the strip follows the system's zoom setting.
+- [ ] The icon in the Dock, in light, dark and tinted looks on macOS 26 →
+  no grey plate.
+- [ ] The microphone dot in the menu bar → only in a channel.
+- [ ] Reduce motion on → nothing slides.
+
+### 0.5 Linux
+
+- [ ] Wayland (GNOME, KDE) and X11 → the window moves, resizes, maximizes
+  and tiles.
+- [ ] `BAUCORD_SYSTEM_TITLEBAR=1 ./baucord` → the system's frame, and no
+  second set of buttons.
+- [ ] `./install.sh` → baucord is in the menu with its icon and the
+  taskbar groups the window under it. `./install.sh --remove` → gone.
+
+### 0.6 The interface, on each desktop system
+
+- [ ] Only with the keyboard: connect, join a channel, mute, send a
+  message, edit it, change a setting, change someone's volume, moderate
+  someone, share a screen, quit.
+- [ ] F6 goes round the rail, the channels, the call, the conversation and
+  the composer; Shift+F6 goes back.
+- [ ] Change the theme and the highlight with a stream window open → it
+  changes too.
+- [ ] Change a setting, press Undo; change another, quit, start → kept.
+- [ ] Ten people in a channel, six with cameras → cameras first, whoever
+  speaks comes into sight, the tiles stay square at every window size.
+- [ ] A 2,000-character message → folds, opens, copies whole.
+- [ ] Drag across messages, Ctrl/Cmd+C → their text, one a line.
+- [ ] With more than 50 recordings, scroll to the top of Server → older
+  ones appear above.
+- [ ] Cover the window completely (macOS, X11) with a GIF and a call on →
+  the CPU drops; uncover it → the GIF and the timer go on.
+
+### 0.7 Recordings
+
+- [ ] Two people in a channel, one presses Record, a third joins → the
+  third sees no REC; the two see "not recorded" on them.
+- [ ] Stop → the file reaches the two; the third's voice is not in it.
+- [ ] One of the two leaves and comes back → still in it.
+- [ ] Rename the channel meanwhile → it goes on, REC stays.
+- [ ] Stop or skip a music bot being recorded → the file ends clean.
+- [ ] `server backup` during a recording → the archive opens.
+
+### 0.8 Phones, both
+
+- [ ] Back (or the edge swipe) on every page, in every tab, with a sheet,
+  a question, a menu and the picture viewer open → closes what is on top;
+  the app does not leave the screen in the middle of a call.
+- [ ] Camera on, front → you, mirrored to yourself and not to others,
+  upright held up and on its side. Flip → the back camera, same tile.
+- [ ] With the camera on, turn the phone from one side straight to the
+  other, not through upright → the others see it upright again.
+- [ ] Watch it on a desktop and on the other phone → right colours, right
+  way up, no green edge.
+- [ ] Lock the phone or go home → the tile goes for the others; come back
+  → the camera is on again. Leave the channel meanwhile → it stays off.
+- [ ] Refuse the camera's permission → a notice that says where to allow
+  it.
+- [ ] A phone call comes in with the camera on → both recover after it.
+- [ ] Half an hour in a call with the camera off → battery as in 1.5.2.
+- [ ] The keyboard up in a sheet's last field → the field and the sheet's
+  button are in sight.
+- [ ] Pick a photo in a DM and drop the network while the picker is open →
+  the preview's Send posts to that DM.
+- [ ] With a keyboard attached: Tab and F6 through the list, the chat and a
+  sheet → closing each goes back to what opened it, and the on-screen
+  keyboard stays away.
+- [ ] Pick a file, change servers, then confirm the pick → a notice, and
+  nothing is sent.
+- [ ] The largest text size on the smallest phone → nothing cut that
+  cannot be read somewhere.
+
+### 0.9 Screen readers (the gate)
+
+The `accessibility` feature (AccessKit) is still off in `Cargo.toml`. Every
+control has its name and role; nothing reads them until it is on.
+
+- [ ] Build with it, start Narrator, open a person's menu and drag the
+  volume (what used to crash) → no panic.
+- [ ] Then the ten tasks of 0.6 with Narrator, VoiceOver and Orca → on, and
+  `Cargo.toml`'s comment goes. A panic → the backtrace to Slint, and the
+  comment names that issue.
+
+### 0.10 The words
+
+- [ ] Stop a recording → the second button says "Keep recording". The next
+  question's says "Cancel".
+- [ ] Remove a recording from Server → it asks first; Cancel keeps it.
+- [ ] Unplug the microphone so that it cannot open, click the notice →
+  Settings opens on Audio, and the line is in Activity.
+- [ ] Get banned with and without a reason, for a time and until lifted →
+  each is one whole sentence.
+- [ ] Android's notification categories → "Connection to the server" and
+  "Calls starting".
+- [ ] iPhone, Attach → the last choice says "Cancel".
+
+- [ ] A native reader of Spanish (Rioplatense) and one of Brazilian
+  Portuguese go through Settings, Admin and the questions once.
+
+## 0a. The lists before 2.0.0
 
 > **Status (2026-10-12):** written after the review work of 1.2.1
-> (`PRODUCTION-PLAN.md` §2a, §7). All of that work was done in a
+> (`docs/history/production-plan-done.md`, §2a and §7). All of that work was done in a
 > sandbox that is Linux on ARM: the Windows- and Android-only Rust was
 > type-checked there, the iOS code was not even compiled, and nothing
 > platform-specific was *run*. This is the list of what has to be seen
@@ -453,8 +635,7 @@ Play music in another app first, at a steady volume.
 - [ ] **new [7]** — on a server with more than about 140 accounts, the
   admin panel's Users tab lists all of them (it stopped at what one
   message holds), and so do Invites, Restrictions, Files, Reports and
-  an Audit page. `/users` in the chat prints 150 and a line saying how
-  many more the panel has. A 1.2.0 client on the same server still
+  an Audit page. A 1.2.0 client on the same server still
   gets the first 140 or so, not an empty tab [P0-1].
 - [ ] **new [7]** — download a large file (50 MB or more) from a file
   card: the window keeps responding while it is written, then the
@@ -787,8 +968,8 @@ agrees with it.
   the admin panel's list.
 - [ ] **new [10-15]** — no squares where a symbol should be: the
   dropdowns' chevrons, the dot before "Connected", the arrows by the
-  transfer rates; `/users` says "now" for whoever is online and
-  `/reports` "handled" after a dealt-with report.
+  transfer rates; Admin says "now" for whoever is online and
+  "handled" after a dealt-with report.
 - [ ] **new [10-15]** — Roles → New role: the badge's glyphs and
   colours wrap into rows; pick one of each, Save; the role shows with
   its badge.
@@ -1646,3 +1827,45 @@ log —
 A **same** line that fails is a regression of this release: it worked
 in 1.2.0. A **new** line that fails is the change not doing what it
 was written to do. Both are worth the log.
+
+## 7. Waiting on the phones since 1.1.9 and 1.2.0
+
+Moved here from SESSION-GUIDE.md §5, as it stood. No log has shown these
+yet. Tick a line, or take it out, when one does.
+
+- iPhone: `safe area: top 20 … (status bar 20)` and the main page
+  below the status bar (IOS-SPEC D46); in voice on the loudspeaker
+  `VPIO voice processing on: 48000 Hz mono both ways, route Speaker`,
+  the voice-chat mode in `audio session: mode`, `aec: platform
+  (speakers)` and nobody hearing themselves — with headphones under
+  Automatic, `aec: none (headphones)` (D47); a phone call in the
+  middle, then `voice processing: interruption over; reopening`;
+  `lifecycle: background` and `host: app hidden` on leaving the app,
+  with voice carrying on (D42); whether the half-drawn glyphs come back
+  under `run.sh --renderer skia-software` (D40); on a stream, mute and
+  deafen from its bar, a pinch that follows the fingers (D44) and
+  `screen kept on (watching a stream)` (D45).
+- Android: `call routed to device N after M ms` (ANDROID-SPEC D51);
+  typing a word and sending it without a space (D48); the service's
+  type following the room — `microphone` in it, `specialUse` in the
+  lobby — and a rejoin from the background falling back to the lobby's
+  type until the app is shown (D63). The echo canceller itself is
+  confirmed (`echo canceller on`, a Galaxy S24 FE, 2026-10-07; D46).
+- Both: a DM with the app in the background → a notification with the
+  dog icon, a tap opens the conversation; on silent, no chime with the
+  app open; someone joining empty rooms → "X joined Y" (ANDROID-SPEC
+  D52, IOS-SPEC D50); on iOS, the permission prompt on the first
+  connect of a launch.
+- Both: no microphone indicator in the lobby; in a room it goes off on
+  mute (iOS: `VPIO microphone muted on the unit`) and comes back on
+  unmute, and the first words after unmuting are heard (ANDROID-SPEC
+  D53, IOS-SPEC D51); the battery over an hour in the lobby with the
+  screen off.
+- Both, on speakers: a watched stream is heard and the volume buttons
+  change it (`Stream audio: playing through the voice output (call
+  path)`), the others hear no stream audio through the phone's
+  microphone, and headphones move it back (`back on its own output`;
+  ANDROID-SPEC D56, IOS-SPEC D52).
+- Both: a long press on a chat row opens its menu, and Block, Report
+  and Delete my account work from there and from Settings → Profile
+  (ANDROID-SPEC D64, IOS-SPEC D56).

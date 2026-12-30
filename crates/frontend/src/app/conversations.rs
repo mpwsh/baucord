@@ -18,11 +18,16 @@ impl AppState {
             }
         }
         if delta.dropped_front > 0 {
+            self.move_ring(&app_core::chat::RangeDelta {
+                start: 0,
+                removed: delta.dropped_front,
+                inserted: 0,
+            });
             self.refresh_grouping(0);
             // "Load earlier" goes on from the oldest message still
             // shown, not from where the last page began: with the old
             // cursor the trimmed rows in between were never fetched
-            // again, a gap in the middle of the history (review P2-23).
+            // again, a gap in the middle of the history.
             if let Some(oldest) = self.history.oldest_message_id() {
                 self.session.oldest_history_id = Some(oldest);
                 if self.session.server_persistent && !self.session.chat.history_more {
@@ -93,6 +98,9 @@ impl AppState {
         let prepared: Vec<(Meta, String, bool)> = messages
             .iter()
             .filter(|m| !self.is_blocked(&m.user_id))
+            // One of ours sent here before the conversation was opened
+            // is in the list already, and in its first page.
+            .filter(|m| !self.history.has(m.id))
             .map(|m| {
                 let meta = Meta {
                     id: m.id,
@@ -173,6 +181,26 @@ impl AppState {
         self.borrowed_conversation
     }
 
+    /// What a file or a picture picked now is for: asked before anything
+    /// that may outlast it (a picker, a read, a decode).
+    pub(crate) fn picking_for(&self) -> PickedFor {
+        PickedFor {
+            server: self.session_server.clone(),
+            conv: self.session.chat.active_dm,
+        }
+    }
+
+    /// Whether what was picked still has somewhere to go. Not after a
+    /// change of server: it would reach people it was not picked for, so
+    /// it is dropped, and a notice says so.
+    pub(crate) fn still_for(&mut self, picked: &PickedFor) -> bool {
+        let reaches = picked.reaches(self.session_server.as_deref());
+        if !reaches {
+            self.show_toast(ToastKind::Warning, &t!("file-server-changed"));
+        }
+        reaches
+    }
+
     pub(super) fn with_conversation<R>(
         &mut self,
         key: Option<client::UserId>,
@@ -219,6 +247,14 @@ impl AppState {
         self.session.chat.active_dm = key;
     }
 
+    /// Whose conversation is open: the pane's title, and the empty
+    /// composer's hint.
+    pub(super) fn show_conv_name(&self, name: &str) {
+        let s = self.main.global::<State>();
+        s.set_conv_name(name.into());
+        s.set_conv_hint(t!("chat-placeholder-dm", "name" => name).into());
+    }
+
     /// Show a conversation in the chat pane: General (`None`) or the
     /// DM with `user`. A DM opens with its history fetched once and
     /// its unread cleared (`MarkRead`).
@@ -232,11 +268,16 @@ impl AppState {
             self.swap_in(key);
             let s = self.main.global::<State>();
             s.set_chat(ModelRc::from(self.chat_model.clone()));
+            s.set_chat_ring(-1);
             s.set_history_more(self.session.chat.history_more);
             // A page still in flight for another conversation stays
             // owed to it: forgetting it here made that page arrive as
-            // the replay, appended at the bottom (review 2026-10, P2-4).
-            s.set_history_loading(self.session.chat.history_page_pending == Some(key));
+            // the replay, appended at the bottom.
+            s.set_history_loading(if key == Some(SERVER_CONV_KEY) {
+                self.older_page_asked()
+            } else {
+                self.session.chat.history_page_pending == Some(key)
+            });
         }
         let s = self.main.global::<State>();
         match key {
@@ -261,7 +302,7 @@ impl AppState {
                     .get(&user)
                     .map(|m| m.name.clone())
                     .unwrap_or_default();
-                s.set_conv_name(name.into());
+                self.show_conv_name(&name);
                 let (fetch, mark) =
                     self.session
                         .chat
@@ -296,7 +337,7 @@ impl AppState {
 
     /// A parked conversation goes from memory, its pictures and GIF
     /// players with it: they stayed in the picture store until the next
-    /// connect, 10–40 MB a picture-heavy DM (review 2026-10, P2-31).
+    /// connect, 10–40 MB a picture-heavy DM.
     pub(super) fn drop_parked(&mut self, key: Option<client::UserId>) {
         let Some(conversation) = self.session.chat.parked.remove(&key) else {
             return;
@@ -344,6 +385,20 @@ impl AppState {
         self.settings.ui.hidden_dms.contains(&key)
     }
 
+    /// What to call the DM with `user`. The conversation may be gone
+    /// from the list (a reconnect clears it, a close hides it): its name
+    /// from the record, else from whoever is online with that id.
+    pub(super) fn dm_name(&self, user: &client::UserId) -> String {
+        self.session
+            .chat
+            .dm_meta
+            .get(user)
+            .map(|m| m.name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.session_of(user).map(|client| self.username_of(client)))
+            .unwrap_or_default()
+    }
+
     /// Open (or start) the DM with `user`, named `name`.
     pub fn open_dm(&mut self, user: client::UserId, name: &str) {
         self.set_dm_hidden(user, false);
@@ -368,9 +423,6 @@ impl AppState {
             self.session.chat.dm_order.insert(0, user);
         }
         self.switch_conversation(Some(user));
-        // From a roster menu or `/dm`: the narrow layout turns to the
-        // chat page, as a tap on the conversation's row would.
-        self.main.global::<State>().set_narrow_chat_open(true);
     }
 
     /// The newest line of a DM, as the inbox shows it (1.5).
@@ -394,8 +446,8 @@ impl AppState {
 
     /// The Messages inbox's rows: newest conversation first, with the
     /// newest line, its time, unread counts, presence and the partner's
-    /// look. `State.dm-filter` hides the rows whose name does not match
-    /// (hidden, not removed: a row's index is its place in `dm_order`).
+    /// look. The inbox lists those whose name matches `State.dm-filter`; a
+    /// row's index stays its place in `dm_order`.
     pub(super) fn rebuild_dms_model(&mut self) {
         let mut total = 0;
         let filter = self
@@ -445,7 +497,6 @@ impl AppState {
                         inbox_when(meta.last_ts).into()
                     },
                     status: status.into(),
-                    shown: filter.is_empty() || name.to_lowercase().contains(&filter),
                     avatar: slint::Image::default(),
                     has_avatar: false,
                     initial: app_core::roster::initial_of(&name).into(),
@@ -466,10 +517,19 @@ impl AppState {
                 Some(row)
             })
             .collect();
+        let listed: Vec<i32> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| filter.is_empty() || row.name.to_lowercase().contains(&filter))
+            .filter_map(|(i, _)| i32::try_from(i).ok())
+            .collect();
+        if !self.inbox_model.iter().eq(listed.iter().copied()) {
+            self.inbox_model.set_vec(listed);
+        }
         // Most calls change nothing, or one row (presence, a picture,
         // an unread count): only those rows are written, and only a
         // list of another length is replaced. Each call used to
-        // re-instantiate every row (review 2026-10, P2-32).
+        // re-instantiate every row.
         if rows.len() == self.dms_model.row_count() {
             for (i, row) in rows.into_iter().enumerate() {
                 if self.dms_model.row_data(i).as_ref() != Some(&row) {
@@ -645,6 +705,11 @@ impl AppState {
     /// replaced rows go, the new ones take their place, and the rest
     /// of the list — and the scroll position — stay where they were.
     pub(super) fn sync_range(&mut self, delta: &app_core::chat::RangeDelta) {
+        // A long message that was open stays open through an edit.
+        let open = (delta.start..delta.start + delta.removed)
+            .filter_map(|i| self.chat_model.row_data(i))
+            .any(|row| row.expanded);
+        self.move_ring(delta);
         for _ in 0..delta.removed {
             if delta.start < self.chat_model.row_count() {
                 self.evict_row(delta.start);
@@ -652,10 +717,23 @@ impl AppState {
         }
         for offset in 0..delta.inserted {
             let index = delta.start + offset;
-            let row = self.chat_row_at(index);
+            let mut row = self.chat_row_at(index);
+            row.expanded = open;
             self.chat_model.insert(index, row);
         }
         self.refresh_grouping(delta.start + delta.inserted);
+    }
+
+    /// The keyboard's ring stays on its message when rows come or go
+    /// before it.
+    pub(super) fn move_ring(&self, delta: &app_core::chat::RangeDelta) {
+        if self.borrowed_conversation || self.activity_shown() {
+            return;
+        }
+        let s = self.main.global::<State>();
+        if let Ok(ring) = usize::try_from(s.get_chat_ring()) {
+            s.set_chat_ring(i32::try_from(delta.moved(ring)).unwrap_or(-1));
+        }
     }
 
     /// Re-derive one row's continuation flag after its neighbourhood
@@ -704,6 +782,13 @@ impl AppState {
             row.image = old.image;
             row.image_rev = old.image_rev;
         }
+        if let Some(old) = self.chat_model.row_data(index)
+            && old.kind == row.kind
+            && old.msg_id_lo == row.msg_id_lo
+            && old.msg_id_hi == row.msg_id_hi
+        {
+            row.expanded = old.expanded;
+        }
         if row.kind == 5 || row.kind == 2 {
             if let Some(id) = self.history.rows()[index].message_id()
                 && let Some((kind, pct)) = self
@@ -714,6 +799,14 @@ impl AppState {
             {
                 row.transfer_kind = *kind;
                 row.transfer_pct = *pct;
+                // In place of the size: what is happening, how far along.
+                let key = if *kind == 1 {
+                    "file-uploading-pct"
+                } else {
+                    "file-downloading-pct"
+                };
+                let percent = pct.to_string();
+                row.file_meta = t!(key, "percent" => percent.as_str()).into();
             }
             if let Some(file) = self.history.file_at(index) {
                 row.file_saved = self.downloaded.contains_key(&file.blob);
@@ -740,5 +833,171 @@ impl AppState {
             }
         }
         row
+    }
+
+    /// A page of stored messages, oldest first.
+    pub(super) fn on_history(
+        &mut self,
+        conv: client::ConvRef,
+        messages: &[client::HistoryMessage],
+        more: bool,
+    ) {
+        // A page lands in its own conversation, active or
+        // parked; a DM's is always one we asked for.
+        let key = match conv {
+            client::ConvRef::General => None,
+            client::ConvRef::Dm(user) => Some(user),
+        };
+        if let Some(user) = key
+            && let Some(meta) = self.session.chat.dm_meta.get_mut(&user)
+        {
+            meta.fetched = true;
+        }
+        self.with_conversation(key, |app| app.take_history_page(key, messages, more));
+    }
+
+    /// The cards of a history page, by message id.
+    pub(super) fn on_history_attachments(
+        &mut self,
+        conv: client::ConvRef,
+        items: Vec<(u64, client::protocol::Attachment)>,
+    ) {
+        let key = match conv {
+            client::ConvRef::General => None,
+            client::ConvRef::Dm(user) => Some(user),
+        };
+        let files: Vec<(u64, app_core::chat::FileMeta)> = items
+            .into_iter()
+            .map(|(msg_id, a)| {
+                let file = app_core::chat::FileMeta {
+                    blob: a.blob_id,
+                    name: a.name,
+                    mime: a.mime,
+                    size: a.size,
+                };
+                (msg_id, file)
+            })
+            .collect();
+        for (msg_id, file) in &files {
+            self.want_picture(file, key, *msg_id);
+        }
+        self.with_conversation(key, |app| {
+            for (msg_id, file) in files {
+                if let Some(i) = app.history.attach_file(msg_id, file) {
+                    let row = app.chat_row_at(i);
+                    app.chat_model.set_row_data(i, row);
+                }
+            }
+            // Cards are taller than the empty rows they replace.
+            app.main.invoke_chat_follow_appended();
+        });
+        if key.is_none() {
+            self.nudge_chat_settling();
+        }
+    }
+
+    /// Our post `client_ref` has its id: the row that stood for it is it.
+    pub(super) fn on_message_ack(&mut self, client_ref: u32, msg_id: u64) {
+        if let Some((key, placeholder)) = self
+            .session
+            .chat
+            .pending_dm_sends
+            .remove(&client_ref)
+            .or_else(|| self.session.transfers.pending_files.remove(&client_ref))
+        {
+            self.session.transfers.shown.remove(&(key, placeholder));
+            let picture = self.session.transfers.picture_acks.remove(&client_ref);
+            self.with_conversation(key, |app| {
+                // Confirm first: the rebuild that follows keeps a
+                // picture only when the row's id stays the same,
+                // so the picture goes in under the final id.
+                if let Some(delta) = app.history.confirm_message(placeholder, msg_id) {
+                    app.sync_range(&delta);
+                }
+                app.session.oldest_history_id.get_or_insert(msg_id);
+                if let Some(png) = picture {
+                    media::picture_from_file(app, msg_id, png.into());
+                }
+            });
+            if let Some(user) = key
+                && let Some(meta) = self.session.chat.dm_meta.get_mut(&user)
+            {
+                meta.last_msg_id = meta.last_msg_id.max(msg_id);
+            }
+        }
+    }
+
+    /// Our post `client_ref` was refused: its row goes, and we say why
+    /// unless the server's own words are already up.
+    pub(super) fn on_message_failed(&mut self, client_ref: u32, reason: client::DmFailReason) {
+        let failed = self
+            .session
+            .chat
+            .pending_dm_sends
+            .remove(&client_ref)
+            .or_else(|| self.session.transfers.pending_files.remove(&client_ref));
+        self.session.transfers.picture_acks.remove(&client_ref);
+        if let Some((key, placeholder)) = failed {
+            self.with_conversation(key, |app| {
+                if let Some(delta) = app.history.discard_message(placeholder) {
+                    app.sync_range(&delta);
+                }
+            });
+        }
+        let in_general = matches!(failed, Some((None, _)));
+        let said = self
+            .session
+            .said_refusal
+            .take()
+            .filter(|(_, at)| at.elapsed() < SAID_REFUSAL_HOLDS)
+            .map(|(said, _)| said);
+        if let Some(key) = post_failed_key(reason, in_general, said) {
+            self.show_toast(ToastKind::Warning, &t!(key));
+        }
+    }
+
+    /// Our direct conversations, from the server's store.
+    pub(super) fn on_conversations(&mut self, dms: Vec<client::protocol::DmSummary>) {
+        // The list from the store: names, unread counts, the
+        // newest id per partner. Histories load when opened.
+        self.session.chat.dm_order.clear();
+        for dm in dms {
+            // Closed by its ✕ and nothing new since: stays out.
+            if dm.unread == 0 && self.dm_hidden(&dm.user_id) {
+                continue;
+            }
+            // Someone we blocked: out of the list until unblocked
+            // (`Blocks` came before this, on join).
+            let blocked = self.is_blocked(&dm.user_id);
+            if dm.unread > 0 {
+                self.set_dm_hidden(dm.user_id, false);
+            }
+            let meta = self
+                .session
+                .chat
+                .dm_meta
+                .entry(dm.user_id)
+                .or_insert_with(|| DmMeta {
+                    name: dm.name.clone(),
+                    unread: 0,
+                    last_ts: 0,
+                    last_msg_id: 0,
+                    fetched: false,
+                    ..Default::default()
+                });
+            meta.name = dm.name;
+            meta.unread = if blocked { 0 } else { dm.unread };
+            meta.last_ts = dm.last_ts;
+            meta.last_msg_id = dm.last_msg_id;
+            if !blocked {
+                self.session.chat.dm_order.push(dm.user_id);
+            }
+        }
+        // The Server conversation is ours, not the store's: it
+        // keeps its place at the top.
+        if self.session.chat.dm_meta.contains_key(&SERVER_CONV_KEY) {
+            self.session.chat.dm_order.insert(0, SERVER_CONV_KEY);
+        }
+        self.rebuild_dms_model();
     }
 }

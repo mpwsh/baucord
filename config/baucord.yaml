@@ -5,7 +5,7 @@ server:
   name: Baucord Server
   host: 0.0.0.0
   # The same port docker-compose.yaml publishes (old invites on 5000:
-  # publish "5000:51000/udp" as well, SESSION-GUIDE "Network diagnosis").
+  # publish "5000:51000/udp" as well, docs/rules/diagnosis.md).
   port: 51000
   # Printed in the invite string at startup: <public_address>#SHA256:<fingerprint>
   public_address: "216.238.121.18:51000"

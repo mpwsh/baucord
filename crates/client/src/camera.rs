@@ -30,10 +30,21 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use log::{debug, info, warn};
+pub use video::camera::{BACK, FRONT};
 use video::{EncoderPreference, Quality, VideoEncoder};
 
 use crate::network::MediaOut;
 use crate::WakeFn;
+
+/// The screen was turned: an open camera follows, so that its picture
+/// stays upright. In the system's own terms: Android's degrees
+/// (`Display.getRotation` × 90), iOS's `UIInterfaceOrientation`.
+#[cfg(target_os = "android")]
+pub fn set_screen_turn(degrees: i32) {
+    video::camera2::set_display_rotation(degrees);
+}
+#[cfg(target_os = "ios")]
+pub use video::avcapture::{ask_access, set_interface_orientation as set_screen_turn};
 
 /// What the UI tells the camera thread.
 #[derive(Debug)]
@@ -50,6 +61,13 @@ pub enum CameraControl {
         /// The size to send (`Quality::CAMERA`).
         quality: Quality,
     },
+    /// The phone's other camera (Flip camera, 2.0): `device` in place of
+    /// the open one, on the same track. The room hears nothing of it, the
+    /// tile stays, and a keyframe follows.
+    Switch {
+        device: String,
+        mirror: bool,
+    },
     /// Close it.
     Stop,
     /// Settings → Camera changed what the open camera does.
@@ -60,7 +78,7 @@ pub enum CameraControl {
     /// The cameras there are and the sizes one can deliver (Settings →
     /// Camera's lists): answered with [`CameraEvent::Cameras`], then
     /// [`CameraEvent::Heights`]. Listed here, not on the UI thread,
-    /// where a slow driver held the window (P3-16).
+    /// where a slow driver held the window.
     Probe {
         device: Option<String>,
     },
@@ -341,6 +359,11 @@ impl Ladder {
 
 struct Running {
     camera: Box<dyn video::camera::Camera>,
+    /// Added to the camera's timestamps, which begin again with each
+    /// camera: what is sent never goes back in time.
+    epoch_ms: u64,
+    /// The last picture's, as sent.
+    last_ms: u64,
     /// What it was opened by (Settings → Camera's pick).
     device: Option<String>,
     /// `None`: the preview alone, nothing is sent.
@@ -357,8 +380,7 @@ struct Running {
     audience: Audience,
     started: Instant,
     dropped: u64,
-    /// The encoder's name, for the telemetry: a thread-local held it
-    /// (P3-14).
+    /// The encoder's name, for the telemetry: a thread-local held it.
     encoder_name: &'static str,
 }
 
@@ -367,7 +389,7 @@ fn encoder_for(
     quality: Quality,
     preference: EncoderPreference,
 ) -> Result<(Box<dyn VideoEncoder + Send>, &'static str), CameraFailure> {
-    match video::codec::FfmpegEncoder::new_with(quality, preference, &[]) {
+    match video::codec::PlatformEncoder::new_with(quality, preference, &[]) {
         Ok(enc) => {
             let name = enc.encoder_name();
             info!("camera: encoding with {name} at {quality}");
@@ -414,6 +436,8 @@ fn start(with: &StartWith) -> Result<Running, CameraFailure> {
     };
     Ok(Running {
         camera,
+        epoch_ms: 0,
+        last_ms: 0,
         device: with.device.clone(),
         encoder,
         mirror: with.mirror,
@@ -428,6 +452,32 @@ fn start(with: &StartWith) -> Result<Running, CameraFailure> {
         dropped: 0,
         encoder_name,
     })
+}
+
+/// `r` with the camera called `device` in place of its own. That one
+/// closes first: a phone opens one at a time.
+fn switched(r: Running, device: String, mirror: bool) -> Result<Running, CameraFailure> {
+    drop(r.camera);
+    let index = pick_camera(Some(&device))?;
+    let camera = video::camera::open(index, r.asked.height()).map_err(|e| failure(&e))?;
+    let mut encoder = r.encoder;
+    if let Some(enc) = encoder.as_mut() {
+        enc.force_keyframe();
+    }
+    Ok(Running {
+        camera,
+        encoder,
+        device: Some(device),
+        mirror,
+        epoch_ms: next_epoch(r.last_ms),
+        ..r
+    })
+}
+
+/// Where a camera's clock starts when another gave the pictures up to
+/// `last_ms`: a picture later.
+fn next_epoch(last_ms: u64) -> u64 {
+    last_ms + 1_000 / u64::from(video::upright::PHONE_FPS)
 }
 
 fn stop(running: Option<Running>, event_tx: &Sender<CameraEvent>) {
@@ -458,7 +508,7 @@ fn fail(
 /// A new encoder at `quality` for a camera that is sending.
 fn reencode(r: &mut Running, quality: Quality) -> Result<(), CameraFailure> {
     // The same encoder at the new size: a new one probed every encoder
-    // again, two sessions per ladder step (P2-53).
+    // again, two sessions per ladder step.
     let Some(enc) = r.encoder.as_mut() else {
         return Ok(());
     };
@@ -501,6 +551,19 @@ fn handle(
                 }
             }
         }
+        CameraControl::Switch { device, mirror } => {
+            let Some(r) = running.take() else {
+                return true;
+            };
+            match switched(r, device, mirror) {
+                Ok(r) => *running = Some(r),
+                Err(f) => {
+                    warn!("camera: could not switch: {f:?}");
+                    let _ = event_tx.send(CameraEvent::Stopped);
+                    fail(running, event_tx, wake, f);
+                }
+            }
+        }
         CameraControl::Stop => {
             stop(running.take(), event_tx);
             shared.clear();
@@ -514,7 +577,7 @@ fn handle(
             // A bigger size than the device was opened at needs it
             // opened again; a smaller one is the encoder's alone. The
             // test read the size after capping it at the device's, and
-            // so never passed: raising the quality did nothing (P2-18).
+            // so never passed: raising the quality did nothing.
             if quality.height() > r.camera.size().1 && quality.height() > r.asked.height() {
                 let with = StartWith {
                     device: r.device.clone(),
@@ -637,18 +700,46 @@ fn step(
     shared: &CameraShared,
     wake: &WakeFn,
 ) -> Result<(), CameraFailure> {
-    let frame = r.camera.frame().map_err(|e| failure(&e))?;
+    // Who looks is asked first: a picture nobody will see is waited for
+    // (the camera paces this loop) but not converted.
+    let show = shared.preview_wanted();
+    let watched = watched(r);
+    if !show && !watched {
+        r.camera.skip().map_err(|e| failure(&e))?;
+        r.frames += 1;
+        return Ok(());
+    }
+    let mut frame = r.camera.frame().map_err(|e| failure(&e))?;
     r.frames += 1;
-    if shared.preview_wanted() {
+    frame.timestamp_ms += r.epoch_ms;
+    r.last_ms = frame.timestamp_ms;
+    if show {
         self_view(&frame, r.mirror, shared, wake);
     }
-    let result = send(r, &frame, event_tx, media_tx, wake);
+    let result = if watched {
+        send(r, &frame, event_tx, media_tx, wake)
+    } else {
+        Ok(())
+    };
     r.camera.recycle(frame.data);
     result
 }
 
-/// `frame` encoded and handed to the network thread, unless nobody
-/// watches or nothing is sent.
+/// Whether the next picture is encoded: something is sent, and somebody
+/// watches it.
+fn watched(r: &mut Running) -> bool {
+    if r.encoder.is_none() {
+        return false;
+    }
+    let was_resting = r.audience.resting;
+    let encode = r.audience.encode(Instant::now(), r.announced);
+    if !encode && !was_resting {
+        info!("camera: nobody has watched for {UNWATCHED:?}; resting the encoder");
+    }
+    encode
+}
+
+/// `frame` encoded and handed to the network thread.
 fn send(
     r: &mut Running,
     frame: &video::Frame,
@@ -659,13 +750,6 @@ fn send(
     let Some(encoder) = r.encoder.as_mut() else {
         return Ok(());
     };
-    let was_resting = r.audience.resting;
-    if !r.audience.encode(Instant::now(), r.announced) {
-        if !was_resting {
-            info!("camera: nobody has watched for {UNWATCHED:?}; resting the encoder");
-        }
-        return Ok(());
-    }
     let encoded = encoder
         .encode(frame)
         .map_err(|e| CameraFailure::Other(e.to_string()))?;
@@ -673,7 +757,7 @@ fn send(
         // Too large for the wire: dropped here, before it takes a
         // sequence number (the network thread dropped it after, and the
         // viewers saw a hole), and the encoder's quantizer floor goes
-        // up as the share's does, so the next keyframe fits (P2-20).
+        // up as the share's does, so the next keyframe fits.
         if e.data.len() > protocol::MAX_VIDEO_FRAME_BYTES {
             let limit = protocol::MAX_VIDEO_FRAME_BYTES;
             if let Some(enc) = r.encoder.as_mut() {
@@ -717,7 +801,7 @@ fn send(
         });
         if sent.is_err() {
             // The network thread is behind: the next frame is a
-            // keyframe, so the viewers need not ask for one (P3-14).
+            // keyframe, so the viewers need not ask for one.
             r.dropped += 1;
             if let Some(enc) = r.encoder.as_mut() {
                 enc.force_keyframe();
@@ -764,6 +848,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn another_cameras_pictures_come_after_the_last_ones() {
+        // The new camera counts from 0 again; what is sent goes on.
+        assert!(next_epoch(5_000) > 5_000);
+        assert!(next_epoch(5_000) - 5_000 < 50, "no gap to speak of");
+    }
+
     /// A wake that counts its calls.
     fn counting_wake() -> (WakeFn, Arc<AtomicUsize>) {
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -789,11 +880,20 @@ mod tests {
     /// A camera that delivers `picture()` for as long as it is asked.
     struct Steady {
         name: String,
+        /// Pictures turned into RGBA, and pictures let go before that.
+        converted: Arc<AtomicUsize>,
+        skipped: Arc<AtomicUsize>,
     }
 
     impl video::camera::Camera for Steady {
         fn frame(&mut self) -> Result<video::Frame, video::camera::CameraError> {
+            self.converted.fetch_add(1, Ordering::Relaxed);
             Ok(picture())
+        }
+
+        fn skip(&mut self) -> Result<(), video::camera::CameraError> {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
 
         fn size(&self) -> (u32, u32) {
@@ -813,12 +913,30 @@ mod tests {
         }
     }
 
+    /// An encoder that takes every frame and hands nothing out.
+    struct Swallow;
+
+    impl VideoEncoder for Swallow {
+        fn encode(
+            &mut self,
+            _frame: &video::Frame,
+        ) -> Result<Vec<video::EncodedFrame>, video::CodecError> {
+            Ok(Vec::new())
+        }
+
+        fn force_keyframe(&mut self) {}
+    }
+
     /// Settings → Camera's preview: the camera open, nothing encoded.
     fn previewing() -> Running {
         Running {
             camera: Box::new(Steady {
                 name: "steady".to_string(),
+                converted: Arc::default(),
+                skipped: Arc::default(),
             }),
+            epoch_ms: 0,
+            last_ms: 0,
             device: None,
             encoder: None,
             mirror: true,
@@ -884,6 +1002,40 @@ mod tests {
         one_frame();
         assert_eq!(wakes.load(Ordering::Relaxed), 4);
         assert!(shared.take_preview().is_none());
+    }
+
+    #[test]
+    fn a_picture_nobody_looks_at_is_not_converted() {
+        let (converted, skipped) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+        let mut r = previewing();
+        r.camera = Box::new(Steady {
+            name: "steady".to_string(),
+            converted: Arc::clone(&converted),
+            skipped: Arc::clone(&skipped),
+        });
+        r.encoder = Some(Box::new(Swallow));
+        let (event_tx, _event_rx) = unbounded();
+        let (media_tx, _media_rx) = unbounded();
+        let shared = CameraShared::default();
+        let (wake, _) = counting_wake();
+        let frame = |r: &mut Running| {
+            step(r, &event_tx, &media_tx, &shared, &wake).expect("a frame");
+            let count = |c: &AtomicUsize| c.swap(0, Ordering::Relaxed);
+            (count(&converted), count(&skipped))
+        };
+        assert_eq!(frame(&mut r), (1, 0), "the server hears of it by a frame");
+        r.announced = true;
+        assert_eq!(frame(&mut r), (1, 0), "watched");
+        r.audience.heard = Instant::now()
+            .checked_sub(UNWATCHED * 2)
+            .expect("up for longer than that");
+        assert_eq!(frame(&mut r), (0, 1), "nobody watches, no self-view");
+        shared.set_preview_wanted(true);
+        assert_eq!(frame(&mut r), (1, 0), "our own tile shows it");
+        shared.set_preview_wanted(false);
+        assert_eq!(frame(&mut r), (0, 1));
+        r.audience.heard(Instant::now());
+        assert_eq!(frame(&mut r), (1, 0), "a viewer came back");
     }
 
     #[test]

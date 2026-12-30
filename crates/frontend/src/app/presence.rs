@@ -29,25 +29,17 @@ impl AppState {
         self.reset_chat_flow();
 
         let s = self.main.global::<State>();
-        // A session opens on the list: in the narrow layout that is the
-        // sidebar's page, not whichever chat was showing last time.
-        s.set_narrow_chat_open(false);
-        // Not in Messages: the lobby's channels and chat (1.5).
-        s.set_view_messages(false);
         s.set_dm_filter("".into());
         s.set_phase(Phase::Main);
+        self.reset_place();
 
         self.session.our_client_id = Some(client_id);
         self.server_name = server_name.to_string();
         // The lobby is wherever the server put us on arrival.
-        self.lobby_name = if self.lobby {
-            memberships
-                .get(&client_id)
-                .and_then(|ch| channels.iter().find(|c| c.id == *ch))
-                .map(|c| c.name.clone())
-        } else {
-            None
-        };
+        self.lobby_name = memberships
+            .get(&client_id)
+            .and_then(|ch| channels.iter().find(|c| c.id == *ch))
+            .map(|c| c.name.clone());
         // `ChannelDetails` follow, one per channel, and are keyed by
         // these ids — a stale set from an earlier list must not leak.
         self.session.channel_infos = channels.to_vec();
@@ -68,15 +60,14 @@ impl AppState {
                 .insert(id, UserState::new(name.clone(), audio, channel_id));
         }
 
-        // Start voice engine. With the lobby we arrive in it, and a
-        // phone opens no microphone there (ANDROID-SPEC.md D53) —
-        // unless Settings is showing its meter, which then stays on
-        // this device. From the server's word that it has a lobby, not
+        // Start voice engine. We arrive in the lobby, where no
+        // microphone is open (ANDROID-SPEC.md D53) — unless Settings is
+        // showing its meter, which then stays on this device. Not read
         // from the roster: a list without us in it must not open a
         // microphone. `update_user_list` below settles the rest.
-        self.voice_in_room = !self.lobby || self.mic_previewing();
+        self.voice_in_room = self.mic_previewing();
         self.sync_mic_local();
-        // Streams play on the voice output (review P1-19).
+        // Streams play on the voice output.
         self.sync_stream_output();
         self.voice
             .tx
@@ -109,9 +100,6 @@ impl AppState {
                 .ok();
         }
 
-        let s = self.main.global::<State>();
-        s.set_status_text(t!("status-connected").into());
-        s.set_status_color(slint::Color::from_rgb_u8(0x2B, 0xAC, 0x76));
         // The name is the sidebar's title and the greeting the General
         // header's second line: neither repeats in chat on every login.
         let s = self.main.global::<State>();
@@ -121,7 +109,7 @@ impl AppState {
         // The window is not brought forward: connecting changes what
         // it shows, wherever it is — in the tray after "start
         // minimized" with auto-connect, or behind a game when a
-        // reconnect lands (review P2-17).
+        // reconnect lands.
         // An automatic reconnect lands in the lobby like any connect;
         // go back to the room the drop took us out of (a saved
         // password serves, a missing one asks).
@@ -183,16 +171,12 @@ impl AppState {
             .send(VoiceControl::SetPeerAudio(client_id, saved.clone()))
             .ok();
 
-        if self.lobby {
-            let channel = self.channel_name(channel_id);
-            self.push_activity(&t!(
-                "chat-user-joined-channel",
-                "name" => username.as_str(),
-                "channel" => channel.as_str()
-            ));
-        } else {
-            self.push_activity(&t!("chat-user-joined", "name" => username.as_str()));
-        }
+        let channel = self.channel_name(channel_id);
+        self.push_activity(&t!(
+            "chat-user-joined-channel",
+            "name" => username.as_str(),
+            "channel" => channel.as_str()
+        ));
         self.rebuild_dms_model();
         // Off screen on a phone, the first voice into empty rooms is
         // news: someone is starting a call.
@@ -247,17 +231,15 @@ impl AppState {
         self.update_user_list();
     }
 
-    /// In the lobby: connected, but in no room yet (spec §12, 1.1.5).
+    /// In the lobby: connected, but in no room yet (DECISIONS.md S15).
     pub(super) fn in_lobby(&self) -> bool {
-        self.lobby
-            && self
-                .our_channel()
-                .map(|c| self.channel_name(c))
-                .is_some_and(|name| Some(name) == self.lobby_name)
+        self.our_channel()
+            .map(|c| self.channel_name(c))
+            .is_some_and(|name| Some(name) == self.lobby_name)
     }
 
     /// Where voice is wanted: a voice room — not the lobby, not the AFK
-    /// room, where the relay drops it (review P1-6) — or a microphone
+    /// room, where the relay drops it — or a microphone
     /// test or Settings' meter, which need it anywhere.
     pub(super) fn voice_room_wanted(&self) -> bool {
         self.mic_previewing() || !self.out_of_voice()
@@ -330,9 +312,8 @@ impl AppState {
             let asked = self.session.pending_channel_join.take() == Some(channel_id);
             let from_lobby =
                 our_channel_before.is_none_or(|c| Some(self.channel_name(c)) == self.lobby_name);
-            let state = self.main.global::<State>();
-            state.set_channel_prompt_open(false);
-            state.set_channel_password("".into());
+            self.close_channel_prompt();
+            self.main.global::<State>().set_channel_password("".into());
             if self.in_lobby() {
                 // Out of a voice room (Leave call, an admin's move): the
                 // leave chime, as hanging up sounds.
@@ -341,6 +322,7 @@ impl AppState {
                     self.play_chime(SoundType::UserLeft);
                 }
                 self.update_user_list();
+                self.left_voice();
                 return;
             }
             let channel = self.channel_name(channel_id);
@@ -414,11 +396,8 @@ impl AppState {
             self.channel_password_cancel();
         }
 
-        self.push_activity(&format!(
-            "{}: {}",
-            self.server_name,
-            t!("chat-channels-updated"),
-        ));
+        let server = self.server_name.clone();
+        self.push_activity(&t!("chat-channels-updated", "server" => server.as_str()));
         // The list the server just sent is the answer to a create or
         // an edit the dialog is waiting on.
         if self
@@ -454,7 +433,7 @@ impl AppState {
     }
 
     /// Derive the sidebar's channel list from the wire list, the
-    /// per-channel facts and what this session may see (spec §12: a
+    /// per-channel facts and what this session may see (DECISIONS.md S7: a
     /// `min_role` above our rank hides the channel; `MANAGE_CHANNELS`
     /// sees everything).
     pub(super) fn rebuild_channels(&mut self) {
@@ -505,10 +484,11 @@ impl AppState {
         s.set_perm_create_channels(has(p::CREATE_CHANNELS));
         s.set_perm_create_invites(has(p::CREATE_INVITES));
         s.set_perm_manage_invites(has(p::MANAGE_INVITES));
-        s.set_perm_panel(has(p::PANEL));
+        s.set_perm_panel(crate::adminui::any_section(self.session.permissions));
         s.set_server_persistent(self.session.server_persistent);
         self.sync_camera_button();
         crate::settingsui::refresh_role_line(self);
+        crate::adminui::permissions_changed(self);
     }
 
     /// Does a message name us — the nickname as a whole word, or
@@ -529,7 +509,6 @@ impl AppState {
         s.set_show_timestamps(self.settings.ui.show_timestamps);
         s.set_compact_rows(self.settings.ui.compact_rows);
         s.set_sidebar_width(f32::from(self.settings.ui.sidebar_width.clamp(220, 480)));
-        self.push_view_prefs();
     }
 
     /// The sidebar's edge was let go: keep the width.
@@ -551,11 +530,11 @@ impl AppState {
         s.set_ptt_mode(on);
         s.set_ptt_held(false);
         s.set_ptt_tooltip(
-            format!(
-                "{} {}",
-                t!("ptt-tooltip"),
-                if bind.is_empty() { "—" } else { bind }
-            )
+            if bind.is_empty() {
+                t!("ptt-tooltip-unbound")
+            } else {
+                t!("ptt-tooltip", "key" => bind)
+            }
             .into(),
         );
     }
@@ -673,14 +652,13 @@ impl AppState {
         }
     }
 
-    /// Push the "Text size" setting to every window's Theme (globals
-    /// are per window instance): the main window's, which Settings and
-    /// the admin panel share, and each stream viewer's.
-    pub fn apply_text_scale(&self) {
-        let scale = self.settings.ui.text_scale;
-        self.main.global::<ui::Theme>().set_scale(scale);
+    /// Push Settings → Appearance to every window: the main one, which
+    /// has Settings and the admin panel in it, and each stream's.
+    pub fn apply_look(&self) {
+        let look = crate::look::Look::of(&self.settings);
+        look.push(&self.main.global::<ui::Theme>());
         for viewer in self.viewers.values() {
-            viewer.apply_text_scale(scale);
+            viewer.apply_look(look);
         }
     }
 
@@ -715,5 +693,68 @@ impl AppState {
             .map_or(client::permissions::RANK_GUEST, |id| {
                 self.rank_of_client(id)
             })
+    }
+
+    /// Who a session is: their account, their roles, their level.
+    pub(super) fn on_user_details(
+        &mut self,
+        client_id: u64,
+        user_id: client::UserId,
+        roles: &[client::RoleId],
+        level: u16,
+    ) {
+        let before = self
+            .session
+            .details
+            .insert(client_id, (user_id, roles.to_vec()));
+        self.session.account_sessions.insert(user_id, client_id);
+        if let Some(user) = self.session.users.get_mut(&client_id) {
+            user.role = role_of(roles);
+            user.level = level;
+        }
+        self.apply_saved_peer_audio(client_id, &user_id);
+        if self.session.chat.dm_meta.contains_key(&user_id) {
+            self.rebuild_dms_model();
+        }
+        if Some(client_id) == self.session.our_client_id {
+            // Our own rank decides which gated channels we see
+            // and which roles the menu may hand out.
+            self.rebuild_channels();
+            self.push_permissions();
+        }
+        self.update_user_list();
+        if Some(client_id) == self.session.our_client_id
+            && let Some((_, old)) = before
+            && old != roles
+        {
+            let names: Vec<String> = roles.iter().map(|r| self.role_name_of(*r)).collect();
+            let what = t!(
+                "chat-your-roles-changed",
+                "count" => names.len(),
+                "roles" => names.join(", ")
+            );
+            self.push_activity(&what);
+            self.show_toast(ToastKind::Info, &what);
+        }
+    }
+
+    /// The server has another channel list, with ids of its own.
+    pub(super) fn on_channel_list(
+        &mut self,
+        channels: &[client::ChannelInfo],
+        memberships: &HashMap<u64, u16>,
+    ) {
+        // A channel's menu holds its wire id, which a reload on
+        // the server can give to another channel: close it
+        // rather than act on the wrong one.
+        if matches!(self.menu_target, Some(MenuTarget::Channel(_))) {
+            self.close_menu();
+        }
+        // Ids renumbered: the server sends the timers and the
+        // recordings again, by their new ids (1.5).
+        self.session.live.clocks.clear();
+        self.session.live.recording.clear();
+        self.handle_channels_updated(channels, memberships);
+        crate::adminui::channels_changed(self);
     }
 }

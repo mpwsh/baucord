@@ -9,25 +9,6 @@
 use super::*;
 
 impl AppState {
-    /// The stream-stopped sound for `client_id`'s share, after
-    /// `SHARE_STOP_SETTLE`, if they are still in our channel then.
-    fn play_share_stopped(client_id: u64) {
-        /// Well past the gap between a stop and the leave the server
-        /// sends with it; short enough to still read as the stream's
-        /// end.
-        const SHARE_STOP_SETTLE: Duration = Duration::from_millis(300);
-        slint::Timer::single_shot(SHARE_STOP_SETTLE, move || {
-            with_current(|app| {
-                if app.in_our_channel(client_id) && app.settings.sounds.share_started_on() {
-                    app.voice
-                        .tx
-                        .send(VoiceControl::PlaySound(SoundType::ShareStopped))
-                        .ok();
-                }
-            });
-        });
-    }
-
     /// Drain every worker channel. Bounded like the FLTK loop was, and
     /// `FrameReady` is coalesced per stream: if frames queued while the
     /// UI thread was busy, blitting each stale frame just replays the
@@ -62,8 +43,7 @@ impl AppState {
         // A bounded share each pass, so one busy source cannot hold the
         // event loop; what is left posts the next pass at once. The
         // cut-off used to wait for the next message or the 2 s timer —
-        // a join burst on a big server left rows late (review 2026-10,
-        // P2-1).
+        // a join burst on a big server left rows late.
         let mut more = false;
         for _ in 0..256 {
             match st.network.msg_rx.try_recv() {
@@ -133,7 +113,7 @@ impl AppState {
                     client::voice::VoiceFailure::InputDevice => "voice-failed-input",
                     client::voice::VoiceFailure::OutputDevice => "voice-failed-output",
                 };
-                self.show_error(&t!(key));
+                self.show_settings_error(&t!(key), crate::settingsui::TAB_AUDIO);
             }
             // Our own speech shows from this local edge, at once; the
             // server's echo of it is ignored (`UserSpeaking`).
@@ -189,6 +169,7 @@ impl AppState {
                 info!("Screen share started: {quality}");
                 self.push_activity(&t!("chat-share-started", "quality" => quality.to_string()));
                 self.main.global::<State>().set_sharing(true);
+                self.push_call_state();
                 // The stats line's 1-second timer, for as long as the
                 // share lasts. (It was never stopped: one tick a second
                 // for good after the first share, and one more timer
@@ -203,16 +184,23 @@ impl AppState {
                 info!("Screen share stopped");
                 self.push_activity(&t!("chat-share-stopped"));
                 self.main.global::<State>().set_sharing(false);
+                self.push_call_state();
                 self.stop_stream_stats();
             }
             ScreenEvent::Error(what, detail) => {
                 log::warn!("screen: {what:?}: {detail}");
-                let key = match what {
-                    client::screen::ScreenFailure::Capture => "share-failed-capture",
-                    client::screen::ScreenFailure::Encoder => "share-failed-encoder",
-                    client::screen::ScreenFailure::Decoder => "stream-failed-decoder",
-                };
-                self.show_error(&t!(key));
+                match what {
+                    client::screen::ScreenFailure::Capture => {
+                        self.show_error(&t!("share-failed-capture"));
+                    }
+                    client::screen::ScreenFailure::Encoder => self.show_settings_error(
+                        &t!("share-failed-encoder"),
+                        crate::settingsui::TAB_STREAM,
+                    ),
+                    client::screen::ScreenFailure::Decoder => {
+                        self.show_error(&t!("stream-failed-decoder"));
+                    }
+                }
             }
             // Frames never reach this handler anymore: the
             // present-prep thread consumes them from screen.event_rx
@@ -227,25 +215,22 @@ impl AppState {
     #[allow(clippy::too_many_lines)]
     pub(super) fn handle_network_message(&mut self, msg: NetworkMessage) {
         match msg {
+            NetworkMessage::Server(msg) => self.handle_server_message(msg),
             NetworkMessage::Connected {
-                lobby,
-                safety,
                 cameras,
-                history,
+                fixed_recordings,
             } => {
                 self.connected = true;
-                if history {
-                    self.begin_chat_settling();
-                }
+                self.sync_device_timer();
+                self.begin_chat_settling();
                 self.session.stage.server_cameras = cameras;
+                self.session.live.fixed_recordings = fixed_recordings;
                 self.sync_camera_button();
                 // Keybinds act only in a session: watched from here to
-                // `teardown_connection` (review P1-3).
+                // `teardown_connection`.
                 if let Some(hotkeys) = &mut self.hotkeys {
                     hotkeys.set_connected(true);
                 }
-                self.lobby = lobby;
-                self.session.safety.on = safety;
                 self.account_deleted = false;
                 self.reconnect_attempts = 0;
                 self.main.global::<State>().set_error_text("".into());
@@ -259,21 +244,6 @@ impl AppState {
                     crate::settingsui::refresh_servers(self);
                 }
                 crate::settingsui::refresh_safety(self);
-            }
-            NetworkMessage::Session {
-                user_id,
-                permissions,
-                persistent,
-            } => {
-                self.session.permissions = permissions;
-                self.session.our_user_id = Some(user_id);
-                self.session.server_persistent = persistent;
-                log::info!(
-                    "session: user {}, permissions {permissions:#x}, persistent {persistent}",
-                    short_id(&user_id)
-                );
-                self.push_permissions();
-                self.send_own_profile();
             }
             NetworkMessage::NeedInvite { why } => {
                 let s = self.main.global::<State>();
@@ -314,167 +284,8 @@ impl AppState {
                 info!("Connect refused: name in use");
                 self.main
                     .global::<State>()
-                    .set_connect_notice(t!("connect-name-in-use").into());
+                    .set_connect_notice(t!("nickname-taken").into());
             }
-            NetworkMessage::InviteCreated {
-                code,
-                grants_role,
-                expires_at,
-                max_uses,
-            } => {
-                // A newcomer needs the server address, the port and this
-                // code, as plain text; the code goes on the clipboard.
-                let shown = client::invite::display_code(&code);
-                crate::clipboard::set_clipboard_text(&shown);
-                let role = self.role_name_of(grants_role);
-                let expiry = describe_expiry(expires_at);
-                let uses = match max_uses {
-                    Some(n) => t!("invite-uses", "count" => n),
-                    None => t!("invite-uses-unlimited"),
-                };
-                let s = self.main.global::<State>();
-                if s.get_invite_dialog_open() {
-                    // Minted from the dialog: it shows there, to copy.
-                    s.set_invite_dialog_code(shown.into());
-                    s.set_invite_dialog_summary(format!("{role} · {expiry} · {uses}").into());
-                    s.set_invite_dialog_error("".into());
-                } else {
-                    self.push_command_output(&t!(
-                        "chat-invite-created",
-                        "code" => shown.as_str(),
-                        "role" => role.as_str(),
-                        "expiry" => expiry.as_str(),
-                        "uses" => uses.as_str()
-                    ));
-                }
-            }
-            NetworkMessage::InviteDenied { reason } => {
-                let line = t!(match reason {
-                    client::InviteDenyReason::NoPermission => "chat-invite-no-permission",
-                    client::InviteDenyReason::RoleNotAllowed => "chat-invite-role-not-allowed",
-                });
-                let s = self.main.global::<State>();
-                if s.get_invite_dialog_open() {
-                    s.set_invite_dialog_error(line.into());
-                } else {
-                    self.push_command_output(&line);
-                }
-            }
-            NetworkMessage::History {
-                conv,
-                messages,
-                more,
-            } => {
-                // A page lands in its own conversation, active or
-                // parked; a DM's is always one we asked for.
-                let key = match conv {
-                    client::ConvRef::General => None,
-                    client::ConvRef::Dm(user) => Some(user),
-                };
-                if let Some(user) = key
-                    && let Some(meta) = self.session.chat.dm_meta.get_mut(&user)
-                {
-                    meta.fetched = true;
-                }
-                self.with_conversation(key, |app| app.take_history_page(key, &messages, more));
-            }
-            NetworkMessage::HistoryUnavailable { retry_secs, .. } => {
-                self.session.chat.history_page_pending = None;
-                self.main.global::<State>().set_history_loading(false);
-                self.push_chat_system(&t!("chat-history-unavailable", "secs" => retry_secs));
-            }
-            NetworkMessage::MessageEdited { msg_id, text } => {
-                if self.session.chat.pending_edit == Some(msg_id) {
-                    self.session.chat.pending_edit = None;
-                }
-                // A blocked person's message: not shown, not narrated.
-                if self.session.safety.hidden_messages.contains(&msg_id) {
-                    return;
-                }
-                if let Some(own) = self.session.chat.own_texts.get_mut(&msg_id) {
-                    own.clone_from(&text);
-                }
-                let text = app_core::emoji::for_display(&text);
-                // In place when the message is on screen; a notice
-                // when it scrolled out of the window (or predates it).
-                let edited = self.with_conversation(None, |app| {
-                    match app.history.edit_message(msg_id, &text) {
-                        Some(delta) => {
-                            app.sync_range(&delta);
-                            true
-                        }
-                        None => false,
-                    }
-                });
-                if !edited {
-                    self.push_chat_system(&t!(
-                        "chat-message-edited",
-                        "id" => msg_id,
-                        "text" => text.as_str()
-                    ));
-                }
-            }
-            NetworkMessage::MessageDeleted { msg_id } => {
-                if self.session.chat.pending_delete == Some(msg_id) {
-                    self.session.chat.pending_delete = None;
-                }
-                if self.session.safety.hidden_messages.remove(&msg_id) {
-                    return;
-                }
-                self.session.chat.own_texts.remove(&msg_id);
-                if self
-                    .session
-                    .chat
-                    .editing
-                    .as_ref()
-                    .is_some_and(|e| e.msg_id == msg_id)
-                {
-                    self.edit_cancel();
-                }
-                // Off screen (scrolled out, or never shown): nothing to
-                // say — an account's deletion takes up to 200 at once.
-                self.with_conversation(None, |app| {
-                    if let Some(delta) = app.history.delete_message(msg_id) {
-                        app.sync_range(&delta);
-                    }
-                });
-            }
-            NetworkMessage::ChatRateLimited { retry_ms } => {
-                let secs = retry_ms.div_ceil(1000);
-                self.show_toast(ToastKind::Warning, &t!("chat-rate-limited", "secs" => secs));
-            }
-            NetworkMessage::ProgressUpdate { xp, level } => {
-                if let Some(user) = self
-                    .session
-                    .our_client_id
-                    .and_then(|id| self.session.users.get_mut(&id))
-                {
-                    user.xp = Some(xp);
-                    user.level = level;
-                }
-                self.update_user_list();
-                let line = t!("chat-level-up", "level" => level, "xp" => xp);
-                self.push_activity(&line);
-                self.show_toast(ToastKind::Success, &line);
-            }
-            NetworkMessage::UserProgress {
-                client_id,
-                xp,
-                level,
-            } => {
-                if let Some(user) = self.session.users.get_mut(&client_id) {
-                    user.xp = Some(xp);
-                    user.level = level;
-                    self.update_user_list();
-                }
-            }
-            NetworkMessage::RoleList { roles } => {
-                self.session.roles = roles.into_iter().map(|r| (r.id, r)).collect();
-                // Custom names on the cards, and in the roster's menu.
-                self.update_user_list();
-            }
-            // The log lives in the admin panel's Audit tab (1.5).
-            NetworkMessage::AuditLine { entry } => crate::adminui::audit_line(self, &entry),
             NetworkMessage::FileMessage {
                 conv,
                 from,
@@ -520,194 +331,11 @@ impl AppState {
                     }
                     // The picture is fetched where the card is shown
                     // (`take_direct`): a DM never opened gets it with
-                    // its page, and it used to be fetched twice (review
-                    // 2026-10, P2-5).
+                    // its page, and it used to be fetched twice.
                     client::ConvRef::Dm(_) => {
                         self.take_direct(from, &username, id, ts, Incoming::File(file));
                     }
                 }
-            }
-            NetworkMessage::HistoryAttachments { conv, items } => {
-                let key = match conv {
-                    client::ConvRef::General => None,
-                    client::ConvRef::Dm(user) => Some(user),
-                };
-                let files: Vec<(u64, app_core::chat::FileMeta)> = items
-                    .into_iter()
-                    .map(|(msg_id, a)| {
-                        let file = app_core::chat::FileMeta {
-                            blob: a.blob_id,
-                            name: a.name,
-                            mime: a.mime,
-                            size: a.size,
-                        };
-                        (msg_id, file)
-                    })
-                    .collect();
-                for (msg_id, file) in &files {
-                    self.want_picture(file, key, *msg_id);
-                }
-                self.with_conversation(key, |app| {
-                    for (msg_id, file) in files {
-                        if let Some(i) = app.history.attach_file(msg_id, file) {
-                            let row = app.chat_row_at(i);
-                            app.chat_model.set_row_data(i, row);
-                        }
-                    }
-                    // Cards are taller than the empty rows they replace.
-                    app.main.invoke_chat_follow_appended();
-                });
-                if key.is_none() {
-                    self.nudge_chat_settling();
-                }
-            }
-            NetworkMessage::ChannelDetails {
-                channel_id,
-                stable_id,
-                owner,
-                min_role,
-                permanent,
-                afk_after_min,
-                is_afk,
-            } => {
-                self.session.channel_details.insert(
-                    channel_id,
-                    ChannelFacts {
-                        stable_id,
-                        owner,
-                        min_role,
-                        permanent,
-                        afk_after_min,
-                        is_afk,
-                    },
-                );
-                // One per channel after every list: cheap to re-derive
-                // the sidebar each time, and the gates are right the
-                // moment the last one lands.
-                self.rebuild_channels();
-                self.update_user_list();
-            }
-            NetworkMessage::ChannelDenied { reason } => {
-                let what = t!(channel_denied_key(reason));
-                if let Some(dialog) = self.session.chat.channel_dialog.as_mut()
-                    && dialog.pending
-                {
-                    dialog.pending = false;
-                    self.main
-                        .global::<State>()
-                        .set_channel_dialog_error(what.into());
-                } else {
-                    self.show_error(&what);
-                    self.push_chat_system(&what);
-                }
-            }
-            NetworkMessage::MovedIdle { after_min } => {
-                let line = t!("chat-moved-idle", "min" => after_min);
-                self.push_activity(&line);
-                self.show_toast(ToastKind::Info, &line);
-            }
-            NetworkMessage::UserDetails {
-                client_id,
-                user_id,
-                roles,
-                level,
-            } => {
-                let before = self
-                    .session
-                    .details
-                    .insert(client_id, (user_id, roles.clone()));
-                self.session.account_sessions.insert(user_id, client_id);
-                if let Some(user) = self.session.users.get_mut(&client_id) {
-                    user.role = role_of(&roles);
-                    user.level = level;
-                }
-                self.apply_saved_peer_audio(client_id, &user_id);
-                if self.session.chat.dm_meta.contains_key(&user_id) {
-                    self.rebuild_dms_model();
-                }
-                if Some(client_id) == self.session.our_client_id {
-                    // Our own rank decides which gated channels we see
-                    // and which roles the menu may hand out.
-                    self.rebuild_channels();
-                    self.push_permissions();
-                }
-                self.update_user_list();
-                if Some(client_id) == self.session.our_client_id
-                    && let Some((_, old)) = before
-                    && old != roles
-                {
-                    let names: Vec<String> = roles.iter().map(|r| self.role_name_of(*r)).collect();
-                    let now = if names.is_empty() {
-                        t!("roles-none")
-                    } else {
-                        names.join(", ")
-                    };
-                    let what = t!("chat-your-roles-changed", "roles" => now.as_str());
-                    self.push_activity(&what);
-                    self.show_toast(ToastKind::Info, &what);
-                }
-            }
-            NetworkMessage::Restricted {
-                kind,
-                until,
-                reason,
-            } => {
-                let until_ms = until;
-                // "… for 2 h: spam" / "… indefinitely: spam" / a role gap
-                // has neither: "… — not allowed by your role".
-                let by_role = reason.is_empty() && until.is_none();
-                let until = if by_role {
-                    String::new()
-                } else {
-                    format!(" {}", describe_until(until))
-                };
-                let reason = if by_role {
-                    format!(" — {}", t!("restricted-by-role"))
-                } else if reason.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {reason}")
-                };
-                let what = t!(
-                    restricted_key(kind),
-                    "until" => until.as_str(),
-                    "reason" => reason.as_str()
-                );
-                self.push_chat_system(&what);
-                self.show_toast(ToastKind::Warning, &what);
-                match kind {
-                    // A server mute: stop sending (spec §4.2), and keep
-                    // the button locked until it lifts.
-                    client::RestrictionKind::Voice => {
-                        if self.session.server_muted.is_none() {
-                            self.session.server_muted = Some(self.session.is_muted);
-                        }
-                        if !self.session.is_muted {
-                            self.set_muted(true);
-                        }
-                    }
-                    client::RestrictionKind::GeneralText => {
-                        self.session.text_muted = Some(TextMute { until: until_ms });
-                    }
-                    _ => {}
-                }
-            }
-            NetworkMessage::RestrictionLifted { kind } => {
-                self.push_chat_system(&t!(lifted_key(kind)));
-                match kind {
-                    client::RestrictionKind::Voice => {
-                        if let Some(was_muted) = self.session.server_muted.take()
-                            && !was_muted
-                        {
-                            self.set_muted(false);
-                        }
-                    }
-                    client::RestrictionKind::GeneralText => self.session.text_muted = None,
-                    _ => {}
-                }
-            }
-            NetworkMessage::AdminResult { request_id, result } => {
-                self.handle_admin_result(request_id, result);
             }
             NetworkMessage::ConnectionLost { kind, detail } => {
                 const MAX_AUTO_RECONNECTS: u32 = 5;
@@ -722,24 +350,23 @@ impl AppState {
                     LossKind::Reset => "error-lost-reset",
                     LossKind::Unreachable => "error-lost-unreachable",
                     LossKind::ServerRestart => "error-lost-restart",
-                    LossKind::Full => "error-lost-full",
+                    LossKind::Full => "error-server-full",
                 });
                 // Where to go back to, if the reconnect is automatic.
                 // Only a live session knows: a retry that failed in turn
                 // is not in any room, and used to overwrite the room
-                // saved when the session was lost (review P2-14).
+                // saved when the session was lost.
                 if self.connected {
-                    self.rejoin_channel = if self.lobby && !self.in_lobby() {
-                        self.our_channel().map(|c| self.channel_name(c))
-                    } else {
+                    self.rejoin_channel = if self.in_lobby() {
                         None
+                    } else {
+                        self.our_channel().map(|c| self.channel_name(c))
                     };
                 }
                 // In a room the host was holding the device awake.
                 let was_in_room = self.kept_alive == Some(true);
                 // A retry that failed never had a session: the last
-                // teardown already cleared everything this one would
-                // (P3-27).
+                // teardown already cleared everything this one would.
                 if self.connected || self.session.our_client_id.is_some() {
                     self.teardown_connection();
                 }
@@ -749,7 +376,7 @@ impl AppState {
                 self.reconnect_hold = self.reconnect_attempts < MAX_AUTO_RECONNECTS;
                 if self.reconnect_hold && was_in_room {
                     // Said again, as it was: Android's wake lock for a
-                    // room runs out by itself (review P2-28) and the
+                    // room runs out by itself and the
                     // audio streams that kept the device awake after
                     // that are closed now, so the retries get a new one.
                     crate::host::keep_alive(Some(&self.server_name), true);
@@ -757,8 +384,7 @@ impl AppState {
                 self.show_connect_phase();
                 if self.reconnect_attempts >= MAX_AUTO_RECONNECTS {
                     // On the card until the next try: no retry follows,
-                    // so the 5 s toast left nothing to explain why
-                    // (P2-42).
+                    // so the 5 s toast left nothing to explain why.
                     self.main
                         .global::<State>()
                         .set_connect_notice(format!("{what} {}", t!("error-lost-gave-up")).into());
@@ -820,7 +446,7 @@ impl AppState {
                 self.teardown_connection();
                 self.show_connect_phase();
                 // Stays on the card: it holds both fingerprints, which
-                // take longer than 5 s to compare (P2-42).
+                // take longer than 5 s to compare.
                 self.main.global::<State>().set_connect_notice(text.into());
             }
             NetworkMessage::Disconnected { kind, detail } => {
@@ -829,60 +455,28 @@ impl AppState {
                     // Said nowhere: the user knows.
                     DisconnectKind::UserRequested => String::new(),
                     DisconnectKind::Refused(client::RefusedReason::ServerFull) => {
-                        t!("error-refused-full")
+                        t!("error-server-full")
                     }
                     DisconnectKind::Refused(client::RefusedReason::RateLimited) => {
                         t!("error-refused-rate-limited")
                     }
                     DisconnectKind::Refused(client::RefusedReason::Banned { until, reason }) => {
-                        // "…from this server{ $until }{ $reason }": the
-                        // separators are ours, as for a restriction.
-                        let until = format!(" {}", describe_until(*until));
-                        let reason = if reason.is_empty() {
-                            format!(": {}", t!("reason-none"))
-                        } else {
-                            format!(": {reason}")
-                        };
-                        t!(
-                            "error-banned",
-                            "reason" => reason.as_str(),
-                            "until" => until.as_str()
-                        )
+                        restriction_line("error-banned", *until, reason, "")
                     }
                     DisconnectKind::Refused(_) | DisconnectKind::Outdated => {
                         t!("error-outdated")
                     }
                     DisconnectKind::Removed { kind, reason, by } => {
-                        let reason = if reason.is_empty() {
-                            t!("reason-none")
-                        } else {
-                            reason.clone()
+                        let (key, until) = match kind {
+                            client::RemovedKind::Disconnected => ("removed-disconnected", None),
+                            client::RemovedKind::Kicked => ("removed-kicked", None),
+                            client::RemovedKind::Banned { until } => ("removed-banned", *until),
+                            client::RemovedKind::Replaced => ("removed-replaced", None),
                         };
-                        let key = match kind {
-                            client::RemovedKind::Disconnected => "removed-disconnected",
-                            client::RemovedKind::Kicked => "removed-kicked",
-                            client::RemovedKind::Banned { .. } => "removed-banned",
-                            client::RemovedKind::Replaced => "removed-replaced",
-                        };
-                        // "Banned by { $by }{ $until }{ $reason }" carries
-                        // no separators; the other kinds say ": " in the
-                        // catalog.
-                        let (until, reason) = match kind {
-                            client::RemovedKind::Banned { until } => (
-                                format!(" {}", describe_until(*until)),
-                                format!(": {reason}"),
-                            ),
-                            _ => (String::new(), reason),
-                        };
-                        t!(
-                            key,
-                            "by" => by.as_str(),
-                            "reason" => reason.as_str(),
-                            "until" => until.as_str()
-                        )
+                        restriction_line(key, until, reason, by)
                     }
                     DisconnectKind::LocalError => {
-                        t!("error-local", "detail" => detail.as_str())
+                        t!("error-local")
                     }
                     DisconnectKind::Other => t!("error-lost-generic"),
                 };
@@ -902,8 +496,7 @@ impl AppState {
                     // A retry that ended in a verdict: no reconnect is
                     // on its way any more, so the host lets go. The
                     // hold taken for the retry outlived it, and
-                    // Android's "Connected" notification stayed up
-                    // (review P2-14).
+                    // Android's "Connected" notification stayed up.
                     self.reconnect_hold = false;
                     self.kept_alive = None;
                     crate::host::keep_alive(None, false);
@@ -923,61 +516,6 @@ impl AppState {
                     }
                     _ => self.show_error(&what),
                 }
-            }
-            NetworkMessage::InitClient {
-                users,
-                client_id,
-                server_name,
-                greeting,
-                channels,
-                memberships,
-            } => {
-                self.handle_init_client(
-                    client_id,
-                    &users,
-                    &server_name,
-                    &greeting,
-                    &channels,
-                    &memberships,
-                );
-                self.open_pending_notice();
-            }
-            NetworkMessage::UserJoined {
-                client_id,
-                username,
-                channel_id,
-            } => self.handle_user_joined(client_id, username, channel_id),
-            NetworkMessage::UserMovedChannel {
-                client_id,
-                channel_id,
-            } => {
-                let was = self.our_channel();
-                self.handle_user_moved(client_id, channel_id);
-                if Some(client_id) == self.session.our_client_id && was != Some(channel_id) {
-                    self.arrived_in(channel_id);
-                    self.cameras_after_our_move();
-                }
-            }
-            NetworkMessage::ChannelJoinDenied { channel_id, reason } => {
-                self.handle_channel_join_denied(channel_id, reason);
-            }
-            NetworkMessage::ChannelListUpdated {
-                channels,
-                memberships,
-            } => {
-                // A channel's menu holds its wire id, which a reload on
-                // the server can give to another channel: close it
-                // rather than act on the wrong one (review 2026-10,
-                // P1-8).
-                if matches!(self.menu_target, Some(MenuTarget::Channel(_))) {
-                    self.close_menu();
-                }
-                // Ids renumbered: the server sends the timers and the
-                // recordings again, by their new ids (1.5).
-                self.session.live.clocks.clear();
-                self.session.live.recording.clear();
-                self.handle_channels_updated(&channels, &memberships);
-                crate::adminui::channels_changed(self);
             }
             NetworkMessage::UserLeft {
                 client_id,
@@ -1023,7 +561,7 @@ impl AppState {
             }
             NetworkMessage::UploadProgress { upload, pct } => {
                 // The ring on that upload's own card — a file's or an
-                // image's (review P1-17). One that has no card (the
+                // image's. One that has no card (the
                 // avatar) or whose card is gone shows nowhere.
                 let card = match upload {
                     client::network::UploadKey::Image(token) => self
@@ -1075,32 +613,6 @@ impl AppState {
                     );
                 }
             }
-            // Speaking and audio state touch one row, never the whole
-            // roster (review P1-9).
-            NetworkMessage::UserSpeaking {
-                client_id,
-                is_speaking,
-            } => {
-                // Ours is the local edge's (`SpeakingChanged`): handling
-                // the echo too updated our row twice per edge.
-                if Some(client_id) != self.session.our_client_id {
-                    if let Some(user) = self.session.users.get_mut(&client_id) {
-                        user.is_speaking = is_speaking;
-                    }
-                    self.refresh_voice_row(client_id);
-                }
-            }
-            NetworkMessage::UserAudioState {
-                client_id,
-                muted,
-                deafened,
-            } => {
-                if let Some(user) = self.session.users.get_mut(&client_id) {
-                    user.is_self_muted = muted;
-                    user.is_self_deafened = deafened;
-                }
-                self.refresh_voice_row(client_id);
-            }
             NetworkMessage::NetworkStats {
                 rtt_ms,
                 loss_pct,
@@ -1112,243 +624,20 @@ impl AppState {
                 // sample once visible again.
                 if self.main_on_screen() {
                     let audio_ms = self.voice.shared.jitter_buffer_ms();
-                    self.update_latency(rtt_ms, loss_pct, Some(audio_ms), kbps_up, kbps_down);
-                    // The resource line beside them, on the same 2 s:
-                    // it kept a timer of its own (P2-60).
-                    self.sample_resources();
+                    self.update_link(stats::LinkSample {
+                        rtt_ms,
+                        loss_pct,
+                        audio_ms,
+                        kbps_up,
+                        kbps_down,
+                    });
                 }
-            }
-            NetworkMessage::ShareDenied { reason } => {
-                // The screen thread starts capturing optimistically
-                // before the server answers — stop it so local state
-                // matches the server's.
-                if self.screen.shared.is_sharing.load(Ordering::Relaxed) {
-                    self.screen.tx.send(ScreenControl::StopSharing).ok();
-                }
-                let why = describe_deny(reason);
-                self.show_error(&t!("share-denied", "why" => why.as_str()));
-            }
-            NetworkMessage::SubscribeDenied { target_id, reason } => {
-                // Close the viewer window WatchPeer opened optimistically.
-                self.close_viewer(target_id);
-                let username = self.username_of(target_id);
-                let why = describe_deny(reason);
-                self.push_chat_system(
-                    &t!("watch-denied", "name" => username.as_str(), "why" => why.as_str()),
-                );
-            }
-            NetworkMessage::ScreenShareStarted {
-                client_id,
-                width,
-                height,
-                scope: _,
-            } => {
-                self.session
-                    .active_sharers
-                    .insert(client_id, (width, height));
-                self.update_user_list();
-                // The screen thread hears it from here, reliably
-                // (review 2026-10, P2-13).
-                self.screen
-                    .tx
-                    .send(ScreenControl::PeerStartedSharing { client_id })
-                    .ok();
-                let username = self.username_of(client_id);
-                info!("{username} started sharing ({width}x{height})");
-                if !self.client_blocked(client_id) {
-                    self.push_activity(&t!("chat-peer-sharing", "name" => username.as_str()));
-                }
-                // A stream going up in our channel — ours included: the
-                // sharer hears that they are live, the same as the room.
-                if self.in_our_channel(client_id) && self.settings.sounds.share_started_on() {
-                    self.voice
-                        .tx
-                        .send(VoiceControl::PlaySound(SoundType::ShareStarted))
-                        .ok();
-                }
-            }
-            NetworkMessage::ScreenShareStopped { client_id } => {
-                // Ours, ended by the server (a share restriction): the
-                // capture stops too, or it went on for nobody.
-                if Some(client_id) == self.session.our_client_id
-                    && self.screen.shared.is_sharing.load(Ordering::Relaxed)
-                {
-                    self.screen.tx.send(ScreenControl::StopSharing).ok();
-                }
-                self.session.active_sharers.remove(&client_id);
-                self.update_user_list();
-                // Its decoder, buffer and sound go on the screen thread;
-                // the viewer closes here.
-                self.screen
-                    .tx
-                    .send(ScreenControl::PeerStoppedSharing { client_id })
-                    .ok();
-                let username = self.username_of(client_id);
-                info!("{username} stopped sharing");
-                if !self.client_blocked(client_id) {
-                    self.push_activity(
-                        &t!("chat-peer-stopped-sharing", "name" => username.as_str()),
-                    );
-                }
-                self.close_viewer(client_id);
-                // And coming down, ours included, under the same switch.
-                // A beat later and only if the sharer is still with us: a
-                // sharer who quits or leaves for the lobby sends the stop
-                // and the leave together, the leave chime says it, and a
-                // sound started under it would be cut off at once (one
-                // plays at a time).
-                if self.in_our_channel(client_id) && self.settings.sounds.share_started_on() {
-                    Self::play_share_stopped(client_id);
-                }
-            }
-            // ── 1.1.2: profiles and blobs (spec §7, §7.1) ────────────
-            NetworkMessage::UserProfile { client_id, profile } => {
-                self.take_profile(client_id, profile);
-            }
-            NetworkMessage::ProfileUpdated { user_id, profile } => {
-                if let Some(client_id) = self.session_of(&user_id) {
-                    self.take_profile(client_id, profile);
-                } else if let Some(name) = self
-                    .session
-                    .author_looks
-                    .get(&user_id)
-                    .map(|l| l.name.clone())
-                {
-                    // Someone not in the roster whose rows are on screen.
-                    self.take_author_look(user_id, name, profile);
-                }
-            }
-            NetworkMessage::Authors { authors } => self.take_authors(authors),
-            // ── 1.5: timers, recordings, large files, cameras ────────
-            NetworkMessage::ChannelClock {
-                channel_id,
-                running_ms,
-            } => self.take_channel_clock(channel_id, running_ms),
-            NetworkMessage::RecordingStarted {
-                channel_id,
-                elapsed_ms,
-                by_name,
-                ..
-            } => self.take_recording_started(channel_id, elapsed_ms, &by_name),
-            NetworkMessage::RecordingStopped {
-                channel_id,
-                duration_ms,
-                reason,
-                by_name,
-                ..
-            } => self.take_recording_stopped(channel_id, duration_ms, reason, by_name),
-            NetworkMessage::RecordingDenied { reason, .. } => self.take_recording_denied(reason),
-            NetworkMessage::RecordingReady { item } => self.take_recording_ready(&item),
-            NetworkMessage::Recordings { items, more } => self.take_recordings(&items, more),
-            NetworkMessage::RecordingTranscript { rec_id, files } => {
-                self.take_recording_transcript(rec_id, files);
             }
             NetworkMessage::DownloadProgress { blob_id, pct } => {
                 self.download_progress(blob_id, pct);
             }
             NetworkMessage::DownloadDone { blob_id, path } => self.download_done(blob_id, path),
             NetworkMessage::DownloadFailed { blob_id } => self.download_failed(blob_id),
-            NetworkMessage::CameraStarted {
-                client_id,
-                width,
-                height,
-            } => self.take_camera_started(client_id, width, height),
-            NetworkMessage::CameraStopped { client_id } => self.take_camera_stopped(client_id),
-            NetworkMessage::CameraDenied { target_id, reason } => {
-                self.take_camera_denied(target_id, reason);
-            }
-            NetworkMessage::CameraKeyframeRequested => self.camera_keyframe_requested(),
-            NetworkMessage::CameraHealth {
-                worst_loss,
-                viewers,
-            } => self.camera_health(worst_loss, viewers),
-            NetworkMessage::ProfileDenied { reason } => {
-                self.show_toast(ToastKind::Warning, &t!(profile_denied_key(reason)));
-            }
-            NetworkMessage::UserRenamed { client_id, name } => {
-                let old = self.username_of(client_id);
-                if let Some(user) = self.session.users.get_mut(&client_id) {
-                    user.username.clone_from(&name);
-                }
-                // The Messages list and an open DM header follow a
-                // partner's rename.
-                let renamed_partner = self
-                    .session
-                    .details
-                    .get(&client_id)
-                    .map(|(u, _)| *u)
-                    .filter(|u| self.session.chat.dm_meta.contains_key(u));
-                if let Some(user_id) = renamed_partner {
-                    if let Some(meta) = self.session.chat.dm_meta.get_mut(&user_id) {
-                        meta.name.clone_from(&name);
-                    }
-                    self.rebuild_dms_model();
-                    if self.session.chat.active_dm == Some(user_id) {
-                        self.main
-                            .global::<State>()
-                            .set_conv_name(name.as_str().into());
-                    }
-                }
-                // Every row they authored, in every conversation, takes
-                // the new name (their look follows: profiles are keyed
-                // by session, and the roster row now carries the name).
-                self.rename_author(&old, &name);
-                self.push_activity(&t!(
-                    "chat-user-renamed",
-                    "old" => old.as_str(),
-                    "new" => name.as_str()
-                ));
-                self.update_user_list();
-            }
-            NetworkMessage::RenameDenied { reason } => {
-                self.show_toast(ToastKind::Warning, &t!(rename_denied_key(reason)));
-            }
-            NetworkMessage::UploadDone { upload_id, blob_id } => {
-                if let Some(upload) = self.session.transfers.pending_uploads.remove(&upload_id) {
-                    self.file_uploaded(upload_id, upload, blob_id);
-                } else if upload_id == AVATAR_UPLOAD_ID {
-                    // The picture is on the server: now the profile
-                    // can point at it.
-                    self.session.own_avatar_blob = Some(blob_id);
-                    self.avatar_images
-                        .entry(blob_id)
-                        .or_insert_with(|| self.own_avatar.clone().unwrap_or_default());
-                    self.send_own_profile();
-                }
-            }
-            NetworkMessage::UploadRejected { upload_id, reason } => {
-                if let Some(upload) = self.session.transfers.pending_uploads.remove(&upload_id) {
-                    self.session
-                        .transfers
-                        .pending_picture_uploads
-                        .remove(&upload_id);
-                    self.session
-                        .transfers
-                        .shown
-                        .remove(&(upload.conv, upload.placeholder));
-                    self.with_conversation(upload.conv, |app| {
-                        if let Some(delta) = app.history.discard_message(upload.placeholder) {
-                            app.sync_range(&delta);
-                        }
-                    });
-                    let why = describe_upload_deny(reason, false);
-                    let line = t!(
-                        "file-upload-failed",
-                        "name" => upload.name.as_str(),
-                        "why" => why.as_str()
-                    );
-                    self.show_toast(ToastKind::Warning, &line);
-                } else if upload_id == AVATAR_UPLOAD_ID {
-                    let why = describe_upload_deny(reason, true);
-                    self.show_toast(
-                        ToastKind::Warning,
-                        &t!("profile-avatar-refused", "why" => why.as_str()),
-                    );
-                    // The rest of the look still goes out.
-                    self.session.own_avatar_blob = None;
-                    self.send_own_profile();
-                }
-            }
             NetworkMessage::BlobProgress { blob_id, pct } => {
                 if let Some(d) = self.session.transfers.pending_downloads.get(&blob_id) {
                     let (conv, msg_id) = (d.conv, d.msg_id);
@@ -1358,7 +647,7 @@ impl AppState {
             NetworkMessage::BlobFailed { blob_id } => {
                 // Asked again the next time it is wanted: a failure
                 // used to keep it pending, never fetched again this
-                // session (review 2026-10, P2-5).
+                // session.
                 self.session.transfers.pending_pictures.remove(&blob_id);
                 self.session.avatar_fetches.remove(&blob_id);
                 if let Some(PendingDownload { name, conv, msg_id }) =
@@ -1367,7 +656,7 @@ impl AppState {
                     self.set_transfer(conv, msg_id, None);
                     self.show_toast(
                         ToastKind::Warning,
-                        &t!("file-download-broken", "name" => name.as_str()),
+                        &t!("download-failed", "name" => name.as_str()),
                     );
                 }
             }
@@ -1384,7 +673,7 @@ impl AppState {
                 // Only what a look asked for is an avatar. Every other
                 // blob used to land here too — each chat picture decoded
                 // on the UI thread, kept for the session and written to
-                // the avatar cache for good (review 2026-10, P0-1).
+                // the avatar cache for good.
                 if self.session.avatar_fetches.remove(&blob_id) {
                     self.take_avatar_blob(blob_id, &data);
                 }
@@ -1393,20 +682,6 @@ impl AppState {
                 {
                     self.set_transfer(conv, msg_id, None);
                     self.save_download(blob_id, name, conv, msg_id, data);
-                }
-            }
-            NetworkMessage::BlobMissing { blob_id } => {
-                self.session.transfers.pending_pictures.remove(&blob_id);
-                if let Some(PendingDownload { name, conv, msg_id }) =
-                    self.session.transfers.pending_downloads.remove(&blob_id)
-                {
-                    self.set_transfer(conv, msg_id, None);
-                    self.show_toast(
-                        ToastKind::Warning,
-                        &t!("file-download-failed", "name" => name.as_str()),
-                    );
-                } else {
-                    self.session.avatar_fetches.remove(&blob_id);
                 }
             }
             // ── 1.1.1: direct messages — the conversation UI is the
@@ -1421,102 +696,311 @@ impl AppState {
             } => {
                 self.take_direct(from, &username, id, ts, Incoming::Text(&text));
             }
-            NetworkMessage::MessageAck { client_ref, msg_id } => {
-                if let Some((key, placeholder)) = self
-                    .session
-                    .chat
-                    .pending_dm_sends
-                    .remove(&client_ref)
-                    .or_else(|| self.session.transfers.pending_files.remove(&client_ref))
-                {
-                    self.session.transfers.shown.remove(&(key, placeholder));
-                    let picture = self.session.transfers.picture_acks.remove(&client_ref);
-                    self.with_conversation(key, |app| {
-                        // Confirm first: the rebuild that follows keeps a
-                        // picture only when the row's id stays the same,
-                        // so the picture goes in under the final id.
-                        if let Some(delta) = app.history.confirm_message(placeholder, msg_id) {
-                            app.sync_range(&delta);
-                        }
-                        app.session.oldest_history_id.get_or_insert(msg_id);
-                        if let Some(png) = picture {
-                            media::picture_from_file(app, msg_id, png.into());
-                        }
-                    });
-                    if let Some(user) = key
-                        && let Some(meta) = self.session.chat.dm_meta.get_mut(&user)
-                    {
-                        meta.last_msg_id = meta.last_msg_id.max(msg_id);
-                    }
+        }
+    }
+
+    /// What the server said, forwarded as it came. No catch-all, here as
+    /// in the network thread: a new message is a compile error on both
+    /// sides until someone says where it goes.
+    #[allow(clippy::too_many_lines)]
+    fn handle_server_message(&mut self, msg: ServerMessage) {
+        use ServerMessage as M;
+        match msg {
+            M::Session {
+                user_id,
+                permissions,
+                persistent,
+            } => {
+                self.session.permissions = permissions;
+                self.session.our_user_id = Some(user_id);
+                self.session.server_persistent = persistent;
+                log::info!(
+                    "session: user {}, permissions {permissions:#x}, persistent {persistent}",
+                    short_id(&user_id)
+                );
+                self.push_permissions();
+                self.send_own_profile();
+            }
+            M::InviteCreated {
+                code,
+                grants_role,
+                expires_at,
+                max_uses,
+            } => self.on_invite_created(&code, grants_role, expires_at, max_uses),
+            M::InviteDenied { reason } => self.on_invite_denied(reason),
+            M::History {
+                conv,
+                messages,
+                more,
+            } => self.on_history(conv, &messages, more),
+            M::HistoryUnavailable { retry_secs, .. } => {
+                self.session.chat.history_page_pending = None;
+                self.main.global::<State>().set_history_loading(false);
+                self.push_chat_system(&t!("chat-history-unavailable", "secs" => retry_secs));
+            }
+            M::MessageEdited { msg_id, text } => self.on_message_edited(msg_id, &text),
+            M::MessageDeleted { msg_id } => self.on_message_deleted(msg_id),
+            M::ChatRateLimited { retry_ms } => {
+                let secs = retry_ms.div_ceil(1000);
+                self.show_toast(ToastKind::Warning, &t!("chat-rate-limited", "secs" => secs));
+                self.session.said_refusal = Some((SaidRefusal::RateLimited, Instant::now()));
+            }
+            M::ProgressUpdate { xp, level } => self.on_level_up(xp, level),
+            M::UserProgress {
+                client_id,
+                xp,
+                level,
+            } => {
+                if let Some(user) = self.session.users.get_mut(&client_id) {
+                    user.xp = Some(xp);
+                    user.level = level;
+                    self.update_user_list();
                 }
             }
-            NetworkMessage::MessageFailed { client_ref, reason } => {
-                if let Some((key, placeholder)) = self
-                    .session
-                    .chat
-                    .pending_dm_sends
-                    .remove(&client_ref)
-                    .or_else(|| self.session.transfers.pending_files.remove(&client_ref))
-                {
-                    self.with_conversation(key, |app| {
-                        if let Some(delta) = app.history.discard_message(placeholder) {
-                            app.sync_range(&delta);
-                        }
-                    });
-                }
-                self.show_toast(ToastKind::Warning, &t!(dm_failed_key(reason)));
+            M::RoleList { roles } => {
+                self.session.roles = roles.into_iter().map(|r| (r.id, r)).collect();
+                // Custom names on the cards, and in the roster's menu.
+                self.update_user_list();
+                crate::adminui::roles_changed(self);
             }
-            NetworkMessage::Conversations { dms } => {
-                // The list from the store: names, unread counts, the
-                // newest id per partner. Histories load when opened.
-                self.session.chat.dm_order.clear();
-                for dm in dms {
-                    // Closed by its ✕ and nothing new since: stays out.
-                    if dm.unread == 0 && self.dm_hidden(&dm.user_id) {
-                        continue;
-                    }
-                    // Someone we blocked: out of the list until unblocked
-                    // (`Blocks` came before this, on join).
-                    let blocked = self.is_blocked(&dm.user_id);
-                    if dm.unread > 0 {
-                        self.set_dm_hidden(dm.user_id, false);
-                    }
-                    let meta = self
-                        .session
-                        .chat
-                        .dm_meta
-                        .entry(dm.user_id)
-                        .or_insert_with(|| DmMeta {
-                            name: dm.name.clone(),
-                            unread: 0,
-                            last_ts: 0,
-                            last_msg_id: 0,
-                            fetched: false,
-                            ..Default::default()
-                        });
-                    meta.name = dm.name;
-                    meta.unread = if blocked { 0 } else { dm.unread };
-                    meta.last_ts = dm.last_ts;
-                    meta.last_msg_id = dm.last_msg_id;
-                    if !blocked {
-                        self.session.chat.dm_order.push(dm.user_id);
-                    }
-                }
-                // The Server conversation is ours, not the store's: it
-                // keeps its place at the top.
-                if self.session.chat.dm_meta.contains_key(&SERVER_CONV_KEY) {
-                    self.session.chat.dm_order.insert(0, SERVER_CONV_KEY);
-                }
-                self.rebuild_dms_model();
+            // The log lives in the admin panel's Audit tab (1.5).
+            M::AuditLine { entry } => crate::adminui::audit_line(self, &entry),
+            M::HistoryAttachments { conv, items } => self.on_history_attachments(conv, items),
+            M::ChannelDetails {
+                channel_id,
+                stable_id,
+                owner,
+                min_role,
+                permanent,
+                afk_after_min,
+                is_afk,
+            } => {
+                let facts = ChannelFacts {
+                    stable_id,
+                    owner,
+                    min_role,
+                    permanent,
+                    afk_after_min,
+                    is_afk,
+                };
+                self.session.channel_details.insert(channel_id, facts);
+                // One per channel after every list: cheap to re-derive
+                // the sidebar each time, and the gates are right the
+                // moment the last one lands.
+                self.rebuild_channels();
+                self.update_user_list();
             }
-            NetworkMessage::ConversationPreviews { previews } => self.take_dm_previews(previews),
+            M::ChannelDenied { reason } => self.on_channel_denied(reason),
+            M::MovedIdle { after_min } => {
+                let line = t!("chat-moved-idle", "min" => after_min);
+                self.push_activity(&line);
+                self.show_toast(ToastKind::Info, &line);
+            }
+            M::UserDetails {
+                client_id,
+                user_id,
+                roles,
+                level,
+            } => self.on_user_details(client_id, user_id, &roles, level),
+            M::Restricted {
+                kind,
+                until,
+                reason,
+            } => self.on_restricted(kind, until, &reason),
+            M::RestrictionLifted { kind } => self.on_restriction_lifted(kind),
+            M::AdminResult { request_id, result } => {
+                self.handle_admin_result(request_id, result);
+            }
+            M::Init {
+                usernames,
+                client_id,
+                server_name,
+                greeting,
+                channels,
+                memberships,
+            } => {
+                self.handle_init_client(
+                    client_id,
+                    &usernames,
+                    &server_name,
+                    &greeting,
+                    &channels,
+                    &memberships,
+                );
+                self.open_pending_notice();
+            }
+            M::UserJoined {
+                client_id,
+                username,
+                channel_id,
+            } => self.handle_user_joined(client_id, username, channel_id),
+            M::UserMovedChannel {
+                client_id,
+                channel_id,
+            } => {
+                let was = self.our_channel();
+                self.handle_user_moved(client_id, channel_id);
+                if Some(client_id) == self.session.our_client_id && was != Some(channel_id) {
+                    self.arrived_in(channel_id);
+                    self.cameras_after_our_move();
+                }
+            }
+            M::JoinChannelDenied { channel_id, reason } => {
+                self.handle_channel_join_denied(channel_id, reason);
+            }
+            M::ChannelListUpdated {
+                channels,
+                memberships,
+            } => self.on_channel_list(&channels, &memberships),
+            // Speaking and audio state touch one row, never the whole
+            // roster.
+            M::Speaking {
+                client_id,
+                is_speaking,
+            } => {
+                // Ours is the local edge's (`SpeakingChanged`): handling
+                // the echo too updated our row twice per edge.
+                if Some(client_id) != self.session.our_client_id {
+                    if let Some(user) = self.session.users.get_mut(&client_id) {
+                        user.is_speaking = is_speaking;
+                    }
+                    self.refresh_voice_row(client_id);
+                }
+            }
+            M::AudioState {
+                client_id,
+                muted,
+                deafened,
+            } => {
+                if let Some(user) = self.session.users.get_mut(&client_id) {
+                    user.is_self_muted = muted;
+                    user.is_self_deafened = deafened;
+                }
+                self.refresh_voice_row(client_id);
+            }
+            M::ShareDenied { reason } => {
+                // The screen thread starts capturing optimistically
+                // before the server answers — stop it so local state
+                // matches the server's.
+                if self.screen.shared.is_sharing.load(Ordering::Relaxed) {
+                    self.screen.tx.send(ScreenControl::StopSharing).ok();
+                }
+                let why = describe_deny(reason);
+                self.show_error(&t!("share-denied", "why" => why.as_str()));
+            }
+            M::SubscribeDenied { target_id, reason } => {
+                // Close the viewer window WatchPeer opened optimistically.
+                self.close_viewer(target_id);
+                let username = self.username_of(target_id);
+                let why = describe_deny(reason);
+                self.push_chat_system(
+                    &t!("watch-denied", "name" => username.as_str(), "why" => why.as_str()),
+                );
+            }
+            M::ScreenShareStarted {
+                client_id,
+                width,
+                height,
+                scope: _,
+            } => self.on_share_started(client_id, width.into(), height.into()),
+            M::ScreenShareStopped { client_id } => self.on_share_stopped(client_id),
+            // ── 1.1.2: profiles and blobs (spec §7, §7.1) ────────────
+            M::UserProfile { client_id, profile } => {
+                self.take_profile(client_id, profile);
+            }
+            M::ProfileUpdated { user_id, profile } => self.on_profile_updated(user_id, profile),
+            M::Authors { authors } => self.take_authors(authors),
+            // ── 1.5: timers, recordings, large files, cameras ────────
+            M::ChannelClock {
+                channel_id,
+                running_ms,
+            } => self.take_channel_clock(channel_id, running_ms),
+            M::RecordingStarted {
+                rec_id,
+                channel_id,
+                elapsed_ms,
+                by_name,
+                ..
+            } => self.take_recording_started(rec_id, channel_id, elapsed_ms, &by_name),
+            M::RecordingStopped {
+                rec_id,
+                channel_id,
+                duration_ms,
+                reason,
+                by_name,
+            } => {
+                self.session.live.recorded.remove(&rec_id);
+                self.take_recording_stopped(channel_id, duration_ms, reason, by_name);
+            }
+            M::RecordingDenied { channel_id, reason } => {
+                self.take_recording_denied(channel_id, reason);
+            }
+            M::RecordingReady { item } => self.take_recording_ready(&item),
+            M::Recordings { items, more } => self.take_recordings(&items, more),
+            M::RecordingTranscript { rec_id, files } => {
+                self.take_recording_transcript(rec_id, files);
+            }
+            M::CameraStarted {
+                client_id,
+                width,
+                height,
+            } => self.take_camera_started(client_id, width, height),
+            M::CameraStopped { client_id } => self.take_camera_stopped(client_id),
+            M::CameraDenied { target_id, reason } => {
+                self.take_camera_denied(target_id, reason);
+            }
+            M::CameraKeyframeRequested { .. } => self.camera_keyframe_requested(),
+            M::CameraHealth {
+                worst_loss,
+                viewers,
+                ..
+            } => self.camera_health(worst_loss, viewers),
+            M::ProfileDenied {
+                reason: client::protocol::ProfileDenyReason::RateLimited,
+            } => self.profile_refused_for_now(),
+            M::ProfileDenied { reason } => {
+                self.show_toast(ToastKind::Warning, &t!(profile_denied_key(reason)));
+            }
+            M::UserRenamed { client_id, name } => self.on_user_renamed(client_id, &name),
+            M::RenameDenied { reason } => {
+                crate::settingsui::nickname_refused(self, &t!(rename_denied_key(reason)));
+                self.show_toast(ToastKind::Warning, &t!(rename_denied_key(reason)));
+            }
+            M::UploadDone { upload_id, blob_id } => self.on_upload_done(upload_id, blob_id),
+            M::UploadRejected { upload_id, reason } => {
+                self.on_upload_rejected(upload_id, reason);
+            }
+            M::BlobMissing { blob_id } => self.on_blob_missing(blob_id),
+            M::MessageAck { client_ref, msg_id } => self.on_message_ack(client_ref, msg_id),
+            M::MessageFailed { client_ref, reason } => self.on_message_failed(client_ref, reason),
+            M::Conversations { dms } => self.on_conversations(dms),
+            M::ConversationPreviews { previews } => self.take_dm_previews(previews),
             // ── 1.2: blocks, reports, deleting the account ──────────
-            NetworkMessage::Blocks { users } => self.take_blocks(users),
-            NetworkMessage::ReportAck { result } => self.take_report_ack(result),
-            NetworkMessage::AccountDeleted => self.take_account_deleted(),
-            NetworkMessage::AccountDeleteRefused { reason } => {
+            M::Blocks { users } => self.take_blocks(users),
+            M::ReportAck { result } => self.take_report_ack(result),
+            M::AccountDeleted => self.take_account_deleted(),
+            M::AccountDeleteRefused { reason } => {
                 self.take_account_delete_refused(reason);
             }
+            // The network thread's own: it uses these up, or hands them
+            // on as another `NetworkMessage` or to the voice and screen
+            // threads.
+            M::Welcome { .. }
+            | M::Refused { .. }
+            | M::Removed { .. }
+            | M::UserLeft { .. }
+            | M::Chat(_)
+            | M::ChatFrom { .. }
+            | M::ChatImageChunk { .. }
+            | M::FileMessage { .. }
+            | M::Direct { .. }
+            | M::AdminRows { .. }
+            | M::UploadAccept { .. }
+            | M::BlobChunk { .. }
+            | M::BlobPart { .. }
+            | M::KeyframeRequested { .. }
+            | M::StreamHealth { .. }
+            | M::VoiceReceiverReport { .. } => {}
         }
     }
 
@@ -1529,8 +1013,7 @@ impl AppState {
 /// `kind`: 2, 4, 8, 16, 30 s — a full server 5, 10, 20, 40, 60 s — each
 /// moved by up to half either way. Every client used to come back at
 /// exactly 2 s after a deploy, and an office behind one address filled
-/// the server's waiting room at once, where a refusal was final (review
-/// 2026-10, P2-16).
+/// the server's waiting room at once, where a refusal was final.
 fn reconnect_wait(kind: LossKind, attempt: u32) -> Duration {
     let step = attempt.saturating_sub(1).min(5);
     let secs = match kind {

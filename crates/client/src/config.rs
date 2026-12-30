@@ -7,8 +7,7 @@ use log::{info, warn};
 use serde::{Deserialize, Serialize};
 
 /// The key per-person audio settings were filed under until 1.2.1: the
-/// display name. A rename lost them and a namesake inherited them
-/// (review P2-24); they are filed under the person's id now
+/// display name. A rename lost them and a namesake inherited them; they are filed under the person's id now
 /// ([`peer_id_key`]), and an entry under a name is moved there the
 /// first time its owner is seen ([`Settings::claim_peer_audio`]). Still
 /// read for a session whose id is not known yet.
@@ -128,21 +127,61 @@ pub fn build_bind_string(ctrl: bool, alt: bool, shift: bool, code: &str) -> Stri
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct UserSettings {
     pub nickname: String,
 }
 
+/// Settings → Appearance → Theme: the grounds and the text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Black,
+    /// Also what a name this version does not know reads as: a file
+    /// from a later one keeps everything else it says.
+    #[default]
+    #[serde(other)]
+    Graphite,
+}
+
+impl Theme {
+    /// In the order the picker shows them.
+    pub const ALL: [Self; 2] = [Self::Graphite, Self::Black];
+}
+
+/// Settings → Appearance → Highlight: the one tone that marks what is
+/// chosen, focused or unread.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Highlight {
+    Cobalt,
+    Violet,
+    Cyan,
+    /// The theme's own, with no hue; unknown names read as it, as
+    /// [`Theme`]'s do.
+    #[default]
+    #[serde(other)]
+    Own,
+}
+
+impl Highlight {
+    /// In the order the picker shows them.
+    pub const ALL: [Self; 4] = [Self::Own, Self::Cobalt, Self::Violet, Self::Cyan];
+}
+
 /// How the app itself reads and sounds — nothing a server sees.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)] // independent switches, kept as the file has them
 pub struct UiSettings {
     /// Multiplier on every font size in the UI (1.0 = the design size).
     pub text_scale: f32,
+    /// The grounds and the text's tones.
+    pub theme: Theme,
+    pub highlight: Highlight,
     /// `[HH:MM]` in front of chat rows.
     pub show_timestamps: bool,
     /// Tighter chat rows.
@@ -153,16 +192,6 @@ pub struct UiSettings {
     pub image_max_kb: u32,
     /// The sidebar's width in logical pixels (dragged at its edge).
     pub sidebar_width: u16,
-    /// The columns a wide window shows (1.5; the rail's channel list
-    /// and Chat — Channel view comes with joining a call). The 1.4
-    /// `messages_collapsed` / `messages_height` keys and the 1.5 betas'
-    /// `view_channels` / `view_stage` / `view_panel` an old file
-    /// carries are ignored.
-    pub view_list: bool,
-    pub view_chat: bool,
-    /// The right panel's width beside Channel view (dragged at its
-    /// edge).
-    pub panel_width: u16,
     /// Conversations closed with their ✕ (user ids, hex): they stay
     /// out of the DMs list across logins until a new message
     /// arrives or "Message" is picked on that person again.
@@ -171,24 +200,19 @@ pub struct UiSettings {
 }
 
 fn default_sidebar_width() -> u16 {
-    260
-}
-
-fn default_panel_width() -> u16 {
-    360
+    288
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
             text_scale: default_text_scale(),
+            theme: Theme::default(),
+            highlight: Highlight::default(),
             show_timestamps: true,
             compact_rows: false,
             image_max_kb: default_image_max_kb(),
             sidebar_width: default_sidebar_width(),
-            view_list: true,
-            view_chat: true,
-            panel_width: default_panel_width(),
             hidden_dms: Vec::new(),
         }
     }
@@ -210,7 +234,7 @@ fn default_image_max_kb() -> u32 {
 #[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct SoundSettings {
     pub enabled: bool,
@@ -286,7 +310,7 @@ impl SoundSettings {
 /// The desktop has none yet; the fields are kept there all the same.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct NotificationSettings {
     /// A direct message arrives while the app is in the background.
@@ -308,7 +332,7 @@ impl Default for NotificationSettings {
 /// What happens when the app launches.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct StartupSettings {
     /// Connect to the default server as soon as the connect screen
@@ -348,7 +372,7 @@ pub enum NameStyle {
 /// whether an avatar file sits next to the settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct ProfileSettings {
     /// `0xRRGGBB`; `None` = the theme's default name color.
@@ -435,7 +459,7 @@ const OFFICIAL_ADDRESS_OLD_PORT: &str = "216.238.121.18:5000";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct AudioInputSettings {
     pub device: Option<String>,
@@ -453,7 +477,7 @@ impl Default for AudioInputSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct AudioOutputSettings {
     pub device: Option<String>,
@@ -471,7 +495,7 @@ impl Default for AudioOutputSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct AudioSettings {
     pub input: AudioInputSettings,
@@ -510,7 +534,7 @@ impl Default for AudioSettings {
 /// Older files still carry `x`/`y`; serde ignores them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct WindowSettings {
     pub width: i32,
@@ -557,7 +581,7 @@ impl Default for CameraSettings {
 /// are written back here, so the two agree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct ShareSettings {
     /// Quality preset key (`video::Quality::key()`, e.g. "fhd30").
@@ -683,7 +707,7 @@ impl Default for PrivacySettings {
 /// environment still wins when set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // A key missing from the file takes its default, not the whole file
-// with it (review 2026-10, P3-43).
+// with it.
 #[serde(default)]
 pub struct LoggingSettings {
     /// One of `error`, `warn`, `info`, `debug`, `trace`.
@@ -860,7 +884,7 @@ impl Settings {
                 // A file that is there and does not parse is not "no
                 // file": the migration below used to run, and an older
                 // install's settings — its servers, its name — came
-                // back as if they were current (review P3-18). It is
+                // back as if they were current. It is
                 // kept beside the new one, so the next save does not
                 // write over what a hand could still repair.
                 log::error!("{} could not be read: {why}", path.display());
@@ -937,8 +961,7 @@ impl Settings {
             }
         };
         // The file already says this: nothing to write. Every save
-        // rewrote it — and its backup — whatever changed (review
-        // 2026-10, P3-43).
+        // rewrote it — and its backup — whatever changed.
         if fs::read_to_string(path).is_ok_and(|on_disk| on_disk == contents) {
             return;
         }
@@ -1196,7 +1219,7 @@ pub fn partial_downloads_dir() -> PathBuf {
 
 /// Delete the avatar cache's folder up to 1.2.1, `avatars/`: every
 /// received chat picture went into it too, DM pictures included, and
-/// nothing ever emptied it (review 2026-10, P0-1). The avatars in it
+/// nothing ever emptied it. The avatars in it
 /// are fetched again, one transfer each. Slow on a big folder: call it
 /// off the UI thread.
 pub fn remove_old_avatar_cache() {
@@ -1219,8 +1242,7 @@ const AVATAR_CACHE_KEEP: std::time::Duration = std::time::Duration::from_hours(6
 
 /// Remove avatar-cache files nothing has written for
 /// [`AVATAR_CACHE_KEEP`]: the folder only ever grew, a picture per
-/// person and per change of picture, for as long as the app was used
-/// (P3-32).
+/// person and per change of picture, for as long as the app was used.
 pub fn prune_avatar_cache() {
     let Ok(entries) = std::fs::read_dir(avatar_cache_dir()) else {
         return;
@@ -1288,15 +1310,44 @@ pub fn export_client_key(to: &std::path::Path) -> Result<(), String> {
 }
 
 /// Move the current key, if any, to `identity.key.bak`, where Settings
-/// → Identity → Undo finds it. A rename keeps its permissions; an
-/// older `.bak` is replaced.
+/// → Identity → Undo finds it. A rename keeps its permissions. An older
+/// `.bak` moves on to `.bak.1`, `.bak.2`…: a key is who someone is, and
+/// two presses of Regenerate must not be the end of the first one.
 fn keep_previous_key(key: &Path) -> Result<(), String> {
     if !key.exists() {
         return Ok(());
     }
     let bak = with_suffix(key, ".bak");
+    if bak.exists() {
+        let aside = (1u32..)
+            .map(|n| with_suffix(&bak, &format!(".{n}")))
+            .find(|path| !path.exists())
+            .expect("a folder has room for one more number");
+        fs::rename(&bak, &aside).map_err(|e| {
+            format!(
+                "could not keep {} as {}: {e}",
+                bak.display(),
+                aside.display()
+            )
+        })?;
+    }
     fs::rename(key, &bak)
         .map_err(|e| format!("could not keep {} as {}: {e}", key.display(), bak.display()))
+}
+
+/// The newest key that Undo no longer reaches: the one a second Import or
+/// Regenerate moved on from `identity.key.bak`.
+#[must_use]
+pub fn older_client_key() -> Option<PathBuf> {
+    older_key(&client_key_path())
+}
+
+fn older_key(key: &Path) -> Option<PathBuf> {
+    let bak = with_suffix(key, ".bak");
+    (1u32..)
+        .map(|n| with_suffix(&bak, &format!(".{n}")))
+        .take_while(|path| path.exists())
+        .last()
 }
 
 /// Replace the identity key with the file at `from` (Settings →
@@ -1441,6 +1492,52 @@ mod tests {
         assert_eq!(again, new, "a second undo did not go forward again");
     }
 
+    /// Regenerate twice in a row: the first key is still there to be
+    /// brought back by hand.
+    #[test]
+    fn a_second_regenerate_keeps_the_first_key_too() {
+        let key = scratch("identity-twice").join("identity.key");
+        let first = regenerate_key_at(&key).expect("a first key").user_id();
+        let second = regenerate_key_at(&key).expect("a second key").user_id();
+        regenerate_key_at(&key).expect("a third key");
+        let kept = |suffix: &str| {
+            transport::ClientKey::load_or_create(&with_suffix(&key, suffix))
+                .expect("a kept key")
+                .user_id()
+        };
+        assert_eq!(kept(".bak"), second);
+        assert_eq!(kept(".bak.1"), first);
+        assert_eq!(older_key(&key), Some(with_suffix(&key, ".bak.1")));
+    }
+
+    /// The look comes back as it was saved; a file from before it has
+    /// the defaults, and a name from a later version costs nothing else
+    /// in the file.
+    #[test]
+    fn the_look_is_kept_and_an_unknown_one_is_the_default() {
+        let mut settings = named("kept");
+        settings.ui.theme = Theme::Black;
+        settings.ui.highlight = Highlight::Violet;
+        let json = serde_json::to_string(&settings).expect("json");
+        let back = Settings::from_json(&json).expect("settings");
+        assert_eq!(back.ui.theme, Theme::Black);
+        assert_eq!(back.ui.highlight, Highlight::Violet);
+
+        let old = Settings::from_json(r#"{"user":{"nickname":"kept"},"ui":{"text_scale":1.15}}"#)
+            .expect("an older file");
+        assert_eq!(old.ui.theme, Theme::Graphite);
+        assert_eq!(old.ui.highlight, Highlight::Own);
+
+        let later = Settings::from_json(
+            r#"{"user":{"nickname":"kept"},"ui":{"theme":"paper","highlight":"teal","text_scale":1.15}}"#,
+        )
+        .expect("a later file");
+        assert_eq!(later.user.nickname, "kept");
+        assert_eq!(later.ui.theme, Theme::Graphite);
+        assert_eq!(later.ui.highlight, Highlight::Own);
+        assert!((later.ui.text_scale - 1.15).abs() < f32::EPSILON);
+    }
+
     /// A scratch directory for the load and save tests.
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1478,7 +1575,7 @@ mod tests {
 
     /// A file that is there and does not parse is kept aside and is
     /// not replaced by another install's settings: those came back as
-    /// current, servers and name and all (review P3-18).
+    /// current, servers and name and all.
     #[test]
     fn a_corrupt_file_is_set_aside_not_replaced_by_an_older_install() {
         let dir = scratch("corrupt");
@@ -1502,7 +1599,7 @@ mod tests {
     }
 
     /// A section missing one key keeps the rest of the file; a save
-    /// that changes nothing writes nothing (review 2026-10, P3-43).
+    /// that changes nothing writes nothing.
     #[test]
     fn a_missing_key_takes_its_default_and_an_unchanged_save_writes_nothing() {
         let dir = scratch("serde-default");
@@ -1527,7 +1624,7 @@ mod tests {
     }
 
     /// The identity and the avatar move with the settings: the user is
-    /// not someone new in the new folder (review 2026-10, P2-17).
+    /// not someone new in the new folder.
     #[test]
     fn a_migration_brings_the_identity_and_avatar_along() {
         let old_dir = scratch("migrate-old");
@@ -1580,7 +1677,7 @@ mod tests {
     /// Volume and mute follow the person, not the name: an entry kept
     /// under a name moves to its owner's id the first time they are
     /// seen, and from then on a namesake gets nothing and a rename
-    /// loses nothing (review P2-24).
+    /// loses nothing.
     #[test]
     fn peer_audio_is_kept_by_who_not_by_what_they_are_called() {
         let quiet = PeerAudioSettings {

@@ -54,7 +54,7 @@ impl AppState {
         (current != Some(channel_id)).then_some((client_id, channel_id))
     }
 
-    /// The drop: the same `MoveUser` the "Move to" submenu sends,
+    /// The drop: the same `MoveUser` the staff dialog sends,
     /// the server judging permission and the target's gates.
     pub(super) fn move_user_to(&mut self, client_id: u64, channel_id: u16) {
         let Some((user_id, _)) = self.session.details.get(&client_id) else {
@@ -89,7 +89,7 @@ impl AppState {
             dm: has(p::DM),
             manage_own_channels: has(p::MANAGE_OWN_CHANNELS),
             create_channels: has(p::CREATE_CHANNELS),
-            safety: self.session.safety.on,
+            safety: self.connected,
             our_rank: self.our_rank(),
         }
     }
@@ -97,9 +97,8 @@ impl AppState {
     /// A roster row asked for its menu (a right-click, or a left-click
     /// on a user row). The rank rule (spec §8) and the channel powers
     /// are worked out here, from the session, rather than carried on
-    /// every row (review P1-9).
+    /// every row.
     pub(super) fn open_user_menu(&mut self, index: i32, x: f32, y: f32) {
-        use client::permissions as p;
         let Some(row) = usize::try_from(index)
             .ok()
             .and_then(|i| self.users_model.row_data(i))
@@ -124,72 +123,8 @@ impl AppState {
             entries.extend(menu::channel_menu(&session, &facts));
             self.show_menu(entries, MenuTarget::Channel(facts.id), x, y);
         } else {
-            let channel_id = u16::try_from(row.channel_id).unwrap_or(0);
-            // Nothing applies to ourselves.
-            let (outranked, role_editable, channel_kickable) = if row.is_us {
-                (false, false, false)
-            } else {
-                let theirs =
-                    self.rank_of_client(roster::join_id(row.client_id_lo, row.client_id_hi));
-                let owns_their_channel = self
-                    .session
-                    .channels
-                    .iter()
-                    .any(|c| c.id == channel_id && c.owned);
-                (
-                    theirs < session.our_rank,
-                    theirs <= session.our_rank,
-                    p::has(self.session.permissions, p::MANAGE_CHANNELS)
-                        || (owns_their_channel
-                            && p::has(self.session.permissions, p::MANAGE_OWN_CHANNELS)),
-                )
-            };
-            let facts = menu::UserFacts {
-                is_us: row.is_us,
-                role: Role::from_int(row.role).unwrap_or_default(),
-                sharing: row.sharing,
-                local_muted: row.local_muted,
-                outranked,
-                is_admin: row.role == 4,
-                role_editable,
-                channel_kickable,
-                channel_id,
-                blocked: self
-                    .user_id_at(index)
-                    .is_some_and(|c| self.client_blocked(c)),
-            };
-            let channels: Vec<menu::ChannelChoice> = self
-                .session
-                .channels
-                .iter()
-                .filter(|c| !c.hidden)
-                .map(|c| menu::ChannelChoice {
-                    id: c.id,
-                    name: c.name.clone(),
-                })
-                .collect();
-            let held: Vec<client::RoleId> = self
-                .user_id_at(index)
-                .and_then(|id| self.session.details.get(&id))
-                .map(|(_, roles)| roles.clone())
-                .unwrap_or_default();
-            let mut roles: Vec<menu::RoleChoice> = self
-                .session
-                .roles
-                .values()
-                .map(|r| menu::RoleChoice {
-                    id: r.id,
-                    name: r.name.clone(),
-                    rank: r.rank,
-                    builtin: r
-                        .builtin
-                        .then(|| Role::from_int(i32::try_from(r.id).unwrap_or(0)))
-                        .flatten(),
-                    held: held.contains(&r.id),
-                })
-                .collect();
-            roles.sort_by_key(|r| (r.rank, r.id));
-            let entries = menu::user_menu(&session, &facts, &channels, &roles);
+            let facts = self.user_facts(index, &row);
+            let entries = menu::user_menu(&session, &facts);
             // The slider row starts at their current level.
             let volume = self
                 .user_id_at(index)
@@ -198,8 +133,266 @@ impl AppState {
             self.main.global::<State>().set_menu_volume(volume);
             if let Some(client_id) = self.user_id_at(index) {
                 self.show_menu(entries, MenuTarget::User(client_id), x, y);
+                let s = self.main.global::<State>();
+                s.set_menu_person_line(self.whereabouts(&row).into());
+                s.set_menu_person(row);
+                s.set_menu_has_person(true);
             }
         }
+    }
+
+    /// What a menu needs to know about the person at roster row
+    /// `index`: the rank rule (spec §8) and the channel powers, worked
+    /// out here rather than carried on every row.
+    fn user_facts(&self, index: i32, row: &ui::UserRow) -> menu::UserFacts {
+        use client::permissions as p;
+        let session = self.menu_session();
+        let channel_id = u16::try_from(row.channel_id).unwrap_or(0);
+        // Nothing applies to ourselves.
+        let (outranked, role_editable, channel_kickable) = if row.is_us {
+            (false, false, false)
+        } else {
+            let theirs = self.rank_of_client(roster::join_id(row.client_id_lo, row.client_id_hi));
+            let owns_their_channel = self
+                .session
+                .channels
+                .iter()
+                .any(|c| c.id == channel_id && c.owned);
+            (
+                theirs < session.our_rank,
+                theirs <= session.our_rank,
+                p::has(self.session.permissions, p::MANAGE_CHANNELS)
+                    || (owns_their_channel
+                        && p::has(self.session.permissions, p::MANAGE_OWN_CHANNELS)),
+            )
+        };
+        menu::UserFacts {
+            is_us: row.is_us,
+            role: Role::from_int(row.role).unwrap_or_default(),
+            sharing: row.sharing,
+            local_muted: row.local_muted,
+            outranked,
+            is_admin: row.role == 4,
+            role_editable,
+            channel_kickable,
+            channel_id,
+            blocked: self
+                .user_id_at(index)
+                .is_some_and(|c| self.client_blocked(c)),
+        }
+    }
+
+    /// "In Lobby · Level 12", over a person's menu.
+    fn whereabouts(&self, row: &ui::UserRow) -> String {
+        let channel = u16::try_from(row.channel_id)
+            .ok()
+            .and_then(|id| {
+                self.session
+                    .channels
+                    .iter()
+                    .find(|c| c.id == id && !c.hidden)
+            })
+            .map(|c| t!("dm-status-in", "channel" => c.name.as_str()));
+        [channel, Some(row.level_label.to_string())]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// "Show profile": the card held open, with Block and Report on it.
+    fn open_profile(&mut self, index: i32) {
+        let Some(row) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.users_model.row_data(i))
+        else {
+            return;
+        };
+        let entries = menu::profile_actions(&self.menu_session(), &self.user_facts(index, &row));
+        self.profile_target = self.user_id_at(index);
+        let (rows, actions) = ui::convert::menu_entries(&entries, &menu_label);
+        self.profile_actions = actions;
+        let s = self.main.global::<State>();
+        s.set_profile_entries(ModelRc::new(VecModel::from(rows)));
+        s.set_profile_who(row);
+        s.set_profile_open(true);
+        self.user_card_shown(index);
+    }
+
+    pub(super) fn close_profile(&mut self) {
+        self.profile_target = None;
+        self.main.global::<State>().set_profile_open(false);
+        self.main.invoke_focus_composer();
+    }
+
+    /// Block, Unblock or Report, on the profile.
+    pub(super) fn profile_picked(&mut self, id: i32) {
+        let action = usize::try_from(id)
+            .ok()
+            .and_then(|id| self.profile_actions.get(id).copied());
+        let index = self.profile_target.and_then(|c| self.roster_index_of(c));
+        self.close_profile();
+        if let (Some(index), Some(action)) = (index, action) {
+            self.user_menu_action(index, action);
+        }
+    }
+
+    /// "Moderate": the staff dialog for the person at roster row `index`.
+    fn open_staff(&mut self, index: i32) {
+        let Some(row) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.users_model.row_data(i))
+        else {
+            return;
+        };
+        let session = self.menu_session();
+        let facts = self.user_facts(index, &row);
+        let Some(client_id) = self.user_id_at(index) else {
+            return;
+        };
+        let (rows, actions) =
+            ui::convert::menu_entries(&menu::moderation_menu(&session, &facts), &menu_label);
+        let channels: Vec<menu::ChannelChoice> = if session.move_users {
+            self.session
+                .channels
+                .iter()
+                .filter(|c| !c.hidden)
+                .map(|c| menu::ChannelChoice {
+                    id: c.id,
+                    name: c.name.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let roles = if menu::may_change_role(&session, &facts) {
+            self.roles_to_give(client_id, session.our_rank)
+        } else {
+            Vec::new()
+        };
+        let names = |names: Vec<slint::SharedString>| ModelRc::new(VecModel::from(names));
+        let position =
+            |found: Option<usize>| found.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
+        let s = self.main.global::<State>();
+        s.set_staff_title(t!("staff-title", "name" => row.name.as_str()).into());
+        s.set_staff_entries(ModelRc::new(VecModel::from(rows)));
+        s.set_staff_channels(names(
+            channels.iter().map(|c| c.name.as_str().into()).collect(),
+        ));
+        s.set_staff_channel(position(
+            channels.iter().position(|c| c.id == facts.channel_id),
+        ));
+        s.set_staff_roles(names(
+            roles
+                .iter()
+                .map(|r| {
+                    r.builtin
+                        .map_or_else(|| r.name.as_str().into(), |b| role_name(b).into())
+                })
+                .collect(),
+        ));
+        s.set_staff_role(position(roles.iter().position(|r| r.held)));
+        s.set_staff_who(row);
+        s.set_staff_open(true);
+        self.staff = Some(Staff {
+            client_id,
+            actions,
+            channels: channels.into_iter().map(|c| c.id).collect(),
+            roles: roles.into_iter().map(|r| r.id).collect(),
+        });
+    }
+
+    /// The roles the staff dialog offers for `client_id`, in rank order:
+    /// those up to ours, and whatever they hold now.
+    fn roles_to_give(&self, client_id: u64, our_rank: u16) -> Vec<menu::RoleChoice> {
+        let held = self
+            .session
+            .details
+            .get(&client_id)
+            .map(|(_, roles)| roles.as_slice())
+            .unwrap_or_default();
+        let mut roles: Vec<menu::RoleChoice> = self
+            .session
+            .roles
+            .values()
+            .filter(|r| r.rank <= our_rank || held.contains(&r.id))
+            .map(|r| menu::RoleChoice {
+                id: r.id,
+                name: r.name.clone(),
+                rank: r.rank,
+                builtin: r
+                    .builtin
+                    .then(|| Role::from_int(i32::try_from(r.id).unwrap_or(0)))
+                    .flatten(),
+                held: held.contains(&r.id),
+            })
+            .collect();
+        roles.sort_by_key(|r| (r.rank, r.id));
+        roles
+    }
+
+    pub(super) fn close_staff(&mut self) {
+        self.staff = None;
+        self.main.global::<State>().set_staff_open(false);
+        self.main.invoke_focus_composer();
+    }
+
+    /// One of the staff dialog's actions: it closes, and the action runs
+    /// or asks.
+    pub(super) fn staff_picked(&mut self, id: i32) {
+        let Some(staff) = self.staff.take() else {
+            return;
+        };
+        self.close_staff();
+        let action = usize::try_from(id)
+            .ok()
+            .and_then(|id| staff.actions.get(id).copied());
+        // Gone since the dialog opened: nothing to act on.
+        if let (Some(index), Some(action)) = (self.roster_index_of(staff.client_id), action) {
+            self.user_menu_action(index, action);
+        }
+    }
+
+    pub(super) fn staff_move(&mut self, picked: i32) {
+        let channel = self.staff.as_ref().and_then(|staff| {
+            let channel = staff.channels.get(usize::try_from(picked).ok()?)?;
+            Some((staff.client_id, *channel))
+        });
+        if let Some((client_id, channel_id)) = channel {
+            self.move_user_to(client_id, channel_id);
+        }
+    }
+
+    /// One role is the whole set: the built-ins nest, and a custom role
+    /// is defined as a complete one.
+    pub(super) fn staff_role(&mut self, picked: i32) {
+        let role = self.staff.as_ref().and_then(|staff| {
+            let role = staff.roles.get(usize::try_from(picked).ok()?)?;
+            Some((self.roster_index_of(staff.client_id)?, *role))
+        });
+        let Some((index, role)) = role else {
+            return;
+        };
+        if let Some(target) = self.admin_target_at(index) {
+            self.send_admin(
+                AdminCommand::SetRoles {
+                    target,
+                    roles: vec![role],
+                },
+                PendingAdmin::Show,
+            );
+        }
+    }
+
+    /// The mark at the end of the menu's slider.
+    pub(super) fn menu_volume_reset(&mut self) {
+        let Some(MenuTarget::User(client_id)) = self.menu_target else {
+            return;
+        };
+        let username = self.username_of(client_id);
+        self.handle_reset_peer_audio(client_id, &username);
+        self.main.global::<State>().set_menu_volume(1.0);
     }
 
     /// The slider in a user's menu moved: every move reaches the
@@ -232,7 +425,14 @@ impl AppState {
 
     /// A chat row asked for its menu; `selecting` is whether a styled
     /// body is currently in its plain, selectable view.
-    pub(super) fn open_row_menu(&mut self, row: &ChatRow, selecting: bool, x: f32, y: f32) {
+    pub(super) fn open_row_menu(
+        &mut self,
+        row: &ChatRow,
+        selecting: bool,
+        long: bool,
+        x: f32,
+        y: f32,
+    ) {
         let kind = match row.kind {
             0 => menu::MessageKind::Text,
             2 => menu::MessageKind::Image,
@@ -244,7 +444,7 @@ impl AppState {
         let msg_id = roster::join_id(row.msg_id_lo, row.msg_id_hi);
         // Someone else's stored message, in General or a DM (not the
         // Server conversation's): reportable, its author blockable.
-        let reportable = self.session.safety.on
+        let reportable = self.connected
             && !row.own
             && !row.pending
             && self.session.chat.active_dm != Some(SERVER_CONV_KEY)
@@ -270,7 +470,28 @@ impl AppState {
             msg_id,
             body: row.body.to_string(),
         };
-        let mut entries = menu::message_menu(&facts);
+        let mut entries = Vec::new();
+        if !row.deleted {
+            let links = if kind == menu::MessageKind::Text {
+                app_core::markdown::links(&row.body)
+            } else {
+                Vec::new()
+            };
+            let card = if row.transfer_kind != 0 {
+                menu::CardState::Moving
+            } else if row.file_saved {
+                menu::CardState::Saved
+            } else {
+                menu::CardState::Idle
+            };
+            let fold = match (long, row.expanded) {
+                (false, _) => menu::Fold::Short,
+                (true, false) => menu::Fold::Folded,
+                (true, true) => menu::Fold::Open,
+            };
+            entries = menu::message_opens(&links, card, fold);
+        }
+        entries.extend(menu::message_menu(&facts));
         // A recording from Server (1.5): off this user's list.
         if self.session.chat.active_dm == Some(SERVER_CONV_KEY)
             && kind == menu::MessageKind::File
@@ -293,14 +514,10 @@ impl AppState {
         if entries.is_empty() {
             return;
         }
-        let (main, submenus, actions) = ui::convert::menu_entries(&entries, &menu_label);
-        let submenus: Vec<ModelRc<ui::MenuEntry>> = submenus
-            .into_iter()
-            .map(|column| ModelRc::new(VecModel::from(column)))
-            .collect();
+        let (rows, actions) = ui::convert::menu_entries(&entries, &menu_label);
         let s = self.main.global::<State>();
-        s.set_menu_entries(ModelRc::new(VecModel::from(main)));
-        s.set_menu_submenus(ModelRc::new(VecModel::from(submenus)));
+        s.set_menu_entries(ModelRc::new(VecModel::from(rows)));
+        s.set_menu_has_person(false);
         s.set_menu_x(x);
         s.set_menu_y(y);
         s.set_menu_open(true);
@@ -375,9 +592,21 @@ impl AppState {
                 media::copy_image(self, row_id);
             }
             (MenuTarget::Message { row_id, .. }, A::SaveFile) => self.file_save(row_id),
+            (MenuTarget::Message { row_id, .. }, A::OpenFile) => self.file_open(row_id),
+            (MenuTarget::Message { row_id, .. }, A::CancelTransfer) => self.file_cancel(row_id),
+            (MenuTarget::Message { body, .. }, A::OpenLink(index)) => {
+                if let Some(url) = app_core::markdown::links(&body).get(index) {
+                    super::open_web_link(url);
+                }
+            }
+            // The row does it: only the pane knows how to keep the
+            // reader's place while it grows or shrinks.
+            (MenuTarget::Message { row_id, .. }, A::Unfold(_)) => {
+                self.main.global::<State>().set_fold_row(row_id);
+            }
             (MenuTarget::Message { row_id, .. }, A::RecordingRemove) => {
                 if let Some(blob) = self.file_blob_of_row(row_id) {
-                    self.remove_recording(blob);
+                    self.ask_remove_recording(blob);
                 }
             }
             (MenuTarget::Message { msg_id, body, .. }, A::ReportMessage) => {
@@ -401,7 +630,7 @@ impl AppState {
     /// The composer menu's Copy, and its Cut when `cut`, on the
     /// selection the right-click found. The field's own `copy()` and
     /// `cut()` have nothing left to work on by now, and its cut would
-    /// call back into the app from inside this call (review P2-16).
+    /// call back into the app from inside this call.
     fn composer_take(&mut self, cursor: usize, anchor: usize, cut: bool) {
         use app_core::composer;
         let s = self.main.global::<State>();
@@ -433,12 +662,6 @@ impl AppState {
                     self.handle_mute_user(id, &username, !muted);
                 }
             }
-            A::ResetAudio => {
-                if let Some(id) = self.user_id_at(index) {
-                    let username = self.username_of(id);
-                    self.handle_reset_peer_audio(id, &username);
-                }
-            }
             A::Watch => {
                 if let Some(id) = self.user_id_at(index) {
                     self.handle_watch_peer(id);
@@ -448,27 +671,8 @@ impl AppState {
             A::Block => self.block_at(index, true),
             A::Unblock => self.block_at(index, false),
             A::Report => self.report_user_at(index),
-            A::SetRole(role) => {
-                // One role is the whole set: the built-ins nest, and a
-                // custom role is defined as a complete set.
-                if let Some(target) = self.admin_target_at(index) {
-                    self.send_admin(
-                        AdminCommand::SetRoles {
-                            target,
-                            roles: vec![role],
-                        },
-                        PendingAdmin::Show,
-                    );
-                }
-            }
-            A::MoveTo(channel_id) => {
-                if let Some(target) = self.admin_target_at(index) {
-                    self.send_admin(
-                        AdminCommand::MoveUser { target, channel_id },
-                        PendingAdmin::Show,
-                    );
-                }
-            }
+            A::ShowProfile => self.open_profile(index),
+            A::Moderate => self.open_staff(index),
             A::ChannelKick => self.channel_kick_at(index),
             A::MuteVoice => self.moderate(index, ModAction::MuteVoice),
             A::MuteChat => self.moderate(index, ModAction::MuteChat),
@@ -505,8 +709,7 @@ impl AppState {
     }
 
     /// A moderation entry was picked for the user at row `index`: the
-    /// unmutes go straight out; everything else opens the dialog for a
-    /// duration and a reason (spec §4.1).
+    /// unmutes go straight out; everything else asks first.
     pub(super) fn moderate(&mut self, index: i32, action: ModAction) {
         let Some(client_id) = self.user_id_at(index) else {
             return;
@@ -531,6 +734,13 @@ impl AppState {
             | ModAction::Ban => {}
         }
         let name = self.username_of(client_id);
+        self.ask_moderation(action, &name, Whom::Online(client_id));
+    }
+
+    /// The dialog for what staff does to one person, from the roster and
+    /// from the admin panel alike: what it means, for how long where that
+    /// is a question, and why (spec §4.1).
+    pub(crate) fn ask_moderation(&mut self, action: ModAction, name: &str, whom: Whom) {
         let (title, hint, confirm) = match action {
             ModAction::MuteVoice => (
                 "mod-title-mute-voice",
@@ -554,40 +764,32 @@ impl AppState {
         };
         // Durations: a mute defaults to half an hour, a ban to a day;
         // disconnect and kick have none.
+        let durations: &[(&str, Option<u64>)] = &[
+            ("duration-10m", Some(10 * 60)),
+            ("duration-30m", Some(30 * 60)),
+            ("duration-2h", Some(2 * 3600)),
+            ("duration-24h", Some(24 * 3600)),
+            ("duration-7d", Some(7 * 86_400)),
+            ("duration-30d", Some(30 * 86_400)),
+            ("duration-forever", None),
+        ];
         let (durations, default): (&[(&str, Option<u64>)], i32) = match action {
-            ModAction::MuteVoice | ModAction::MuteChat => (
-                &[
-                    ("duration-10m", Some(10 * 60)),
-                    ("duration-30m", Some(30 * 60)),
-                    ("duration-2h", Some(2 * 3600)),
-                    ("duration-24h", Some(24 * 3600)),
-                    ("duration-forever", None),
-                ],
-                1,
-            ),
-            ModAction::Ban => (
-                &[
-                    ("duration-24h", Some(24 * 3600)),
-                    ("duration-7d", Some(7 * 86_400)),
-                    ("duration-30d", Some(30 * 86_400)),
-                    ("duration-forever", None),
-                ],
-                0,
-            ),
+            ModAction::MuteVoice | ModAction::MuteChat => (durations, 1),
+            ModAction::Ban => (durations, 3),
             _ => (&[], 0),
         };
         let labels: Vec<slint::SharedString> =
             durations.iter().map(|(k, _)| t!(k).into()).collect();
         self.session.moderation = Some(Moderation {
             action,
-            client_id,
+            whom,
             duration_secs: durations.iter().map(|(_, secs)| *secs).collect(),
         });
         let s = self.main.global::<State>();
         s.set_moderation_action(action);
-        s.set_moderation_title(t!(title, "name" => name.as_str()).into());
+        s.set_moderation_title(t!(title, "name" => name).into());
         s.set_moderation_hint(t!(hint).into());
-        s.set_moderation_confirm_label(t!(confirm, "name" => name.as_str()).into());
+        s.set_moderation_confirm_label(t!(confirm, "name" => name).into());
         s.set_moderation_durations(ModelRc::new(VecModel::from(labels)));
         s.set_moderation_duration(default);
         s.set_moderation_reason("".into());
@@ -607,11 +809,18 @@ impl AppState {
             .flatten();
         s.set_moderation_open(false);
         s.set_moderation_reason("".into());
-        // The person may have left while the dialog was open.
-        let Some((user_id, _)) = self.session.details.get(&m.client_id) else {
-            return;
+        self.main.invoke_focus_composer();
+        let (user_id, pending) = match m.whom {
+            Whom::Online(client_id) => {
+                // They may have left while the dialog was open.
+                let Some((user_id, _)) = self.session.details.get(&client_id) else {
+                    return;
+                };
+                (*user_id, PendingAdmin::Show)
+            }
+            Whom::Listed { user, tab } => (user, PendingAdmin::Panel(tab)),
         };
-        let target = AdminTarget::User(*user_id);
+        let target = AdminTarget::User(user_id);
         let command = match m.action {
             ModAction::MuteVoice | ModAction::MuteChat => AdminCommand::Restrict {
                 target,
@@ -632,8 +841,7 @@ impl AppState {
             },
             ModAction::UnmuteVoice | ModAction::UnmuteChat => return,
         };
-        self.send_admin(command, PendingAdmin::Show);
-        self.main.invoke_focus_composer();
+        self.send_admin(command, pending);
     }
 
     pub(super) fn cancel_moderation(&mut self) {
@@ -641,11 +849,12 @@ impl AppState {
         let s = self.main.global::<State>();
         s.set_moderation_open(false);
         s.set_moderation_reason("".into());
+        self.main.invoke_focus_composer();
     }
 
     /// File a person's volume and mute under who they are (their user
     /// id, once `UserDetails` said it), not under what they are called
-    /// today (review P2-24).
+    /// today.
     fn save_peer_audio(
         &mut self,
         client_id: u64,
@@ -770,12 +979,13 @@ impl AppState {
                     &username,
                     share_w,
                     share_h,
-                    app.settings.ui.text_scale,
+                    crate::look::Look::of(&app.settings),
                     &app.main,
                 ) {
                     Ok(viewer) => {
                         viewer.set_self_audio(app.session.is_muted, app.session.is_deafened);
                         app.viewers.insert(client_id, viewer);
+                        app.push_call_state();
                         // The screen thread first, so the stream's
                         // frames are wanted before the server sends any.
                         app.screen.tx.send(ScreenControl::Watch { client_id }).ok();
@@ -793,7 +1003,7 @@ impl AppState {
                     }
                     Err(e) => {
                         warn!("Viewer open failed: {e}");
-                        app.show_error(&e.to_string());
+                        app.show_error(&t!("viewer-open-failed"));
                     }
                 }
             });

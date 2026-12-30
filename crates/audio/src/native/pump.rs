@@ -4,7 +4,7 @@
 //! contract. The callback backends (`aaudio` on Android, `vpio` on
 //! iOS), Windows' `wasapi` loops and the cpal fallbacks in `input.rs`
 //! and `output.rs` all go through here; the downmix and the fan-out
-//! existed three times, and had drifted (review 2026-10, P2-49). They
+//! existed three times, and had drifted. They
 //! run on the platform's real-time audio thread: no locks, no
 //! allocation, no logging.
 

@@ -28,7 +28,7 @@ desktop = [
   # tracking can't see (app.rs::repaint_on_reveal hooks them), and
   # winit sees files dropped from the OS. Through Slint's own feature;
   # it used to be a direct dependency on Slint's internal backend
-  # crate (review P3-50).
+  # crate.
   "slint/unstable-winit-030",
   "dep:arboard",
   "dep:global-hotkey",
@@ -102,15 +102,17 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"], o
 pollster = { version = "0.4", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# `setxattr` for the quarantine flag on a saved download (review
-# 2026-10, P1-9); already in the tree through std's own dependents.
+# `setxattr` for the quarantine flag on a saved download; already in the tree through std's own dependents.
 libc = "0.2"
 # Native NSPasteboard access for what the toolkit clipboard layer can't
 # see: copied files (paste the file, not its icon) and PNG-only
-# sources like screenshot copies. Only the NSPasteboard header —
-# default features would compile every AppKit binding.
+# sources like screenshot copies; and whether the system asks for less
+# motion (NSWorkspace, host.rs). Only those headers — default features
+# would compile every AppKit binding.
 objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, features = [
   "std",
+  "NSAccessibility",
   "NSPasteboard",
+  "NSWorkspace",
 ] }
 

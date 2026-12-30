@@ -3,7 +3,7 @@
 // Receives VoiceControl commands and emits VoiceEvent notifications.
 // Packets do not pass through here: at each start the engine's two
 // packet handles go to the network thread, which feeds and drains the
-// engine itself (review P1-5). All audio processing is handled by the
+// engine itself. All audio processing is handled by the
 // core library.
 //
 // This module has NO dependency on any UI toolkit.  The caller injects
@@ -32,8 +32,7 @@ use crate::WakeFn;
 #[derive(Debug)]
 pub enum VoiceControl {
     /// The engine's configuration only ([`engine_config`]): the whole
-    /// `Settings` was cloned for it, servers and keybinds and all
-    /// (review 2026-10, P3-41). Boxed: the largest payload here.
+    /// `Settings` was cloned for it, servers and keybinds and all. Boxed: the largest payload here.
     Start {
         config: Box<VoiceChatConfig>,
         /// The session's client id. `None` is an engine with no session
@@ -46,14 +45,13 @@ pub enum VoiceControl {
         our_client_id: Option<u64>,
         /// In a voice room (or testing the microphone). Out of one a
         /// phone opens no microphone (`audio::RELEASES_MIC`), and the
-        /// desktop drops what its microphone hears (review P1-6).
+        /// desktop drops what its microphone hears.
         in_room: bool,
     },
     Stop,
     /// Into a voice room (`true`) or out of one (the lobby, the AFK
-    /// room). On a phone the microphone and the call path go with the
-    /// room; on the desktop the streams stay open and capture drops its
-    /// samples (`VoiceChat::set_presence`).
+    /// room): the microphone and the call path go with the room
+    /// (`VoiceChat::set_presence`).
     SetInRoom(bool),
     /// Whether anyone can hear what is sent: off for a microphone test,
     /// the Settings meter and a room with nobody else in it, when the
@@ -116,7 +114,7 @@ pub enum VoiceFailure {
 pub struct SharedAudioState {
     /// The running engine's counters (`None` = no engine). The UI reads
     /// its meters and the jitter depth straight from them, so nothing
-    /// copies them on a timer (review P1-5).
+    /// copies them on a timer.
     engine: Arc<Mutex<Option<Arc<AudioStats>>>>,
     /// What echo cancellation the open streams got (`None` = no voice
     /// session); refreshed when the engine's report changes.
@@ -209,7 +207,7 @@ impl VoiceThreadHandle {
         // server with 31+ people online queued more AddPeer and
         // SetPeerAudio commands than the 64 slots while the engine was
         // opening its devices, and the UI blocked on the send until they
-        // opened (review 2026-10, P2-15). Both are a few small commands
+        // opened. Both are a few small commands
         // a second at most.
         let (tx, control_rx) = unbounded::<VoiceControl>();
         let (event_tx, event_rx) = unbounded::<VoiceEvent>();
@@ -263,10 +261,9 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// The voice loop's sleep when nothing is due: commands, the speaking
 /// light's edges and the engine's trouble (a failed stream, a moved
 /// default) wake it, and the engine says when its supervision is next
-/// due (`VoiceChat::next_service`); packets never pass through it
-/// (review P1-5). It ticked every second whenever an engine existed —
+/// due (`VoiceChat::next_service`); packets never pass through it. It ticked every second whenever an engine existed —
 /// a phone's lobby with nothing open included — and before that every
-/// 20 ms (review 2026-10, P2-41).
+/// 20 ms.
 const IDLE_WAIT: Duration = Duration::from_hours(1);
 
 // Mute, deafen, push-to-talk and the rest are independent switches
@@ -338,7 +335,7 @@ impl VoiceLoopState {
     /// packets sent, ladder state, overruns, devices: what tells "his
     /// network" from "his machine" in the server log. Only when a packet
     /// moved since the last: the same line every 10 s for an idle
-    /// engine said nothing (review 2026-10, P2-41).
+    /// engine said nothing.
     fn maybe_log_stats(&mut self, network_tx: &Sender<NetworkControl>) {
         let Some(voice) = self.vc.as_ref() else {
             return;
@@ -404,16 +401,15 @@ impl VoiceLoopState {
     }
 
     /// Hand the engine the effective mute — the samples are dropped —
-    /// and where we are: out of a room the desktop drops them too, and
-    /// on a phone, out of a room or muted, the microphone closes
-    /// (`VoiceChat::set_presence`).
-    fn apply_mute(&mut self) {
+    /// and where we are: out of a room the microphone closes, and on a
+    /// phone while muted in one too (`VoiceChat::set_presence`, whose
+    /// answer this gives back).
+    fn apply_mute(&mut self) -> Option<String> {
         let mute = self.effective_mute();
         let presence = self.presence();
-        if let Some(v) = self.vc.as_mut() {
-            v.set_muted(mute);
-            v.set_presence(presence);
-        }
+        let v = self.vc.as_mut()?;
+        v.set_muted(mute);
+        v.set_presence(presence)
     }
 
     /// Where we are, for the engine: the lobby, or a room with the
@@ -492,7 +488,14 @@ impl VoiceLoopState {
             }
             VoiceControl::SetInRoom(in_room) => {
                 self.in_room = in_room;
-                self.apply_mute();
+                // Joined, and nobody will hear us: the lobby opened no
+                // microphone, so this is the first anyone knows of it.
+                if let Some(why) = self.apply_mute() {
+                    event_tx
+                        .send(VoiceEvent::Error(VoiceFailure::NoMicrophone, why))
+                        .ok();
+                    wake();
+                }
             }
             VoiceControl::SetTransmit(on) => {
                 self.transmit = on;
@@ -652,7 +655,7 @@ fn run_voice_loop(
         }
 
         // A new engine (or none): the network thread feeds and drains
-        // it directly, and the UI reads its meters (review P1-5). A
+        // it directly, and the UI reads its meters. A
         // blocking send: the network thread must not miss an engine.
         if std::mem::take(&mut state.relink) {
             let link = state.vc.as_ref().map(|v| VoiceLink {
