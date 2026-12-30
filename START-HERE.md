@@ -153,9 +153,8 @@ The full list is `docs/rules/`; these break things when forgotten:
 Rewritten at every release, in these lines.
 
 - **Version**: 2.0.0 in the crates, being finished: the new interface,
-  keyboard access, phone cameras, settings that apply at once. 1.5.2 is
-  the latest that users have; 1.7.0 was never released and is part of
-  2.0.0.
+  keyboard access, phone cameras, settings that apply at once. 1.7.0 is
+  the release before it.
 - **Desktop**: in production (Windows mostly), updating itself. macOS is
   a universal `baucord.app` in a disk image, signed and notarized when
   the secrets are set.
