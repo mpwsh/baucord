@@ -269,10 +269,10 @@ not-in-a-call = Fora de chamada
 
 link-line = Conectado · { $ms } ms
 link-line-loss = Conectado · { $ms } ms · { $loss }% perdido
-link-rtt = Ida e volta
+link-rtt = Latência da rede
 link-audio = Latência do áudio
-link-rates = Envio · recepção
-link-rates-value = { $up } · { $down } Mb/s
+link-up = Envio
+link-down = Recepção
 link-cpu = CPU
 link-memory = Memória
 

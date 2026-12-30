@@ -419,7 +419,8 @@ fn connected(h: &Harness) {
     s.set_link_grade(Grade::Good);
     s.set_link_rtt("18 ms".into());
     s.set_link_audio("42 ms".into());
-    s.set_link_rates("Down 38, up 36 kbit/s".into());
+    s.set_link_up("36 kb/s".into());
+    s.set_link_down("38 kb/s".into());
     s.set_link_cpu("1.2%".into());
     s.set_link_memory("84 MB".into());
     s.set_perm_panel(true);

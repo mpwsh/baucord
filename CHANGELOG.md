@@ -69,7 +69,8 @@ from any 1.x version opens.
 - **Record is a button on your channel's row** in the list, and REC takes
   its place while it records.
 - **"Connected · 35 ms"** over the call says how the link is doing.
-  Point at it for the rest: audio delay, up and down, CPU and memory.
+  Point at it for the rest: network and audio latency, upload,
+  download, CPU and memory.
 - **Stretch**, in a stream's window, gives the picture the window's
   shape, with nothing cut off and no bands beside it.
 - **Clear log undoes** instead of asking for a second click.

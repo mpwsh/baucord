@@ -19,6 +19,16 @@ pub(super) struct LinkSample {
     pub kbps_down: f64,
 }
 
+/// "38 kb/s", or "4.2 Mb/s" from a megabit on: a voice call alone is
+/// 0.0 of those.
+fn rate(kbps: f64) -> String {
+    if kbps.round() < 1000.0 {
+        format!("{kbps:.0} kb/s")
+    } else {
+        format!("{:.1} Mb/s", kbps / 1000.0)
+    }
+}
+
 /// Whether anyone can see the main window at all: not in the tray,
 /// minimized, wholly covered, nor a phone app in the background.
 pub(crate) fn window_on_screen(main: &MainWindow) -> bool {
@@ -77,12 +87,9 @@ impl AppState {
 
     fn show_link_details(&mut self) {
         if let Some(link) = self.link {
-            self.main.global::<State>().set_link_rates(
-                t!("link-rates-value",
-                    "up" => format!("{:.1}", link.kbps_up / 1000.0),
-                    "down" => format!("{:.1}", link.kbps_down / 1000.0))
-                .into(),
-            );
+            let s = self.main.global::<State>();
+            s.set_link_up(rate(link.kbps_up).into());
+            s.set_link_down(rate(link.kbps_down).into());
         }
         self.sample_resources();
     }
@@ -95,7 +102,8 @@ impl AppState {
         s.set_link_grade(Grade::Good);
         s.set_link_rtt("".into());
         s.set_link_audio("".into());
-        s.set_link_rates("".into());
+        s.set_link_up("".into());
+        s.set_link_down("".into());
         s.set_link_cpu("".into());
         s.set_link_memory("".into());
     }
@@ -606,5 +614,13 @@ mod tests {
         assert_eq!(toast_time(&words(15)), Duration::from_millis(7800));
         // A server's own sentence can be any length.
         assert_eq!(toast_time(&words(5000)), toast_time(&words(60)));
+    }
+
+    #[test]
+    fn a_voice_call_is_not_zero_megabits() {
+        assert_eq!(rate(0.0), "0 kb/s");
+        assert_eq!(rate(38.2), "38 kb/s");
+        assert_eq!(rate(999.7), "1.0 Mb/s");
+        assert_eq!(rate(4230.0), "4.2 Mb/s");
     }
 }

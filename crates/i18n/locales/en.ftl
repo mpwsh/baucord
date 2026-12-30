@@ -269,10 +269,10 @@ not-in-a-call = Not in a call
 
 link-line = Connected · { $ms } ms
 link-line-loss = Connected · { $ms } ms · { $loss }% lost
-link-rtt = Round trip
+link-rtt = Network latency
 link-audio = Audio latency
-link-rates = Up · down
-link-rates-value = { $up } · { $down } Mb/s
+link-up = Upload
+link-down = Download
 link-cpu = CPU
 link-memory = Memory
 
